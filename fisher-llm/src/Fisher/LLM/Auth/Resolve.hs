@@ -15,6 +15,7 @@ module Fisher.LLM.Auth.Resolve
   , RuntimeRequest (..)
   , defaultRuntimeRequest
   , resolveRuntimeProvider
+  , managedCustomRoute
   , detectExternalCredentials
   ) where
 
@@ -25,6 +26,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import System.FilePath ((</>))
 
+import qualified Fisher.Config as Config
 import Fisher.LLM.Auth.Anthropic (resolveAnthropicToken)
 import Fisher.LLM.Auth.Codex
 import Fisher.LLM.Auth.Config (loadConfigPy, modelConfig)
@@ -213,6 +215,15 @@ data RuntimeRequest = RuntimeRequest
 defaultRuntimeRequest :: RuntimeRequest
 defaultRuntimeRequest = RuntimeRequest Nothing Nothing Nothing
 
+-- | Nothing is the legacy routing mode. In custom managed mode an invalid
+-- route is an error, never a request to try provider auto-detection.
+managedCustomRoute :: Sys -> PyVal -> IO (Maybe (Either Text (Text, Text)))
+managedCustomRoute sys cfg = do
+  override <- sysGetEnv sys "FISHER_AUTOFORMALIZE_NATIVE_PROVIDER"
+  let c = toAeson cfg
+  if Config.nativeProviderName c override /= "custom" then pure Nothing
+  else Just . Config.customModelRoute c <$> sysGetEnv sys "OPENAI_BASE_URL"
+
 -- | @resolve_runtime_provider(requested=, explicit_api_key=,
 -- explicit_base_url=)@: the runtime dict (@provider@, @api_mode@,
 -- @base_url@, @api_key@, @source@, then per provider @expires_at@ or
@@ -221,7 +232,23 @@ defaultRuntimeRequest = RuntimeRequest Nothing Nothing Nothing
 resolveRuntimeProvider :: Sys -> RuntimeRequest -> IO PyVal
 resolveRuntimeProvider sys req = do
   requested <- resolveRequestedProvider sys (rrRequested req)
-  custom <- namedCustomRuntime requested
+  strict <- if requested == "custom" || rrRequested req == Nothing
+    then loadConfigPy sys {sysOut = const (pure ())} >>= managedCustomRoute sys
+    else pure Nothing
+  custom <- case strict of
+    Nothing -> namedCustomRuntime requested
+    Just route -> do
+      let reject = throwIO . authError
+      (base, _) <- either reject pure route
+      case nonEmpty (rstripSlash . T.strip <$> rrExplicitBaseUrl req) of
+        Just b | b /= base -> reject "Explicit base URL conflicts with the configured custom endpoint."
+        _ -> pure ()
+      key <- envStrip sys "OPENAI_API_KEY"
+      case orText [T.strip <$> rrExplicitApiKey req, Just key] of
+        Nothing -> reject "Set OPENAI_API_KEY for the custom endpoint."
+        Just k -> pure . Just $ obj
+          [ ("provider", str "custom"), ("api_mode", str "chat_completions"), ("base_url", str base)
+          , ("api_key", str k), ("source", str "env/config") ]
   case custom of
     Just rt -> pure (set "requested_provider" (str requested) rt)
     Nothing -> do

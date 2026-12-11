@@ -97,7 +97,18 @@ spec = describe "the fisher backend" $ do
 
   it "rejects an unknown provider" $
     planProve [("FISHER_AUTOFORMALIZE_NATIVE_PROVIDER", "bogus")] $ \_ _ r ->
-      either errorMessage (const "") r `shouldBe` "`fisher.autoformalize.native_provider` must be one of: openrouter, anthropic."
+      either errorMessage (const "") r `shouldBe` "`fisher.autoformalize.native_provider` must be one of: openrouter, anthropic, custom."
+
+  it "launches the custom model with the Lean toolset without copying a persisted key" $ do
+    let cfg = ["model" .= object ["provider" .= ("custom" :: T.Text), "default" .= ("fixture-small" :: T.Text), "base_url" .= ("http://127.0.0.1:8080/v1" :: T.Text)]]
+    planProveWith cfg (\k -> pure (if k == "OPENAI_API_KEY" then Just "fixture-key" else Nothing))
+      [("FISHER_AUTOFORMALIZE_NATIVE_PROVIDER", "custom")] $ \root _ r -> do
+        p <- either (fail . show) pure r
+        let req = wpRequest p
+        take 7 (drop 1 (hrArgv req)) `shouldBe` ["chat", "--provider", "custom", "-m", "fixture-small", "-t", "fisher-lean"]
+        Map.lookup "FISHER_HOME" (hrEnv req) `shouldBe` Just (root </> "fisher-home")
+        Map.lookup "OPENAI_BASE_URL" (hrEnv req) `shouldBe` Just "http://127.0.0.1:8080/v1"
+        Map.elems (hrEnv req) `shouldNotContain` ["fixture-key"]
 
   it "does not read the provider under the previous variable name" $
     planProve [(oldPrefix <> "AUTOFORMALIZE_NATIVE_PROVIDER", "bogus")] $ \_ _ r ->
@@ -116,7 +127,10 @@ spec = describe "the fisher backend" $ do
 -- | /prove Main.lean planned with the fisher backend in the claude-code
 -- prewarmed fixture, with extra environment.
 planProve :: [(String, String)] -> (FilePath -> Map.Map String String -> Either WorkflowError WorkflowPlan -> IO ()) -> IO ()
-planProve extra k = do
+planProve = planProveWith [] (const (pure Nothing))
+
+planProveWith :: [(Data.Aeson.Key, Value)] -> (T.Text -> IO (Maybe T.Text)) -> [(String, String)] -> (FilePath -> Map.Map String String -> Either WorkflowError WorkflowPlan -> IO ()) -> IO ()
+planProveWith user persisted extra k = do
   cases <- goldenCases "test/golden/a2/workflow-plans.json"
   file <- either fail pure =<< (Data.Aeson.eitherDecodeFileStrict "test/golden/a2/workflow-plans.json" :: IO (Either String Value))
   let c = head [x | x <- cases, textField "name" x == "claude-prove-prewarmed"]
@@ -124,8 +138,8 @@ planProve extra k = do
     root <- canonicalizePath d
     base0 <- setupCase root (field "extras" c)
     let base = foldr (uncurry Map.insert) (Map.delete "OPENROUTER_API_KEY" base0) extra
-        cfg = object ["fisher" .= object ["autoformalize" .= object ["backend" .= ("fisher" :: T.Text)]]]
-        li = LaunchInputs (machineFor file (root </> "fisher-home")) cfg base False (const (pure Nothing)) (Just (root </> "project")) Nothing
+        cfg = object (user <> ["fisher" .= object ["autoformalize" .= object ["backend" .= ("fisher" :: T.Text)]]])
+        li = LaunchInputs (machineFor file (root </> "fisher-home")) cfg base True persisted (Just (root </> "project")) Nothing
     r <- withProcessEnv base (resolveWorkflowRequest li "/prove Main.lean")
     k root base r
 

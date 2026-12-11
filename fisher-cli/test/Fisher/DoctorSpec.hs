@@ -62,6 +62,16 @@ spec = do
     out `shouldSatisfy` elem ("  ✓ " <> T.pack gh <> "/skills/ exists")
 
   describe "provers" proverSpec
+  it "checks custom workflow credentials without requesting an OpenRouter key" $ withTmp $ \tmp -> do
+    let cfg = object ["fisher" .= object ["autoformalize" .= object ["backend" .= ("fisher" :: Text), "native_provider" .= ("custom" :: Text)]],
+                      "model" .= object ["provider" .= ("custom" :: Text), "default" .= ("fixture-small" :: Text), "base_url" .= ("http://localhost:8042/v1" :: Text)]]
+        de = (envFor tmp) {deConfig = cfg}
+        doctor e = runDoctor False False e (tmp </> ".fisher")
+    missing <- doctor de
+    missing `shouldSatisfy` any ("Set OPENAI_API_KEY for the custom endpoint" `T.isInfixOf`)
+    ready <- doctor de {deGetPersisted = \k -> pure (if k == "OPENAI_API_KEY" then Just "fixture-key" else Nothing)}
+    ready `shouldSatisfy` any ("custom fixture-small at http://localhost:8042/v1" `T.isInfixOf`)
+    ready `shouldNotSatisfy` any ("fixture-key" `T.isInfixOf`)
   describe "Claude auth" claudeSpec
   describe "SMT" smtSpec
 

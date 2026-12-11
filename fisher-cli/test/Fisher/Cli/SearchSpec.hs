@@ -85,6 +85,17 @@ gs st by d = GoalState st [] [] Nothing Nothing by Nothing d False False Nothing
 
 spec :: Spec
 spec = do
+  describe "managed custom search" $ do
+    let cfg = A.object ["fisher" A..= A.object ["autoformalize" A..= A.object
+                ["backend" A..= ("fisher" :: Text), "native_provider" A..= ("custom" :: Text), "model" A..= ("worker-model" :: Text)]]]
+        effective = nativeSearchDefaults cfg [] . ok
+    it "restricts implicit flat search and its learned policy to native workers" $ do
+      raBackends (effective ["F.lean"]) `shouldBe` ["fisher"]
+      raBackends (nativeSearchDefaults (A.object []) [] (ok ["F.lean"])) `shouldBe` ["claude-code", "fisher"]
+    it "retains explicit backend/model choices and resolves the graph role model" $ do
+      raBackends (effective ["F.lean","--backends","codex"]) `shouldBe` ["codex"]
+      raModel (effective ["F.lean","--graph"]) `shouldBe` Just "worker-model"
+      raModel (effective ["F.lean","--graph","--model","another-model"]) `shouldBe` Just "another-model"
   describe "retrieval and the library's flags" $ do
     it "both on by default, with the spec's caps" $ do
       let ra = ok ["F.lean"]

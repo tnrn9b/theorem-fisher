@@ -21,6 +21,8 @@ module Fisher.Config
   , renderConfigWith
   , defaultKeyOrder
   , getPath
+  , nativeProviderName
+  , customModelRoute
   , lessonsAutoJudged
   , smtEnabled
   , smtSolver
@@ -39,6 +41,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import qualified Data.Yaml as Y
+import Network.URI (URI (..), URIAuth (..), parseURI)
 import System.Directory (doesFileExist)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -73,6 +76,33 @@ latestConfigVersion =
 getPath :: [Text] -> Value -> Maybe Value
 getPath [] v = Just v
 getPath (k : ks) v = lookupKey k v >>= getPath ks
+
+nativeProviderName :: Value -> Maybe Text -> Text
+nativeProviderName cfg override = T.toLower $ case T.strip <$> override of
+  Just name | not (T.null name) -> name
+  _ -> case getPath ["fisher", "autoformalize", "native_provider"] cfg of
+    Just (String name) | not (T.null (T.strip name)) -> T.strip name
+    _ -> "openrouter"
+
+-- | In an opted-in managed workflow the config pins the destination. An
+-- inherited OpenAI SDK variable must not redirect a worker or the planner.
+customModelRoute :: Value -> Maybe Text -> Either Text (Text, Text)
+customModelRoute cfg envBase = do
+  let field k = case getPath ["model", k] cfg of
+        Just (String s) -> T.strip s
+        _ -> ""
+      normalize = T.dropWhileEnd (== '/') . T.strip
+      base = normalize (field "base_url")
+  if T.toLower (field "provider") /= "custom" then Left "Set model.provider to custom for the custom native provider."
+  else if T.null (field "default") then Left "Set model.default to the custom endpoint's model ID."
+  else case parseURI (T.unpack base) of
+    Just uri | Just auth <- uriAuthority uri, not (null (uriRegName auth)), null (uriUserInfo auth)
+             , null (uriQuery uri), null (uriFragment uri)
+             , uriScheme uri == "https:" || (uriScheme uri == "http:" && uriRegName auth `elem` ["localhost", "127.0.0.1", "[::1]"]) ->
+      case normalize <$> envBase of
+        Just b | not (T.null b) && b /= base -> Left "OPENAI_BASE_URL conflicts with model.base_url for the custom native provider."
+        _ -> Right (base, field "default")
+    _ -> Left "Set model.base_url to an HTTPS endpoint (or HTTP on loopback), without credentials, query or fragment."
 
 -- | @fisher.lessons.auto_judged@: judged and self lessons promoted on
 -- their counts instead of waiting for a pin. Only @true@ turns it on. One

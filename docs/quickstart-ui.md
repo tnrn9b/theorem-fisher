@@ -11,6 +11,11 @@ Do steps 1 to 3 of `docs/quickstart.md` once: build and install `fisher`,
 give it a key, and run `fisher project init` in your project. The web app
 needs nothing else; Node is only needed to change the page itself.
 
+For a custom OpenAI-compatible provider, follow the
+[terminal setup](./quickstart.md#use-an-openai-compatible-endpoint-for-lean-workflows).
+Sessions and the search board use the same managed provider as the CLI;
+changing only the chat model in Settings does not select a workflow backend.
+
 Tell it where the Fisher checkout is, so the Runs view can compute benchmark
 gate lines:
 

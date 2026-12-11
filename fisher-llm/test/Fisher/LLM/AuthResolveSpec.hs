@@ -81,6 +81,23 @@ spec = do
       files <- snapshotFiles w soul
       files `shouldBe` expectedFiles c
 
+  describe "managed custom routing" $ do
+    let cfg = "fisher:\n  autoformalize:\n    native_provider: custom\nmodel:\n  provider: custom\n  default: local-example\n  base_url: http://127.0.0.1:8080/v1\n"
+        files = [("config.yaml", cfg)]
+        key = ("OPENAI_API_KEY", "dummy-local-key")
+        public = ("OPENROUTER_API_KEY", "dummy-public-key")
+    it "routes chat and direct graph-role requests to the configured endpoint" $
+      forM_ [Just "custom", Nothing] $ \provider -> do
+        let settings sys = do
+              r <- resolveRuntimeProvider sys defaultRuntimeRequest {rrRequested = provider}
+              pure (PList [v | k <- ["provider","api_mode","base_url","api_key"], Just v <- [get k r]])
+        runIn files [key,public] settings `shouldReturn` obj [("result", PList (map str ["custom","chat_completions","http://127.0.0.1:8080/v1","dummy-local-key"]))]
+    it "refuses missing private credentials, a missing endpoint and a conflicting override" $
+      forM_ [(files, [public]), ([("config.yaml", T.unlines (take 6 (T.lines cfg)))], [key]),
+             (files, [key, ("OPENAI_BASE_URL", "https://different.invalid/v1")])] $ \(f,e) -> do
+        result <- resolveIn f e Nothing
+        get "error" result `shouldSatisfy` (/= Nothing)
+
   describe "the removed Nous Portal provider" $ do
     let removed = obj [("error", obj [("message", str removedProviderMessage), ("code", str "provider_removed")])]
     it "is an error when config.yaml names it" $

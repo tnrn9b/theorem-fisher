@@ -16,6 +16,7 @@ module Fisher.Workflow.Plan
   , printArgv
   , claudeModel
   , nativeProvider
+  , checkCustomAuth
   , nativeOpenRouterModel
   , lessonsBlockFor
   , promptLessonsFor
@@ -35,7 +36,7 @@ import qualified Data.Text.IO as TIO
 import System.Environment (getExecutablePath)
 import System.FilePath (searchPathSeparator, (</>))
 
-import Fisher.Config (getPath, lessonsAutoJudged)
+import Fisher.Config (customModelRoute, getPath, lessonsAutoJudged, nativeProviderName)
 import Fisher.Lessons.Prompt (PromptLessons (..), promptLessonsAt)
 import Fisher.Role (PromptPart)
 import Fisher.Paths (expandUser)
@@ -64,16 +65,27 @@ claudeModel = "claude-opus-4-6"
 -- @fisher.autoformalize.native_provider@.
 nativeProvider :: Value -> [(String, String)] -> Either Text (Text, Text)
 nativeProvider cfg env =
-  let override = T.toLower (T.strip (T.pack (fromMaybe "" (lookup "FISHER_AUTOFORMALIZE_NATIVE_PROVIDER" env))))
-      configured = T.toLower (T.strip (pyStrOr (lookupKey "native_provider" (autoformalizeConfig cfg))))
-      chosen
-        | not (T.null override) = override
-        | not (T.null configured) = configured
-        | otherwise = "openrouter"
-   in case chosen of
+  case nativeProviderName cfg (T.pack <$> lookup "FISHER_AUTOFORMALIZE_NATIVE_PROVIDER" env) of
         "openrouter" -> Right ("openrouter", nativeOpenRouterModel)
         "anthropic" -> Right ("anthropic", claudeModel)
-        _ -> Left "`fisher.autoformalize.native_provider` must be one of: openrouter, anthropic."
+        "custom" -> do
+          (_, model) <- customModelRoute cfg (T.pack <$> lookup "OPENAI_BASE_URL" env)
+          Right ("custom", model)
+        _ -> Left "`fisher.autoformalize.native_provider` must be one of: openrouter, anthropic, custom."
+
+checkCustomAuth :: Value -> [(String, String)] -> (Text -> IO (Maybe Text)) -> IO (Either Text Text)
+checkCustomAuth cfg env stored = do
+  base <- value "OPENAI_BASE_URL"
+  key <- value "OPENAI_API_KEY"
+  pure $ do
+    (url, _) <- customModelRoute cfg base
+    case T.strip <$> key of
+      Just k | not (T.null k) -> Right url
+      _ -> Left "Set OPENAI_API_KEY for the custom endpoint in the environment or the Fisher home's .env."
+  where
+    value k = case lookup (T.unpack k) env of
+      Just v -> pure (Just (T.pack v))
+      Nothing -> stored k
 
 nativeOpenRouterModel :: Text
 nativeOpenRouterModel = "anthropic/claude-opus-4.6"
@@ -480,6 +492,10 @@ nativeAuthEnv li mode provider managed realHome lean = do
   let m = liMachine li
       env = liBaseEnv li
   case provider of
+    "custom" -> do
+      let stored = if liIncludePersisted li then liGetPersisted li else const (pure Nothing)
+      base <- checkCustomAuth (liConfig li) (envList env) stored >>= either' PreflightError
+      pure (setAll [("FISHER_HOME", mFisherHome m), ("OPENAI_BASE_URL", T.unpack base)])
     "anthropic" -> do
       auth <- claudeAuthPlan li mode realHome
       let backendHome = managed </> "fisher-home"
