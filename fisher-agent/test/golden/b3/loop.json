@@ -1717,32 +1717,7 @@
    },
    "init": {
     "stdout": "",
-    "requests": [
-     {
-      "method": "GET",
-      "url": "https://openrouter.ai/api/v1/models",
-      "headers": {},
-      "body": null
-     }
-    ],
-    "models_answer": {
-     "data": [
-      {
-       "id": "anthropic/claude-opus-4.6",
-       "context_length": 1000000,
-       "name": "Claude Opus 4.6"
-      },
-      {
-       "id": "tiny/model",
-       "context_length": 16000,
-       "name": "Tiny"
-      },
-      {
-       "id": "openai/gpt-5",
-       "context_length": 400000
-      }
-     ]
-    },
+    "requests": [],
     "tools": [
      "patch",
      "read_file",
