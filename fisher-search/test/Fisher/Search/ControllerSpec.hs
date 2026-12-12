@@ -70,8 +70,8 @@ spec = do
       stallVerdict rule p `shouldBe` Nothing
       stallVerdict rule (feed p (Drift 0.4)) `shouldBe` Nothing
       stallVerdict rule (feed p (Drift 0.5)) `shouldBe` Just (Stop StallDrift 1 0)
-    it "ignores NaN and negative Drift samples" $ do
-      let p = foldl feed emptyProgress [Drift (0 / 0), Drift (-0.5)]
+    it "ignores NaN, infinite, and negative Drift samples" $ do
+      let p = foldl feed emptyProgress [Drift (0 / 0), Drift (1 / 0), Drift (-1 / 0), Drift (-0.5)]
       pgDriftSamples p `shouldBe` 0
       pgMaxRde p `shouldBe` 0
       stallVerdict (StallRule 8 Nothing (Just 0.0)) p `shouldBe` Nothing

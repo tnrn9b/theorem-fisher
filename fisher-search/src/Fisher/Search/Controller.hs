@@ -95,7 +95,7 @@ feed p = \case
   Spent d -> p { pgDollars = pgDollars p + d, pgTotal = pgTotal p + d }
   Changed -> p { pgTurns = 0, pgDollars = 0, pgMaxRde = 0, pgDriftSamples = 0, pgChanged = True }
   Drift e
-    | isNaN e || e < 0 -> p
+    | isNaN e || isInfinite e || e < 0 -> p
     | otherwise -> p { pgMaxRde = max (pgMaxRde p) e, pgDriftSamples = pgDriftSamples p + 1 }
 
 -- | Turns are checked first, then dollars, then drift.  Before the target's

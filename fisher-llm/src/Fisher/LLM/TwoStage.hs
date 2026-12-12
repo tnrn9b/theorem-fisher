@@ -55,11 +55,12 @@ import Fisher.LLM.Normalize
 import Fisher.LLM.Types
   ( ApiMode (..)
   , Env (..)
+  , HttpReq (..)
   , Settings (..)
   , ToolCallingMode (..)
   , TwoStageConfig (..)
   )
-import Fisher.Py.Value (PyVal (..), dumpsUnicode, get, loads, obj, set, str)
+import Fisher.Py.Value (PyVal (..), delete, dumpsUnicode, get, loads, obj, set, str)
 
 -- | Result of a single model call (shared with "Fisher.LLM.Client").
 data CallResult
@@ -654,7 +655,8 @@ callModelTwoStage rt tr env s msgs =
 
     sendSingleChat :: Settings -> [PyVal] -> IO (Either LLMError CallResult)
     sendSingleChat s' msgs' =
-      let hr = Chat.chatRequest s' msgs'
+      let hr0 = Chat.chatRequest s' msgs'
+          hr = hr0 {hrBody = fmap (\b -> if get "tools" b == Just PNull then delete "tools" b else b) (hrBody hr0)}
        in sdkSend rt tr hr chatTimeouts >>= \case
             Left e -> pure (Left e)
             Right resp -> case loads (rBody resp) of
@@ -690,7 +692,7 @@ callModelTwoStage rt tr env s msgs =
 
     retryOrFallbackStage1 attempt accUsage curMsgs rawTxt err
       | attempt < 1 =
-          let allowedList = T.intercalate ", " ("reply" : toolNames)
+          let allowedList = T.intercalate ", " ("reply" : filter (/= "reply") toolNames)
               correction =
                 "Invalid selection ("
                   <> err

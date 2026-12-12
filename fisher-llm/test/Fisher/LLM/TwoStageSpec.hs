@@ -331,6 +331,7 @@ spec = do
       -- Stage 2a checks
       let b2 = maybe (obj []) id (hrBody (seen !! 1))
       has "response_format" b2 `shouldBe` False
+      has "tools" b2 `shouldBe` False
       get "messages" b2 `shouldBe` Just (PList msgs)
       -- Result checks
       case res of
