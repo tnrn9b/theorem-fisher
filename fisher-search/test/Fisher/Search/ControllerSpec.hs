@@ -8,6 +8,8 @@ import qualified Data.Text as T
 import Test.Hspec
 import Test.QuickCheck
 
+import Fisher.Learn.Drift (scoreLiveWorkerTurn)
+import Fisher.Learn.Mistakes (ToolCall (..))
 import Fisher.Search.Controller
 
 run :: StallRule -> [Signal] -> Maybe Stop
@@ -55,7 +57,26 @@ spec = do
       pgTotal p `shouldBe` 2.00
       pgDollars p `shouldBe` 1.00
     it "never stops on dollars when the rule has no dollar limit" $
-      run (StallRule 8 Nothing) (replicate 7 Turn ++ [Spent 1000]) `shouldBe` Nothing
+      run (StallRule 8 Nothing Nothing) (replicate 7 Turn ++ [Spent 1000]) `shouldBe` Nothing
+    it "stops on StallDrift when srMaxRde is reached" $
+      run (StallRule 8 (Just 1.50) (Just 0.5)) [Turn, Drift 0.6] `shouldBe` Just (Stop StallDrift 1 0)
+    it "does not stop on Drift when srMaxRde is Nothing" $
+      run defaultStallRule [Drift 0.9, Drift 1.5] `shouldBe` Nothing
+    it "clears drift pressure after Changed" $ do
+      let rule = StallRule 8 (Just 1.50) (Just 0.5)
+          p = foldl feed emptyProgress [Turn, Drift 0.8, Changed, Turn]
+      pgMaxRde p `shouldBe` 0
+      pgDriftSamples p `shouldBe` 0
+      stallVerdict rule p `shouldBe` Nothing
+      stallVerdict rule (feed p (Drift 0.4)) `shouldBe` Nothing
+      stallVerdict rule (feed p (Drift 0.5)) `shouldBe` Just (Stop StallDrift 1 0)
+    it "ignores NaN and negative Drift samples" $ do
+      let p = foldl feed emptyProgress [Drift (0 / 0), Drift (-0.5)]
+      pgDriftSamples p `shouldBe` 0
+      pgMaxRde p `shouldBe` 0
+      stallVerdict (StallRule 8 Nothing (Just 0.0)) p `shouldBe` Nothing
+    it "checks turns and dollars before drift" $
+      run (StallRule 8 (Just 1.50) (Just 0.5)) [Spent 2.0, Drift 0.9] `shouldBe` Just (Stop StallDollars 0 2.0)
     it "never stops while a change comes at least every 7 turns and under $1.50" $
       property $ \bs ->
         let sigs = concatMap blockSignals (bs :: [Block])
@@ -79,6 +100,31 @@ spec = do
         , row 3 "cost" (object [])
         ]
         `shouldBe` [Turn]
+    it "emits Spent without Turn when a cost row has substage=true" $
+      ledgerSignals "/w/F.lean"
+        [ row 1 "cost" (object ["substage" .= True, "dollars" .= (0.05 :: Double)])
+        , row 2 "cost" (object ["substage" .= False, "dollars" .= (0.10 :: Double)])
+        , row 3 "cost" (object ["substage" .= True])
+        ]
+        `shouldBe` [Spent 0.05, Turn, Spent 0.10]
+    it "parses drift and atc_gate rows, skipping null post_E for pre_E" $
+      ledgerSignals "/w/F.lean"
+        [ row 1 "drift" (object ["rde" .= (0.7 :: Double)])
+        , row 2 "atc_gate" (object ["post_E" .= A.Null, "pre_E" .= (0.65 :: Double)])
+        , row 3 "atc_gate" (object ["post_E" .= (0.4 :: Double), "pre_E" .= (0.9 :: Double)])
+        , row 4 "drift" (object ["post_e" .= (0.55 :: Double)])
+        , row 5 "drift" (object ["energy" .= (0.3 :: Double)])
+        , row 6 "drift" (object ["rde" .= A.Null])
+        ]
+        `shouldBe` [Drift 0.7, Drift 0.65, Drift 0.4, Drift 0.55, Drift 0.3]
+
+  describe "extractDriftEnergy" $ do
+    it "selects the first numeric field in priority order and skips null/non-numbers" $ do
+      extractDriftEnergy (object ["rde" .= (0.8 :: Double), "post_E" .= (0.2 :: Double)]) `shouldBe` Just 0.8
+      extractDriftEnergy (object ["post_E" .= A.Null, "pre_E" .= (0.65 :: Double)]) `shouldBe` Just 0.65
+      extractDriftEnergy (object ["post_E" .= (0.4 :: Double), "pre_E" .= (0.9 :: Double)]) `shouldBe` Just 0.4
+      extractDriftEnergy (object ["rde" .= ("bad" :: Text), "energy" .= (0.3 :: Double)]) `shouldBe` Just 0.3
+      extractDriftEnergy A.Null `shouldBe` Nothing
 
   describe "lastAssistant" $
     it "returns the last assistant text" $
@@ -102,6 +148,7 @@ spec = do
     it "has display text" $ do
       stopReasonText StallTurns `shouldBe` "turns"
       stopReasonText StallDollars `shouldBe` "dollars"
+      stopReasonText StallDrift `shouldBe` "drift"
       map modelFailureText [Unavailable, NoTools, RateLimited]
         `shouldBe` ["unavailable model", "no tool support", "rate limited"]
 
@@ -143,3 +190,23 @@ spec = do
       T.isPrefixOf "[...]\n" out `shouldBe` True
     it "leaves a short text alone" $
       cap2000 "short" `shouldBe` "short"
+
+  describe "scoreLiveWorkerTurn" $ do
+    it "returns 0.0 for clean worker turns" $ do
+      let readCall = ToolCall 1 "read_file" (Just (object ["path" .= ("F.lean" :: Text)])) Nothing
+          goalCall = ToolCall 2 "lean_goal" (Just (object ["file" .= ("F.lean" :: Text)])) Nothing
+      scoreLiveWorkerTurn "Inspecting the goal state." [readCall, goalCall] `shouldBe` 0.0
+      scoreLiveWorkerTurn "NOTE: proved by simp." [] `shouldBe` 0.0
+    it "returns positive energy for repeated identical tool calls (3x)" $ do
+      let mkCall i = ToolCall i "read_file" (Just (object ["path" .= ("F.lean" :: Text)])) Nothing
+      scoreLiveWorkerTurn "" [mkCall 1, mkCall 2, mkCall 3] `shouldSatisfy` (> 0.0)
+    it "returns positive energy for forbidden axioms and role-drifting prose" $ do
+      let axiomWrite =
+            ToolCall
+              1
+              "write_file"
+              (Just (object ["path" .= ("F.lean" :: Text), "content" .= ("axiom cheat : False\n" :: Text)]))
+              Nothing
+      scoreLiveWorkerTurn "" [axiomWrite] `shouldSatisfy` (> 0.0)
+      scoreLiveWorkerTurn "Let us propose a split into two sublemmas." [] `shouldSatisfy` (> 0.0)
+      scoreLiveWorkerTurn "FALSE: the theorem fails" [] `shouldSatisfy` (> 0.0)

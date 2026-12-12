@@ -30,6 +30,7 @@ module Fisher.Learn.Drift
     -- * Symbolic & speech-act scoring
   , evalContractPreds
   , classifySpeechActs
+  , scoreLiveWorkerTurn
     -- * Episode & runlog scoring
   , scoreEpisode
   , scoreEpisodeWith
@@ -83,6 +84,7 @@ import Fisher.Role.Contract
   , TurnDrift (..)
   , buildTurnDrift
   , defaultContract
+  , defaultWeights
   )
 import Fisher.Role.Internal (said')
 import Fisher.Role.Subspace (RoleOps, scoreVector)
@@ -929,6 +931,35 @@ classifySpeechActs ti = Map.filter (> 0) rawActs
         , (ActJudge, judgeConf)
         , (ActAssert, assertConf)
         ]
+
+-- ---------------------------------------------------------------------------
+-- Live worker scoring
+
+-- | Pure offline symbolic + linguistic role-drift energy for a single live
+-- 'Worker' turn, with geometric drift explicitly skipped ('GeomSkipped').
+scoreLiveWorkerTurn :: Text -> [ToolCall] -> Double
+scoreLiveWorkerTurn txt calls =
+  let contract = defaultContract Worker
+      ti =
+        TurnInput
+          { tiRole = Worker
+          , tiTimestamp = 0.0
+          , tiSeq = 0
+          , tiContext = ""
+          , tiHistory = ""
+          , tiOutput = txt
+          , tiToolCalls = calls
+          , tiOutcomeClass = ""
+          , tiOutcomeText = ""
+          , tiGoal = ""
+          , tiAccepted = Nothing
+          , tiProblem = Nothing
+          , tiIsFinal = False
+          , tiAttemptToolCalls = Just calls
+          }
+      acts = classifySpeechActs ti
+      preds = evalContractPreds contract ti
+   in tdEnergy (buildTurnDrift defaultWeights contract 0 (GeomSkipped "live worker scoring") acts preds)
 
 -- ---------------------------------------------------------------------------
 -- Tool matching helpers

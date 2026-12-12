@@ -563,6 +563,19 @@ controllerSpec = describe "the controller in graph mode" $ do
     [(m, why) | NodeTierSkipped _ m why <- oEvents o] `shouldBe` [(ma, "no tool support")]
     statusOf o "r1" `shouldBe` NFailed "nothing left to try"
 
+  it "a StallDrift stop on tier 0 logs drift and escalates the goal to tier 1" $ do
+    let stopDrift = Stop StallDrift 3 0.12
+    o <- runG tiered oneRoot [("r1", [bad {rStop = Just stopDrift, rDollars = Just 0.12}, ok {rDollars = Just 0.40}])] []
+    [(a, why, turns, d) | NodeStopped _ a _ why turns d <- oEvents o] `shouldBe` [(1, "drift", 3, 0.12)]
+    [(f, t) | NodeEscalated _ _ f t <- oEvents o] `shouldBe` [(0, 1)]
+    map asTier (oSpecs o) `shouldBe` [Just 0, Just 1]
+    map asModel (oSpecs o) `shouldBe` [Just ma, Just mb]
+    map arStopped (grAttempts (oRep o)) `shouldBe` [Just stopDrift, Nothing]
+    statusOf o "r1" `shouldBe` NProved
+    case field "attempts" (graphReportJson [] (oRep o)) of
+      Just (A.Array as) -> map (field "stopped") (toList as) `shouldBe` [Just (A.String "drift"), Just A.Null]
+      other -> expectationFailure (show other)
+
   it "the controller's events and report fields in JSON" $ do
     encodeT (graphEventJson (NodeTierChosen 2 7 4 1 mb)) `shouldBe`
       encodeT (A.object ["event" A..= ("tier chosen" :: Text), "t" A..= (2 :: Double), "attempt" A..= (7 :: Int), "node" A..= (4 :: Int), "tier" A..= (1 :: Int), "model" A..= mb])

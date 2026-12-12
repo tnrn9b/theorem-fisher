@@ -11,6 +11,7 @@ module Fisher.Search.Controller
   , emptyProgress
   , feed
   , stallVerdict
+  , extractDriftEnergy
   , ledgerSignals
   , lastAssistant
   , ModelFailure (..)
@@ -28,14 +29,14 @@ import Data.Aeson (FromJSON, ToJSON, Value (..))
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Map.Strict as M
-import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Maybe (listToMaybe)
 import Data.Scientific (toRealFloat)
 import qualified Data.Set as S
 import Data.Text (Text)
 import qualified Data.Text as T
 import GHC.Generics (Generic)
 
-data StopReason = StallTurns | StallDollars deriving (Eq, Show, Generic)
+data StopReason = StallTurns | StallDollars | StallDrift deriving (Eq, Show, Generic)
 
 -- | Generic: the constructor's name as a string.
 instance ToJSON StopReason
@@ -46,6 +47,7 @@ stopReasonText :: StopReason -> Text
 stopReasonText = \case
   StallTurns -> "turns"
   StallDollars -> "dollars"
+  StallDrift -> "drift"
 
 -- | Why and where a goal was stopped: turns and dollars since the last change.
 data Stop = Stop { stReason :: StopReason, stTurns :: Int, stDollars :: Double }
@@ -56,17 +58,23 @@ instance ToJSON Stop
 
 instance FromJSON Stop
 
--- | Stop after this many turns, or this many dollars, without a change to the
--- target.  Nothing for dollars means the turn rule only.
-data StallRule = StallRule { srTurns :: Int, srDollars :: Maybe Double }
+-- | Stop after this many turns, or this many dollars, or when observed role
+-- drift energy reaches 'srMaxRde', without a change to the target.  Nothing
+-- disables that limit.
+data StallRule = StallRule
+  { srTurns :: Int
+  , srDollars :: Maybe Double
+  , srMaxRde :: Maybe Double
+  }
+  deriving (Eq, Show)
 
 defaultStallRule :: StallRule
-defaultStallRule = StallRule 8 (Just 1.50)
+defaultStallRule = StallRule 8 (Just 1.50) Nothing
 
-data Signal = Turn | Spent Double | Changed deriving (Eq, Show)
+data Signal = Turn | Spent Double | Changed | Drift Double deriving (Eq, Show)
 
--- | Work since the last change (turns, dollars), the total spend, and the last
--- assistant text seen.
+-- | Work since the last change (turns, dollars, peak drift energy), the total
+-- spend, and the last assistant text seen.
 data Progress = Progress
   { pgTurns :: Int
   , pgDollars :: Double
@@ -74,40 +82,65 @@ data Progress = Progress
   , pgLastText :: Maybe Text
   , pgChanged :: Bool
   -- ^ the target has changed at least once
+  , pgMaxRde :: Double
+  , pgDriftSamples :: Int
   }
 
 emptyProgress :: Progress
-emptyProgress = Progress 0 0 0 Nothing False
+emptyProgress = Progress 0 0 0 Nothing False 0 0
 
 feed :: Progress -> Signal -> Progress
 feed p = \case
   Turn -> p { pgTurns = pgTurns p + 1 }
   Spent d -> p { pgDollars = pgDollars p + d, pgTotal = pgTotal p + d }
-  Changed -> p { pgTurns = 0, pgDollars = 0, pgChanged = True }
+  Changed -> p { pgTurns = 0, pgDollars = 0, pgMaxRde = 0, pgDriftSamples = 0, pgChanged = True }
+  Drift e
+    | isNaN e || e < 0 -> p
+    | otherwise -> p { pgMaxRde = max (pgMaxRde p) e, pgDriftSamples = pgDriftSamples p + 1 }
 
--- | Turns are checked first.  Before the target's first change the turn
--- limit is doubled: an attempt reads the goal and its context before it
--- edits (a cheap model that closed a TWISTED goal made 9 calls first).
+-- | Turns are checked first, then dollars, then drift.  Before the target's
+-- first change the turn limit is doubled: an attempt reads the goal and its
+-- context before it edits (a cheap model that closed a TWISTED goal made 9
+-- calls first).
 stallVerdict :: StallRule -> Progress -> Maybe Stop
-stallVerdict (StallRule t0 md) p
+stallVerdict (StallRule t0 md mr) p
   | pgTurns p >= t = Just (Stop StallTurns (pgTurns p) (pgDollars p))
   | Just d <- md, pgDollars p >= d = Just (Stop StallDollars (pgTurns p) (pgDollars p))
+  | Just r <- mr, pgDriftSamples p > 0, pgMaxRde p >= r = Just (Stop StallDrift (pgTurns p) (pgDollars p))
   | otherwise = Nothing
   where
     t = if pgChanged p then t0 else 2 * t0
 
+-- | Extract the first numeric drift energy from a JSON event payload,
+-- inspecting @"rde"@, @"post_E"@, @"pre_E"@, @"post_e"@, and @"energy"@ in
+-- order and skipping @null@ or non-numeric values.
+extractDriftEnergy :: Value -> Maybe Double
+extractDriftEnergy v =
+  listToMaybe
+    [ toRealFloat n
+    | k <- ["rde", "post_E", "pre_E", "post_e", "energy"]
+    , Just (Number n) <- [field k v]
+    ]
+
 -- | Signals from ledger rows (seq, kind, data) in seq order.  A cost row is a
--- turn (and spend when it has a dollar figure), and a step on the target path
--- is a change.
+-- turn (unless tagged @"substage": true@) and spend when it has a dollar
+-- figure, a step on the target path is a change, and @"drift"@ / @"atc_gate"@
+-- rows emit 'Drift' when a numeric energy is present.
 ledgerSignals :: FilePath -> [(Int, Text, Value)] -> [Signal]
 ledgerSignals target = concatMap signal
   where
     -- A turn is one model call, which the agent records as a cost row as it
     -- happens; its message rows are written only when the session ends, so
-    -- they cannot pace a live attempt.
+    -- they cannot pace a live attempt.  Two-stage routing sub-calls mark
+    -- their cost rows with @"substage": true@ so their spend counts without
+    -- consuming an extra turn.
     signal (_, kind, v) = case kind of
-      "cost" -> Turn : [Spent (toRealFloat n) | Just (Number n) <- [field "dollars" v]]
+      "cost" ->
+        [Turn | field "substage" v /= Just (Bool True)]
+          <> [Spent (toRealFloat n) | Just (Number n) <- [field "dollars" v]]
       "step" | field "path" v == Just (String (T.pack target)) -> [Changed]
+      "drift" -> [Drift e | Just e <- [extractDriftEnergy v]]
+      "atc_gate" -> [Drift e | Just e <- [extractDriftEnergy v]]
       _ -> []
 
 field :: Text -> Value -> Maybe Value
