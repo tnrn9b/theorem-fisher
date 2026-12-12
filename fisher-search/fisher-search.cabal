@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -14,6 +14,7 @@ build-type:     Simple
 
 library
   exposed-modules:
+      Fisher.Learn.Drift
       Fisher.Learn.Judge
       Fisher.Learn.Lessons
       Fisher.Learn.Mine
@@ -79,12 +80,14 @@ library
     , text
     , time
     , unix
+    , vector
   default-language: GHC2021
 
 test-suite fisher-search-test
   type: exitcode-stdio-1.0
   main-is: Spec.hs
   other-modules:
+      Fisher.Learn.DriftSpec
       Fisher.Learn.JudgeSpec
       Fisher.Learn.LessonsSpec
       Fisher.Learn.MineSpec
@@ -171,4 +174,5 @@ test-suite fisher-search-test
     , text
     , time
     , unix
+    , vector
   default-language: GHC2021

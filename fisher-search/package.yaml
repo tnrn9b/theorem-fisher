@@ -30,6 +30,7 @@ dependencies:
 - text
 - time
 - unix
+- vector
 
 library:
   source-dirs: src
