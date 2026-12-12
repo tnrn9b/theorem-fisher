@@ -605,7 +605,7 @@ runHygieneCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fis
           { trDefinitions = [mkDef "read_file", mkDef "write_file"]
           , trPrinted = []
           , trCall = \nm args _ _ -> do
-              modifyIORef invoked (<> [(nm, args)])
+              atomicModifyIORef' invoked (\xs -> (xs <> [(nm, args)], ()))
               toolFn nm args
           , trEmoji = const Nothing
           , trReadFilesSummary = \_ -> pure []
@@ -633,7 +633,7 @@ runHygieneCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fis
           , envConfig = PDict []
           , envCallbacks =
               noCallbacks
-                { cbToolDone = Just (\_ cid nm _ res -> modifyIORef doneEvs (<> [(nm, cid, res)])) }
+                { cbToolDone = Just (\_ cid nm _ res -> atomicModifyIORef' doneEvs (\xs -> (xs <> [(nm, cid, res)], ()))) }
           , envWarn = \_ -> pure ()
           , envPromptHook = pure
           , envWriteFiles = False
