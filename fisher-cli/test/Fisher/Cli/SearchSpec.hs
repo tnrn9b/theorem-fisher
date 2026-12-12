@@ -1491,9 +1491,8 @@ driftSearchSpec = describe "--drift and fisher.drift.enabled" $ do
             KM.lookup "runs_scored" d `shouldBe` Just (A.Number 1)
             KM.lookup "total_turns" d `shouldBe` Just (A.Number 1)
             KM.lookup "output_tokens" d `shouldBe` Just (A.Number 500)
-            case KM.lookup "geom_mode" d of
-              Just (A.String gm) -> gm `shouldSatisfy` T.isPrefixOf "skipped:"
-              other -> expectationFailure ("unexpected geom_mode: " <> show other)
+            KM.lookup "geom_mode" d
+              `shouldBe` Just (A.String "skipped: no embedding URL configured (set fisher.drift.embedding.url in config.yaml)")
           other -> expectationFailure ("expected drift object, got: " <> show other)
         _ -> expectationFailure "expected Object"
 

@@ -144,7 +144,14 @@ reviewJobFor :: Text -> Text -> Plan -> PromptPart -> AgentM 'Verifier (Asked Sp
 reviewJobFor goal stmt p board =
   askTwice (retryMessages (reviewMessages stmt (plBlueprint p) (plLean p) board)) static readReview'
   where
-    ctx = T.stripEnd stmt <> "\n" <> saidText (plBlueprint p)
+    lemmaNames = map fst (skLemmas (plSketch p))
+    ctx =
+      T.intercalate "\n" . filter (not . T.null) $
+        [ if null lemmaNames then "" else "Lemmas: " <> T.intercalate ", " lemmaNames
+        , T.stripEnd stmt
+        , T.stripEnd (saidText (plLean p))
+        , T.stripEnd (saidText (plBlueprint p))
+        ]
     hist = partText board
     readReview' s = case parseReview s of
       Left e -> roleTurnEvent "review" goal ctx hist (saidText s) False (Just e) >> pure (Left e)

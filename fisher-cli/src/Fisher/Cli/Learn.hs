@@ -67,8 +67,8 @@ import Fisher.Learn.Drift
   , EpisodeInput (..)
   , loadSearchEpisode
   , loadSingleRunEpisode
-  , scoreEpisode
-  , scoreRunlog
+  , scoreEpisodesBatchWith
+  , scoreRunlogWith
   , summarizeEpisodes
   )
 import Fisher.Learn.Policy
@@ -237,9 +237,9 @@ runLearnDrift env mProject mSince mKind mBackend mModel mBaseline mBaselineRc no
             mBaseRc <- case mBaselineRc of
               Just rc -> pure (Just rc)
               Nothing -> case mBaseline of
-                Just arm -> computeBaselineRc rl defaultWeights enc mOps since' key kind' arm
+                Just arm -> computeBaselineRc rl defaultWeights enc mOps mFallbackWhy since' key kind' arm
                 Nothing -> pure Nothing
-            ds <- scoreRunlog rl defaultWeights enc mOps since' key kind' mBackend mModel mBaseRc
+            ds <- scoreRunlogWith rl defaultWeights enc mOps mFallbackWhy since' key kind' mBackend mModel mBaseRc
             pure (ds, mFallbackWhy, mBaseRc)
       case res of
         Left e
@@ -317,14 +317,15 @@ computeBaselineRc ::
   DriftWeights ->
   BehaviorEncoder ->
   Maybe (Map.Map Role RoleOps) ->
+  Maybe Text ->
   Maybe Double ->
   Maybe Text ->
   Maybe RunKind ->
   Text ->
   IO (Maybe Double)
-computeBaselineRc rl weights encoder mOps mSince mProjectKey mKind arm = do
+computeBaselineRc rl weights encoder mOps mSkipWhy mSince mProjectKey mKind arm = do
   rows <- listRuns rl mSince mProjectKey mKind 0
-  let matching = [r | r <- rows, rrBackend r == Just arm || rrModel r == Just arm]
+  let matching = filter matchesArm rows
       leafs = filter (not . isParentKind . rrKind) matching
       chosen = case mKind of
         Just _ -> matching
@@ -336,11 +337,18 @@ computeBaselineRc rl weights encoder mOps mSince mProjectKey mKind arm = do
   if null nonEmpty
     then pure Nothing
     else do
-      scored <- mapM (scoreEpisode weights encoder mOps) nonEmpty
+      scored <- scoreEpisodesBatchWith weights encoder mOps mSkipWhy nonEmpty
       let s = summarizeEpisodes Nothing scored 0
       pure (if dsTotalTurns s > 0 then Just (dsRc s) else Nothing)
   where
     isParentKind k = k `elem` [SearchRun, BenchImport, ImportRun]
+    matchesArm r =
+      rrModel r == Just arm
+        || case rrBackend r of
+          Nothing -> False
+          Just rb
+            | isParentKind (rrKind r) -> arm == rb || arm `elem` T.splitOn "," rb
+            | otherwise -> arm == rb
 
 tableHeader :: Text
 tableHeader = row ["arm", "attempts", "closes", "rate", "$/close", "closes/h"]

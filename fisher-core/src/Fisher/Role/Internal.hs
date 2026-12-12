@@ -13,6 +13,8 @@
 --   @oneLineOf@ of a reply) and the 'PromptPart' constructor (@askTwice@
 --   puts a role's refused reply into the same role's second call).
 -- * "Fisher.Learn.Judge": 'said'' (its @parseVerdict@).
+-- * "Fisher.Learn.Drift": 'said'' (to wrap logged output strings for
+--   @parseReview@, @parseFalse@, and @parseVerdict@).
 -- * Tests: "Fisher.RoleSpec" ('said'', 'untilStable'),
 --   "Fisher.Learn.JudgeSpec", "Fisher.Search.GraphRunSpec",
 --   "Fisher.Search.ReviewSpec" and "Fisher.Search.SplitSpec" ('said'', to

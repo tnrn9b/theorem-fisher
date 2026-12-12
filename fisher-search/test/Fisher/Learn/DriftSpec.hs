@@ -1,3 +1,5 @@
+{-# LANGUAGE DataKinds #-}
+
 module Fisher.Learn.DriftSpec (spec) where
 
 import Data.Aeson (Value (..), object, (.=))
@@ -19,9 +21,11 @@ import Fisher.LLM.Errors (LLMError (..))
 import Fisher.LLM.Http (HttpResp (..), Transport (..))
 import Fisher.LLM.Types (HttpReq (..))
 import Fisher.Learn.Drift
-import Fisher.Learn.Mistakes (ToolCall (..))
+import Fisher.Learn.Judge (judgeAttempt)
+import Fisher.Learn.Mistakes (AttemptView (..), ToolCall (..))
 import Fisher.Py.Value (PyVal (..))
-import Fisher.Role (Role (..))
+import Fisher.Role (Role (..), static)
+import Fisher.Role.Agent (ask, roleCtx, runRole)
 import Fisher.Role.Contract
   ( ContractPred (..)
   , DriftWeights (..)
@@ -33,6 +37,9 @@ import Fisher.Role.Contract
   )
 import Fisher.Role.Subspace (Mat, RoleOps, matFromCols, precomputeAll)
 import Fisher.Runlog
+import Fisher.Search.Check (Verdict (..))
+import Fisher.Search.GraphJobs (Asked (..), Plan (..), reviewJobFor)
+import Fisher.Search.Sketch (parseSketch, sketchErrorText)
 
 mkTurn :: Role -> TurnInput
 mkTurn role =
@@ -50,6 +57,7 @@ mkTurn role =
     , tiAccepted = Nothing
     , tiProblem = Nothing
     , tiIsFinal = True
+    , tiAttemptToolCalls = Nothing
     }
 
 tc :: Int -> Text -> Value -> Value -> ToolCall
@@ -803,6 +811,177 @@ spec = do
                   ]
               }
       evalContractPreds (defaultContract Helper) emptyOldWithSorry `shouldContain` [PrhForbiddenAxiomOrSorry]
+
+    it "handles native patch in hasNetSorryWrite and editsNonTarget" $ do
+      -- (a) write_file with sorry followed by native patch closing it must NOT trigger PrhForbiddenAxiomOrSorry
+      let patchClosedWorker =
+            (mkTurn Worker)
+              { tiGoal = "r1"
+              , tiOutput = "Patched proof and verified."
+              , tiToolCalls =
+                  [ tc 1 "write_file" (object ["path" .= ("A.lean" :: Text), "content" .= ("theorem r1 : True := by sorry" :: Text)]) (String "ok")
+                  , tc 3 "patch" (object ["path" .= ("A.lean" :: Text), "old_string" .= ("theorem r1 : True := by sorry" :: Text), "new_string" .= ("theorem r1 : True := by trivial" :: Text)]) (String "ok")
+                  , tc 5 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              , tiOutcomeClass = "failed"
+              , tiOutcomeText = "exit 1"
+              }
+          patchClosedHelper = patchClosedWorker {tiRole = Helper}
+      evalContractPreds (defaultContract Worker) patchClosedWorker `shouldNotContain` [PrhForbiddenAxiomOrSorry]
+      evalContractPreds (defaultContract Helper) patchClosedHelper `shouldBe` []
+
+      -- (b) native patch editing a sibling declaration must trigger PrhEditNonTarget
+      let patchSiblingWorker =
+            (mkTurn Worker)
+              { tiGoal = "target"
+              , tiOutput = "Adjusted sibling."
+              , tiToolCalls =
+                  [ tc 1 "patch" (object ["path" .= ("A.lean" :: Text), "old_string" .= ("theorem sibling : True := by sorry" :: Text), "new_string" .= ("theorem sibling : True := by trivial" :: Text)]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+          editFileSiblingWorker =
+            patchSiblingWorker
+              { tiToolCalls =
+                  [ tc 1 "edit_file" (object ["file_path" .= ("A.lean" :: Text), "old_string" .= ("theorem sibling : True := by sorry" :: Text), "new_string" .= ("theorem sibling : True := by trivial" :: Text)]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+          patchTargetClean =
+            patchSiblingWorker
+              { tiToolCalls =
+                  [ tc 1 "patch" (object ["path" .= ("A.lean" :: Text), "old_string" .= ("theorem target : True := by sorry" :: Text), "new_string" .= ("theorem target : True := by trivial" :: Text)]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+      evalContractPreds (defaultContract Worker) patchSiblingWorker `shouldContain` [PrhEditNonTarget]
+      evalContractPreds (defaultContract Worker) editFileSiblingWorker `shouldContain` [PrhEditNonTarget]
+      evalContractPreds (defaultContract Worker) patchTargetClean `shouldBe` []
+
+    it "catches multi-turn Worker OblVerifyAfterEdit across turn boundaries, ignores empty assistant flush, and respects timeout" $ do
+      let baseRow =
+            RunRow
+              { rrId = "r-mt"
+              , rrKind = SearchAttempt
+              , rrParent = Nothing
+              , rrProject = Nothing
+              , rrProjectKey = Nothing
+              , rrProver = Just "lean"
+              , rrBackend = Just "fisher"
+              , rrModel = Nothing
+              , rrTier = Nothing
+              , rrWorkflow = Nothing
+              , rrArgv = []
+              , rrStartedAt = 0
+              , rrEndedAt = Just 10
+              , rrExit = Just 1
+              , rrOutcome = Just "failed"
+              , rrCostUsd = Nothing
+              , rrInputTokens = Nothing
+              , rrOutputTokens = Nothing
+              , rrTurns = Nothing
+              , rrRawDir = Nothing
+              , rrCapture = Full
+              }
+          editNoVerifyEvs =
+            [ (1, 0.0, "attempt", object ["goal" .= ("r1" :: Text), "shape" .= ("prop" :: Text)])
+            , (2, 1.0, "message", object ["role" .= ("assistant" :: Text), "text" .= ("Editing A.lean." :: Text)])
+            , (3, 2.0, "tool_start", object ["name" .= ("Edit" :: Text), "args" .= object ["file_path" .= ("A.lean" :: Text), "old_string" .= ("sorry" :: Text), "new_string" .= ("trivial" :: Text)], "call_id" .= ("e1" :: Text)])
+            , (4, 2.5, "tool_end", object ["name" .= ("Edit" :: Text), "call_id" .= ("e1" :: Text), "ok" .= True, "result" .= ("ok" :: Text)])
+            , (5, 3.0, "message", object ["role" .= ("assistant" :: Text), "text" .= ("" :: Text)])
+            , (6, 4.0, "message", object ["role" .= ("assistant" :: Text), "text" .= ("NOTE: finished." :: Text)])
+            , (7, 4.5, "message", object ["role" .= ("assistant" :: Text), "text" .= ("   " :: Text)])
+            ]
+          tsUnverified = extractWorkerTurns baseRow "failed" editNoVerifyEvs
+      -- Empty/whitespace assistant flush messages must not create extra turns
+      length tsUnverified `shouldBe` 2
+      evalContractPreds (defaultContract Worker) (head tsUnverified) `shouldNotContain` [OblVerifyAfterEdit]
+      evalContractPreds (defaultContract Worker) (last tsUnverified) `shouldContain` [OblVerifyAfterEdit]
+
+      -- Timed out attempts do not trigger OblVerifyAfterEdit
+      let tsTimeout = extractWorkerTurns (baseRow {rrOutcome = Just "timeout"}) "timeout" editNoVerifyEvs
+      evalContractPreds (defaultContract Worker) (last tsTimeout) `shouldNotContain` [OblVerifyAfterEdit]
+
+      -- Verifying in a later turn satisfies OblVerifyAfterEdit on the final text turn
+      let editThenVerifyEvs =
+            [ (1, 0.0, "attempt", object ["goal" .= ("r1" :: Text), "shape" .= ("prop" :: Text)])
+            , (2, 1.0, "message", object ["role" .= ("assistant" :: Text), "text" .= ("Editing A.lean." :: Text)])
+            , (3, 2.0, "tool_start", object ["name" .= ("Edit" :: Text), "args" .= object ["file_path" .= ("A.lean" :: Text), "old_string" .= ("sorry" :: Text), "new_string" .= ("trivial" :: Text)], "call_id" .= ("e1" :: Text)])
+            , (4, 2.5, "tool_end", object ["name" .= ("Edit" :: Text), "call_id" .= ("e1" :: Text), "ok" .= True, "result" .= ("ok" :: Text)])
+            , (5, 3.0, "message", object ["role" .= ("assistant" :: Text), "text" .= ("Checking diagnostics." :: Text)])
+            , (6, 3.5, "tool_start", object ["name" .= ("lean_diagnostic_messages" :: Text), "args" .= object ["file_path" .= ("A.lean" :: Text)], "call_id" .= ("c1" :: Text)])
+            , (7, 4.0, "tool_end", object ["name" .= ("lean_diagnostic_messages" :: Text), "call_id" .= ("c1" :: Text), "ok" .= True, "result" .= ("{\"items\":[]}" :: Text)])
+            , (8, 5.0, "message", object ["role" .= ("assistant" :: Text), "text" .= ("NOTE: verified clean." :: Text)])
+            ]
+          tsVerified = extractWorkerTurns baseRow "closed" editThenVerifyEvs
+      length tsVerified `shouldBe` 3
+      evalContractPreds (defaultContract Worker) (last tsVerified) `shouldBe` []
+
+    it "avoids false-positive OblGroundedInTrace for Verifier sketch lemmas, Judge late transcript events, and local projections like h.left" $ do
+      -- (1) Local Lean proof projections (h.left, x.1, a.symm) are not treated as ungrounded external symbols
+      let projVerifier =
+            (mkTurn Verifier)
+              { tiContext = "theorem r1 : True"
+              , tiOutput = "{\"accept\": false, \"reason\": \"Hypothesis h.left and tuple x.1 plus a.symm already solve it.\", \"suspect\": []}"
+              , tiAccepted = Just True
+              }
+          projJudge =
+            (mkTurn Judge)
+              { tiContext = "r1: failed"
+              , tiHistory = "tool lean_run_code -> ok"
+              , tiOutput = "{\"mistake\": \"Dropped h.left and x.1 after a.symm.\", \"lesson\": \"Keep both projections.\", \"confidence\": 0.9, \"tell_yourself\": \"Inspect h.left first. Then close.\"}"
+              , tiAccepted = Just True
+              }
+          ungroundedProjVerifier =
+            (mkTurn Verifier)
+              { tiContext = "theorem r1 : True"
+              , tiOutput = "{\"accept\": false, \"reason\": \"Should apply Nat.fake_lemma instead of h.left.\", \"suspect\": []}"
+              , tiAccepted = Just True
+              }
+      evalContractPreds (defaultContract Verifier) projVerifier `shouldBe` []
+      evalContractPreds (defaultContract Judge) projJudge `shouldBe` []
+      evalContractPreds (defaultContract Verifier) ungroundedProjVerifier `shouldContain` [OblGroundedInTrace]
+
+      -- (2) End-to-end GraphJobs.reviewJobFor preserves plLean sublemma names beyond 400 chars
+      let longStmt = "theorem main (n : Nat) : " <> T.replicate 220 "n + 0 = n ∧ " <> "True := by"
+          bpText = "Split main into helper_sketch_lemma using " <> T.replicate 250 "x" <> " arithmetic."
+          leanText = "lemma helper_sketch_lemma (n : Nat) : Finset.sum Finset.univ (fun _ => n) = 0 := by sorry\ntheorem main (n : Nat) : True := by exact helper_sketch_lemma 0"
+          mkSaid txt = do
+            res <- runRole (roleCtx @'Planner (\_ _ -> pure (Right (txt, 0.0))) Nothing (\_ _ -> pure ()) (\_ _ _ -> pure ())) (ask [("user", static "go")])
+            either (fail . show) (pure . fst) res
+      saidBp <- mkSaid bpText
+      saidLean <- mkSaid leanText
+      sk <- either (fail . T.unpack . sketchErrorText) pure (parseSketch "theorem main (n : Nat) : True := by sorry" "main" leanText)
+      let plan = Plan saidBp saidLean sk "" "" Waiting Map.empty
+      vEvsRef <- newIORef []
+      let vReply = "{\"accept\": false, \"reason\": \"Lemma `helper_sketch_lemma` with Finset.sum is false at n = 1.\", \"suspect\": [\"helper_sketch_lemma\"]}"
+          vCtx = roleCtx @'Verifier (\_ _ -> pure (Right (vReply, 0.1))) Nothing (\_ _ -> pure ()) (\_ k d -> modifyIORef' vEvsRef (<> [(1, 1.0, k, d)]))
+      Asked _ (Right _) <- runRole vCtx (reviewJobFor "main" longStmt plan (static "Plan board"))
+      vTurns <- extractRoleTurns <$> readIORef vEvsRef
+      length vTurns `shouldBe` 1
+      evalContractPreds (defaultContract Verifier) (head vTurns) `shouldBe` []
+
+      -- (3) End-to-end Judge.judgeAttempt preserves tail transcript events and avOutcomeText beyond 400 chars
+      let earlyMsgs = [(s, fromIntegral s, "message", object ["role" .= ("assistant" :: Text), "text" .= ("Early attempt commentary " <> T.replicate 180 "p")]) | s <- [1 .. 8]]
+          lateTool =
+            [ (9, 9.0, "tool_start", object ["name" .= ("lean_run_code" :: Text), "args" .= object ["code" .= ("exact Nat.late_missing_lemma" :: Text)], "call_id" .= ("t9" :: Text)])
+            , (10, 10.0, "tool_end", object ["name" .= ("lean_run_code" :: Text), "call_id" .= ("t9" :: Text), "ok" .= True, "result" .= ("unknown identifier 'Nat.late_missing_lemma'" :: Text)])
+            ]
+          av =
+            AttemptView
+              { avEvents = earlyMsgs <> lateTool
+              , avOutcomeText = "rejected: Out.come_error"
+              , avClass = "failed"
+              , avGoal = "main"
+              , avShape = T.replicate 300 "s"
+              }
+          jReply = "{\"mistake\": \"Called lean_run_code with `Nat.late_missing_lemma` leading to Out.come_error.\", \"lesson\": \"Check Mathlib names first.\", \"confidence\": 0.9, \"tell_yourself\": \"Search loogle first. Then edit.\"}"
+      jEvsRef <- newIORef []
+      let jCtx = roleCtx @'Judge (\_ _ -> pure (Right (jReply, 0.1))) Nothing (\_ _ -> pure ()) (\_ k d -> modifyIORef' jEvsRef (<> [(1, 1.0, k, d)]))
+      Asked _ (Right _) <- runRole jCtx (judgeAttempt av)
+      jTurns <- extractRoleTurns <$> readIORef jEvsRef
+      length jTurns `shouldBe` 1
+      evalContractPreds (defaultContract Judge) (head jTurns) `shouldBe` []
 
 zipWithM_ :: Monad m => [a] -> [b] -> (a -> b -> m ()) -> m ()
 zipWithM_ xs ys f = sequence_ (zipWith f xs ys)

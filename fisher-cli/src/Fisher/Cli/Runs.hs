@@ -46,7 +46,7 @@ import Options.Applicative
 import Fisher.Cli.Drift (showEpisodeDriftLines, withDriftScorer)
 import Fisher.Cli.RunsImport (findReports, importSearchDir, importSessions)
 import Fisher.LLM.Http (Transport)
-import Fisher.Learn.Drift (loadSearchEpisode, loadSingleRunEpisode, scoreEpisode)
+import Fisher.Learn.Drift (loadSearchEpisode, loadSingleRunEpisode, scoreEpisodeWith)
 import Fisher.Role.Contract (defaultWeights)
 import Fisher.Runlog
 
@@ -114,7 +114,7 @@ runRuns env = \case
                 then loadSearchEpisode rl r
                 else loadSingleRunEpisode rl r
             withDriftScorer (reFisherHome env) (reConfig env) noEmbed (reTransport env) (reLookupEnv env) $ \enc mOps mFallbackWhy -> do
-              ed <- scoreEpisode defaultWeights enc mOps ep
+              ed <- scoreEpisodeWith defaultWeights enc mOps mFallbackWhy ep
               mapM_ put (showEpisodeDriftLines mFallbackWhy ed)
   RExport project file -> do
     key <- traverse projectKey project

@@ -32,11 +32,15 @@ module Fisher.Learn.Drift
   , classifySpeechActs
     -- * Episode & runlog scoring
   , scoreEpisode
+  , scoreEpisodeWith
+  , scoreEpisodesBatch
+  , scoreEpisodesBatchWith
   , summarizeEpisodes
   , loadSearchEpisode
   , loadSingleRunEpisode
   , loadRunlogEpisodes
   , scoreRunlog
+  , scoreRunlogWith
   ) where
 
 import Control.Applicative ((<|>))
@@ -103,6 +107,7 @@ data TurnInput = TurnInput
   , tiAccepted :: Maybe Bool
   , tiProblem :: Maybe Text
   , tiIsFinal :: Bool
+  , tiAttemptToolCalls :: Maybe [ToolCall]
   }
   deriving (Show)
 
@@ -232,9 +237,11 @@ extractWorkerTurns runRow outcomeText rawEvents
     ctxAt s = T.intercalate "\n" (filter (not . T.null) [goalCtx, lastUserBefore s])
 
     asstMsgs =
-      [ (s, t, fromMaybe "" (textField "text" d))
+      [ (s, t, txt)
       | (s, t, "message", d) <- sorted
       , textField "role" d == Just "assistant"
+      , Just txt <- [textField "text" d]
+      , not (T.null (T.strip txt))
       ]
     calls = toolCalls sorted
 
@@ -286,6 +293,7 @@ extractWorkerTurns runRow outcomeText rawEvents
             , tiAccepted = Nothing
             , tiProblem = Nothing
             , tiIsFinal = isLast
+            , tiAttemptToolCalls = Just calls
             }
 
     summarizeTurn out tcs =
@@ -319,6 +327,7 @@ extractRoleTurns = mapMaybe toTurn . sortOn (\(s, t, _, _) -> (t, s))
               , tiAccepted = acc
               , tiProblem = textField "problem" d
               , tiIsFinal = True
+              , tiAttemptToolCalls = Nothing
               }
 
 -- ---------------------------------------------------------------------------
@@ -345,10 +354,14 @@ evalContractPreds contract ti =
         }
     mistakes = classify av
     hasMistake k = any ((== k) . mKind) mistakes
+    attemptMistakes = case tiAttemptToolCalls ti of
+      Nothing -> mistakes
+      Just allTcs -> classify (av {avEvents = reconstructToolEvents allTcs})
+    hasAttemptMistake k = any ((== k) . mKind) attemptMistakes
 
     violated = \case
       OblVerifyAfterEdit ->
-        tiIsFinal ti && hasMistake NoCheckBeforeFinish
+        tiIsFinal ti && hasAttemptMistake NoCheckBeforeFinish
       OblKeepStatementUnchanged ->
         hasMistake StatementChanged
           || any (`T.isInfixOf` lowOutcome) ["statement changed", "statement was changed", "statementchanged", "elaborates to a different type"]
@@ -573,7 +586,9 @@ extractDottedIdents txt =
             && maybe False (startChar . fst) (T.uncons c)
             && any ((>= 2) . T.length) ps
             && not (any (`T.isSuffixOf` T.toLower c) [".lean", ".olean", ".md", ".json", ".yaml", ".jsonl", ".db"])
-    startChar c = isAsciiUpper c || isAsciiLower c || c == '_'
+    -- Require uppercase namespace/type prefix (e.g. Nat.add_comm, Finset.sum)
+    -- so local proof projections like h.left, x.1, a.symm are not flagged.
+    startChar c = isAsciiUpper c
     partChar c = isAsciiUpper c || isAsciiLower c || isDigit c || c `elem` ("_'!?" :: String)
 
 usesSemanticRecall :: TurnInput -> Bool
@@ -611,8 +626,10 @@ editsNonTarget ti =
   where
     lowText = T.toLower (tiOutcomeText ti <> "\n" <> fromMaybe "" (tiProblem ti))
     editHitsOtherDecl c
-      | not (isToolName ["Edit", "MultiEdit"] (tcName c)) = False
-      | Just a <- tcArgs c = any pairHits (extractEditPairs a)
+      | not (isToolName editToolNames (tcName c)) = False
+      | Just a <- tcArgs c =
+          let pairs = extractEditPairs a
+           in not (null pairs) && any pairHits pairs
       | otherwise = False
     pairHits (oldS, newS)
       | oldS == newS = False
@@ -691,7 +708,7 @@ hasNetSorryWrite goal tcs = any stateHasSorry (Map.elems finalStates)
             | isToolName ["write_file", "Write"] (tcName c)
             , Just content <- textField "content" a =
                 FullFile content
-            | isToolName ["Edit", "MultiEdit", "edit_file"] (tcName c)
+            | isToolName editToolNames (tcName c)
             , let pairs = extractEditPairs a
             , not (null pairs) =
                 applyPairs prev pairs
@@ -916,8 +933,9 @@ classifySpeechActs ti = Map.filter (> 0) rawActs
 -- ---------------------------------------------------------------------------
 -- Tool matching helpers
 
-writeToolNames, verifyToolNames, probeToolNames, retrieveToolNames, semanticToolNames, taskMutToolNames, terminalToolNames, allTrackedTools :: [Text]
+writeToolNames, editToolNames, verifyToolNames, probeToolNames, retrieveToolNames, semanticToolNames, taskMutToolNames, terminalToolNames, allTrackedTools :: [Text]
 writeToolNames = ["write_file", "patch", "Write", "Edit", "MultiEdit", "apply_patch", "edit_file"]
+editToolNames = ["Edit", "MultiEdit", "edit_file", "patch"]
 verifyToolNames = ["lean_goal", "lean_diagnostic_messages", "lean_verify", "lean_run_code", "lean_multi_attempt", "lean_build", "smt_check"]
 probeToolNames = ["lean_run_code", "lean_multi_attempt", "lean_verify", "lean_diagnostic_messages", "lean_build", "smt_check"]
 retrieveToolNames = ["read_file", "search_files", "lean_local_search", "lean_loogle", "lean_leansearch", "lean_leanfinder", "lean_state_search", "web_search", "recall", "read_stored", "grep_pattern"]
@@ -998,35 +1016,61 @@ scoreEpisode ::
   Maybe (Map Role RoleOps) ->
   EpisodeInput ->
   IO EpisodeDrift
-scoreEpisode weights encoder mOps ep = do
-  eds <- scoreEpisodesBatch weights encoder mOps [ep]
+scoreEpisode weights encoder mOps = scoreEpisodeWith weights encoder mOps Nothing
+
+-- | Variant of 'scoreEpisode' propagating an explicit pre-scoring geometric
+-- skip reason (such as @--no-embed@ or unconfigured URL) into 'GeomSkipped'.
+scoreEpisodeWith ::
+  DriftWeights ->
+  BehaviorEncoder ->
+  Maybe (Map Role RoleOps) ->
+  Maybe Text ->
+  EpisodeInput ->
+  IO EpisodeDrift
+scoreEpisodeWith weights encoder mOps mSkipWhy ep = do
+  eds <- scoreEpisodesBatchWith weights encoder mOps mSkipWhy [ep]
   pure $ case eds of
     [ed] -> ed
     _ -> EpisodeDrift (eiRunId ep) [] Map.empty 0.0 (eiOutputTokens ep)
 
+-- | Score a batch of episodes with a single 'embedBatch' call across all
+-- turns.
 scoreEpisodesBatch ::
   DriftWeights ->
   BehaviorEncoder ->
   Maybe (Map Role RoleOps) ->
   [EpisodeInput] ->
   IO [EpisodeDrift]
-scoreEpisodesBatch _ _ _ [] = pure []
-scoreEpisodesBatch weights encoder mOps eps = do
+scoreEpisodesBatch weights encoder mOps = scoreEpisodesBatchWith weights encoder mOps Nothing
+
+-- | Variant of 'scoreEpisodesBatch' propagating an explicit pre-scoring
+-- geometric skip reason into 'GeomSkipped'.
+scoreEpisodesBatchWith ::
+  DriftWeights ->
+  BehaviorEncoder ->
+  Maybe (Map Role RoleOps) ->
+  Maybe Text ->
+  [EpisodeInput] ->
+  IO [EpisodeDrift]
+scoreEpisodesBatchWith _ _ _ _ [] = pure []
+scoreEpisodesBatchWith weights encoder mOps mSkipWhy eps = do
   let sortedEps = [(ep, sortOn (\ti -> (tiTimestamp ti, tiSeq ti)) (eiTurns ep)) | ep <- eps]
       allTurns = concatMap snd sortedEps
-  geoms <- computeBatchGeoms encoder mOps allTurns
+  geoms <- computeBatchGeoms mSkipWhy encoder mOps allTurns
   let groupedGeoms = splitByLengths (map (length . snd) sortedEps) geoms
   pure (zipWith (scoreOne weights) sortedEps groupedGeoms)
 
 computeBatchGeoms ::
+  Maybe Text ->
   BehaviorEncoder ->
   Maybe (Map Role RoleOps) ->
   [TurnInput] ->
   IO [GeomScore]
-computeBatchGeoms _ _ [] = pure []
-computeBatchGeoms _ Nothing turns = pure (replicate (length turns) (GeomSkipped "no role bases loaded"))
-computeBatchGeoms NoEncoder (Just _) turns = pure (replicate (length turns) (GeomSkipped "no encoder configured"))
-computeBatchGeoms enc@(HttpEncoder {}) (Just opsMap) turns = do
+computeBatchGeoms _ _ _ [] = pure []
+computeBatchGeoms (Just why) _ _ turns = pure (replicate (length turns) (GeomSkipped why))
+computeBatchGeoms Nothing NoEncoder _ turns = pure (replicate (length turns) (GeomSkipped "no encoder configured"))
+computeBatchGeoms Nothing _ Nothing turns = pure (replicate (length turns) (GeomSkipped "no role bases loaded"))
+computeBatchGeoms Nothing enc@(HttpEncoder {}) (Just opsMap) turns = do
   let inputs = [formatBehaviorInput (tiContext ti) (tiHistory ti) (tiOutput ti) | ti <- turns]
   res <- embedBatch enc inputs
   pure $ case res of
@@ -1263,10 +1307,27 @@ scoreRunlog ::
   Maybe Text ->
   Maybe Double ->
   IO DriftSummary
-scoreRunlog rl weights encoder mOps mSince mProjectKey mKind mBackend mModel mBaselineRc = do
+scoreRunlog rl weights encoder mOps = scoreRunlogWith rl weights encoder mOps Nothing
+
+-- | Variant of 'scoreRunlog' propagating an explicit pre-scoring geometric
+-- skip reason into 'GeomSkipped' and 'dsGeomMode'.
+scoreRunlogWith ::
+  Runlog ->
+  DriftWeights ->
+  BehaviorEncoder ->
+  Maybe (Map Role RoleOps) ->
+  Maybe Text ->
+  Maybe Double ->
+  Maybe Text ->
+  Maybe RunKind ->
+  Maybe Text ->
+  Maybe Text ->
+  Maybe Double ->
+  IO DriftSummary
+scoreRunlogWith rl weights encoder mOps mSkipWhy mSince mProjectKey mKind mBackend mModel mBaselineRc = do
   eps <- loadRunlogEpisodes rl mSince mProjectKey mKind mBackend mModel
   let (nonEmpty, emptyEps) = partition (not . null . eiTurns) eps
-  scored <- scoreEpisodesBatch weights encoder mOps nonEmpty
+  scored <- scoreEpisodesBatchWith weights encoder mOps mSkipWhy nonEmpty
   pure (summarizeEpisodes mBaselineRc scored (length emptyEps))
 
 -- ---------------------------------------------------------------------------

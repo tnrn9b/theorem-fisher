@@ -151,13 +151,15 @@ parseVerdict s = case jsonObject (saidText s) of
 judgeAttempt :: AttemptView -> AgentM 'Judge (Asked Verdict)
 judgeAttempt av = askTwice (retryMessages (judgeMessages av)) static readVerdict
   where
+    outcome = redactSensitiveText (avOutcomeText av)
     ctx =
       avGoal av
-        <> (if T.null (avShape av) then "" else " (" <> avShape av <> ")")
         <> ": "
         <> avClass av
-        <> (if T.null (avOutcomeText av) then "" else " " <> redactSensitiveText (avOutcomeText av))
-    hist = T.unlines (transcript (avEvents av))
+        <> (if T.null outcome then "" else " " <> outcome)
+        <> (if T.null (avShape av) then "" else " (" <> avShape av <> ")")
+    -- Tail-prioritize so prefix truncation preserves the most recent failure events.
+    hist = T.unlines (reverse (transcript (avEvents av)))
     readVerdict s = case parseVerdict s of
       Left e -> roleTurnEvent "judge" (avGoal av) ctx hist (saidText s) False (Just e) >> pure (Left e)
       Right v -> roleTurnEvent "judge" (avGoal av) ctx hist (saidText s) True Nothing >> pure (Right v)

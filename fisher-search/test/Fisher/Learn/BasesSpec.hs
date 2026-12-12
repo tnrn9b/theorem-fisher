@@ -110,6 +110,7 @@ spec = describe "Fisher.Learn.Bases" $ do
                         , tiAccepted = Nothing
                         , tiProblem = Nothing
                         , tiIsFinal = True
+                        , tiAttemptToolCalls = Nothing
                         }
                     violations = evalContractPreds contract ti
                     dLing = lingViolation contract (classifySpeechActs ti)

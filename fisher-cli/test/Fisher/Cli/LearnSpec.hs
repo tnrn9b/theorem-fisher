@@ -295,15 +295,13 @@ spec = do
       parseOk ["bases", "build", "--seed", "s.yaml", "--force"] >>= (`shouldBe` LBasesBuild (Just "s.yaml") True)
       parseOk ["bases", "show"] >>= (`shouldBe` LBasesShow)
 
-    it "drift --no-embed --json emits valid DriftSummary JSON with geom_mode skipped: and expected RDE/RC" $ withHome $ \home -> do
+    it "drift --no-embed --json emits valid DriftSummary JSON with exact geom_mode and expected RDE/RC" $ withHome $ \home -> do
       withRunlog (runlogPath home) seedDriftRunlog
       out <- learnIn home home ["drift", "--no-embed", "--json"]
       case A.eitherDecodeStrict (TE.encodeUtf8 out) :: Either String Value of
         Left err -> expectationFailure ("invalid JSON: " <> err <> "\n" <> T.unpack out)
         Right (Object o) -> do
-          case KM.lookup "geom_mode" o of
-            Just (String gm) -> gm `shouldSatisfy` T.isPrefixOf "skipped:"
-            other -> expectationFailure ("unexpected geom_mode: " <> show other)
+          KM.lookup "geom_mode" o `shouldBe` Just (A.String "skipped: --no-embed")
           KM.lookup "runs_scored" o `shouldBe` Just (A.Number 2)
           KM.lookup "total_turns" o `shouldBe` Just (A.Number 3)
           KM.lookup "rde" o `shouldBe` Just (A.Number 0.5)
@@ -312,6 +310,33 @@ spec = do
             Just (A.Number n) -> abs (realToFrac n - (200.0 / 3.0 :: Double)) `shouldSatisfy` (< 1.0e-6)
             other -> expectationFailure ("unexpected rc: " <> show other)
         Right other -> expectationFailure ("expected Object, got: " <> show other)
+
+      -- Unconfigured URL in --json mode reports exact URL reason (not 'no role bases loaded')
+      outNoUrl <- learnIn home home ["drift", "--json"]
+      case A.eitherDecodeStrict (TE.encodeUtf8 outNoUrl) :: Either String Value of
+        Right (Object o) ->
+          KM.lookup "geom_mode" o
+            `shouldBe` Just (A.String "skipped: no embedding URL configured (set fisher.drift.embedding.url in config.yaml)")
+        other -> expectationFailure ("unexpected JSON on unconfigured URL: " <> show other)
+
+      -- Missing bases in --json mode reports exact missing-bases reason
+      outNoBases <- learnWith (embedCfg "https://embed.test/v1/embeddings") (pure noOpTransport) (\_ -> pure Nothing) home home ["drift", "--json"]
+      case A.eitherDecodeStrict (TE.encodeUtf8 outNoBases) :: Either String Value of
+        Right (Object o) ->
+          KM.lookup "geom_mode" o
+            `shouldBe` Just (A.String "skipped: no role bases found; run 'fisher learn bases build'")
+        other -> expectationFailure ("unexpected JSON on missing bases: " <> show other)
+
+      -- Corrupt role bases file in --json mode reports exact load failure reason
+      let badBasesPath = roleBasesPath home "test/bge-small"
+      createDirectoryIfMissing True (roleBasesDir home)
+      BS.writeFile badBasesPath "{corrupt json"
+      outBadBases <- learnWith (embedCfg "https://embed.test/v1/embeddings") (pure noOpTransport) (\_ -> pure Nothing) home home ["drift", "--json"]
+      case A.eitherDecodeStrict (TE.encodeUtf8 outBadBases) :: Either String Value of
+        Right (Object o) -> case KM.lookup "geom_mode" o of
+          Just (String gm) -> gm `shouldSatisfy` T.isPrefixOf "skipped: failed to load role bases:"
+          other -> expectationFailure ("unexpected geom_mode on corrupt bases: " <> show other)
+        other -> expectationFailure ("unexpected JSON on corrupt bases: " <> show other)
 
     it "drift in table mode prints overall summary, explicit geom: skipped, '-' for D_out/D_leak, and per-role rows" $ withHome $ \home -> do
       withRunlog (runlogPath home) seedDriftRunlog
@@ -347,6 +372,56 @@ spec = do
           Just (A.Number n) -> abs (realToFrac n - 50.0 :: Double) `shouldSatisfy` (< 1.0e-6)
           other -> expectationFailure ("expected rcg_per_10k 50.0, got: " <> show other)
         other -> expectationFailure ("invalid JSON: " <> show other)
+
+      -- --baseline matching comma-joined parent rrBackend on --kind search (isolated so s2 cannot mask it)
+      withHome $ \home2 -> do
+        withRunlog (runlogPath home2) $ \rl -> do
+          startRun rl ((newRun "s-tgt" SearchRun Nothing (Just "fisher")) {nrStartedAt = 700})
+          event rl "s-tgt" 5.0 "finished" (object ["attempt" .= (1 :: Int), "goal" .= ("g1" :: Text), "outcome" .= ("closed" :: Text)])
+          startRun rl ((newRun "s-tgt-1" SearchAttempt (Just "s-tgt") (Just "fisher")) {nrStartedAt = 701})
+          event rl "s-tgt-1" 0.0 "attempt" (object ["goal" .= ("g1" :: Text), "shape" .= ("prop" :: Text), "backend" .= ("fisher" :: Text)])
+          event rl "s-tgt-1" 1.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("proved g1" :: Text)])
+          event rl "s-tgt-1" 2.0 "tool_start" (object ["name" .= ("lean_diagnostic_messages" :: Text), "args" .= object [], "call_id" .= ("c1" :: Text)])
+          event rl "s-tgt-1" 2.5 "tool_end" (object ["name" .= ("lean_diagnostic_messages" :: Text), "call_id" .= ("c1" :: Text), "ok" .= True, "result" .= ("{\"items\":[]}" :: Text)])
+          endRun rl "s-tgt-1" (RunEnd 705 (Just 0) "closed" (Just 0.1) (Just 100) (Just 10000) (Just 1))
+          endRun rl "s-tgt" (RunEnd 710 (Just 0) "closed" (Just 0.1) Nothing Nothing Nothing)
+
+          startRun rl ((newRun "s-mix" SearchRun Nothing (Just "other,claude-code")) {nrStartedAt = 720})
+          event rl "s-mix" 5.0 "finished" (object ["attempt" .= (1 :: Int), "goal" .= ("g3" :: Text), "outcome" .= ("rejected: statement changed" :: Text)])
+          startRun rl ((newRun "s-mix-1" SearchAttempt (Just "s-mix") (Just "claude-code")) {nrStartedAt = 721})
+          event rl "s-mix-1" 0.0 "attempt" (object ["goal" .= ("g3" :: Text), "shape" .= ("prop" :: Text), "backend" .= ("claude-code" :: Text)])
+          event rl "s-mix-1" 1.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("changed" :: Text)])
+          endRun rl "s-mix-1" (RunEnd 725 (Just 1) "failed" (Just 0.1) (Just 100) (Just 5000) (Just 1))
+          endRun rl "s-mix" (RunEnd 730 (Just 1) "failed" (Just 0.1) Nothing Nothing Nothing)
+        outComma <- learnIn home2 home2 ["drift", "--kind", "search", "--backend", "fisher", "--baseline", "claude-code", "--no-embed", "--json"]
+        case A.eitherDecodeStrict (TE.encodeUtf8 outComma) :: Either String Value of
+          Right (Object o) -> case KM.lookup "rcg_per_10k" o of
+            Just (A.Number n) -> abs (realToFrac n - 100.0 :: Double) `shouldSatisfy` (< 1.0e-6)
+            other -> expectationFailure ("expected rcg_per_10k 100.0 with comma-joined parent backend, got: " <> show other)
+          other -> expectationFailure ("invalid JSON: " <> show other)
+
+      -- --baseline batches all baseline episodes into a single embedBatch HTTP call (3 baselines + 1 target = 2 calls, not 4)
+      let seedFile = home </> "batch-seed.yaml"
+      BS.writeFile seedFile (TE.encodeUtf8 seedYaml)
+      (trBuild, _) <- mockEmbedTransport roleVecFor
+      _ <- learnWith (embedCfg "https://embed.test/v1/embeddings") (pure trBuild) (\_ -> pure Nothing) home home ["bases", "build", "--seed", seedFile]
+      withRunlog (runlogPath home) $ \rl -> do
+        forM_ [(1 :: Int, "one"), (2, "two"), (3, "three")] $ \(i, lbl) -> do
+          let rid = "base-chat-" <> T.pack (show i)
+          startRun rl ((newRun rid ChatRun Nothing (Just "claude-code")) {nrStartedAt = 740 + fromIntegral i})
+          event rl rid 1.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("baseline run " <> lbl :: Text)])
+          endRun rl rid (RunEnd (742 + fromIntegral i) (Just 0) "closed" Nothing Nothing (Just 1000) (Just 1))
+        startRun rl ((newRun "tgt-chat" ChatRun Nothing (Just "fisher")) {nrStartedAt = 750})
+        event rl "tgt-chat" 1.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("target run unique" :: Text)])
+        endRun rl "tgt-chat" (RunEnd 752 (Just 0) "closed" Nothing Nothing (Just 1000) (Just 1))
+      httpCallsRef <- newIORef (0 :: Int)
+      (baseTr, _) <- mockEmbedTransport roleVecFor
+      let countingTr = baseTr {tRequest = \req to -> modifyIORef' httpCallsRef (+ 1) >> tRequest baseTr req to}
+      outBatched <- learnWith (embedCfg "https://embed.test/v1/embeddings") (pure countingTr) (\_ -> pure Nothing) home home ["drift", "--kind", "chat", "--backend", "fisher", "--baseline", "claude-code", "--json"]
+      case A.eitherDecodeStrict (TE.encodeUtf8 outBatched) :: Either String Value of
+        Right (Object o) -> KM.lookup "geom_mode" o `shouldBe` Just (A.String "full")
+        other -> expectationFailure ("unexpected JSON on batched baseline: " <> show other)
+      readIORef httpCallsRef `shouldReturn` 2
 
       -- --baseline matching rrModel
       outModel <- learnIn home home ["drift", "--model", "m-new", "--baseline", "m-base", "--no-embed", "--json"]

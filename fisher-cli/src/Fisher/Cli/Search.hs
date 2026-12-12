@@ -267,7 +267,7 @@ import Fisher.Search.Library (libraryDir, libraryKey, loadLibraryReport, peekLib
 import Fisher.Search.Retrieval
 import Fisher.Search.Child (ChildStats (..), runChild, streamStats)
 import Fisher.Agent.UiHooks (runlogGuard, runlogWarn)
-import Fisher.Learn.Drift (loadSearchEpisode, scoreEpisode, summarizeEpisodes)
+import Fisher.Learn.Drift (loadSearchEpisode, scoreEpisodeWith, summarizeEpisodes)
 import Fisher.Learn.Policy (Defaults (..), GoalPolicy (..), Policy (..), computePolicy, exploreNow, policyDiff, policyFor, policyPath, readPolicy, writePolicy)
 import Fisher.Learn.Mine (judgeCostEstimate, mineReportJson, mineRun)
 import Fisher.Search.GraphJobs (Ask)
@@ -1669,8 +1669,8 @@ searchDriftPairs ra cfg home mkTransport lookupEnvFn sl
               Nothing -> pure (summarizeEpisodes Nothing [] 1)
               Just parentRow -> do
                 ep <- loadSearchEpisode rl parentRow
-                withDriftScorer home cfg False mkTransport lookupEnvFn $ \enc mOps _ -> do
-                  ed <- scoreEpisode defaultWeights enc mOps ep
+                withDriftScorer home cfg False mkTransport lookupEnvFn $ \enc mOps mFallbackWhy -> do
+                  ed <- scoreEpisodeWith defaultWeights enc mOps mFallbackWhy ep
                   pure (summarizeEpisodes Nothing [ed] 0)
       case r of
         Right summary -> pure ["drift" .= summary]
