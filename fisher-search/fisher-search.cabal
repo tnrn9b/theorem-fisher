@@ -107,6 +107,7 @@ test-suite fisher-search-test
       Fisher.Learn.StatsSpec
       Fisher.Role.AgentSpec
       Fisher.Role.AtcGateSpec
+      Fisher.Role.AtcStressSpec
       Fisher.Search.AutoSpec
       Fisher.Search.Bm25Spec
       Fisher.Search.CheckSpec
