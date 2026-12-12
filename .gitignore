@@ -8,6 +8,7 @@ dist-newstyle/
 .bsp/
 .stack-work/
 .build/
+.worktrees/
 _to_delete/
 .idea/
 _docs/

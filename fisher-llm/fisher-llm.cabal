@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -32,6 +32,7 @@ library
       Fisher.LLM.Chat
       Fisher.LLM.Client
       Fisher.LLM.Codex
+      Fisher.LLM.Embed
       Fisher.LLM.Errors
       Fisher.LLM.Http
       Fisher.LLM.Identity
@@ -88,6 +89,7 @@ test-suite fisher-llm-test
   main-is: Spec.hs
   other-modules:
       Fisher.LLM.AuthResolveSpec
+      Fisher.LLM.EmbedSpec
       Fisher.LLM.GoldenSpec
       Fisher.LLM.LiveSpec
       Fisher.LLM.PyYamlNamesSpec

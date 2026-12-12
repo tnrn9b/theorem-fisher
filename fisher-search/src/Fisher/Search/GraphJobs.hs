@@ -15,7 +15,9 @@ module Fisher.Search.GraphJobs
   , Plan (..)
   , planJob
   , reviewJob
+  , reviewJobFor
   , falseJob
+  , falseJobFor
   , sketchProblem
   , acceptProblem
   ) where
@@ -24,11 +26,12 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 
-import Fisher.Role (PromptPart, Role (..), Said, saidText, static, toPrompt)
-import Fisher.Role.Agent (AgentM, askTwice, excerpt, withChecker)
+import Fisher.Role (PromptPart, Role (..), Said, partText, saidText, static, toPrompt)
+import Fisher.Role.Agent (AgentM, askTwice, excerpt, roleTurnEvent, withChecker)
 import Fisher.Search.Ask
 import Fisher.Search.Check (Verdict)
 import Fisher.Search.Graph (AcceptError (..), acceptErrorText)
+import Fisher.Search.Lean (Decl (..), declarations)
 import Fisher.Search.Review
 import Fisher.Search.Sketch
 import Fisher.Search.Split
@@ -63,14 +66,23 @@ planJob :: Text -> Text -> Text -> [Text] -> PromptPart -> [Text] -> PromptPart 
 planJob base name expected usable board notes retrieved =
   askTwice (plannerMessages base name usable board notes retrieved) problemPart readPlan
   where
+    ctx = expected
+    hist = T.intercalate "\n" (filter (not . T.null) [partText board, T.intercalate "; " notes])
     -- the blueprint and the lean block, each read out of the reply
-    readPlan s = case (,) <$> excerpt parsePlan s <*> excerpt leanBlock s of
-      Left e -> pure (Left (FormatError (static e)))
-      Right ((bp, _), (lean, ())) -> case parseSketch base name (saidText lean) >>= \sk -> (,) sk <$> applySketch base name sk of
-        Left e -> pure (Left (FormatError (sketchProblem name s e)))
-        Right (sk, applied) -> do
-          r <- withChecker (\ck -> checkSketchVerdict (ckLean ck) (ckPolicy ck) (ckRoot ck) (ckRel ck) applied name expected (map fst (skLemmas sk)))
-          pure (either (Left . LeanErrors) (\(v, tys) -> Right (Plan bp lean sk base applied v tys)) r)
+    readPlan s =
+      let emit = roleTurnEvent "plan" name ctx hist (saidText s)
+       in case (,) <$> excerpt parsePlan s <*> excerpt leanBlock s of
+            Left e -> emit False (Just e) >> pure (Left (FormatError (static e)))
+            Right ((bp, _), (lean, ())) -> case parseSketch base name (saidText lean) >>= \sk -> (,) sk <$> applySketch base name sk of
+              Left e -> do
+                let prob = sketchProblem name s e
+                emit False (Just (partText prob))
+                pure (Left (FormatError prob))
+              Right (sk, applied) -> do
+                r <- withChecker (\ck -> checkSketchVerdict (ckLean ck) (ckPolicy ck) (ckRoot ck) (ckRel ck) applied name expected (map fst (skLemmas sk)))
+                case r of
+                  Left e -> emit False (Just e) >> pure (Left (LeanErrors e))
+                  Right (v, tys) -> emit True Nothing >> pure (Right (Plan bp lean sk base applied v tys))
     leanBlock t = (\(_, l) -> (l, ())) <$> parsePlan t
 
 -- | A sketch error for the planner's repair round: Fisher's sentence, and
@@ -125,11 +137,43 @@ acceptProblem name s = \case
 -- ('toPrompt'): the split is not accepted yet. Why a reply could not be
 -- read is Fisher's sentence ('static').
 reviewJob :: Text -> Plan -> PromptPart -> AgentM 'Verifier (Asked SplitVerdict)
-reviewJob stmt p board =
-  askTwice (retryMessages (reviewMessages stmt (plBlueprint p) (plLean p) board)) static (pure . parseReview)
+reviewJob stmt = reviewJobFor (stmtGoal stmt) stmt
+
+-- | 'reviewJob' with an explicit goal name for @"role_turn"@ logging.
+reviewJobFor :: Text -> Text -> Plan -> PromptPart -> AgentM 'Verifier (Asked SplitVerdict)
+reviewJobFor goal stmt p board =
+  askTwice (retryMessages (reviewMessages stmt (plBlueprint p) (plLean p) board)) static readReview'
+  where
+    lemmaNames = map fst (skLemmas (plSketch p))
+    ctx =
+      T.intercalate "\n" . filter (not . T.null) $
+        [ if null lemmaNames then "" else "Lemmas: " <> T.intercalate ", " lemmaNames
+        , T.stripEnd stmt
+        , T.stripEnd (saidText (plLean p))
+        , T.stripEnd (saidText (plBlueprint p))
+        ]
+    hist = partText board
+    readReview' s = case parseReview s of
+      Left e -> roleTurnEvent "review" goal ctx hist (saidText s) False (Just e) >> pure (Left e)
+      Right v -> roleTurnEvent "review" goal ctx hist (saidText s) True Nothing >> pure (Right v)
 
 -- | The verifier's check of a claim that a statement is false: whether it
 -- holds, and the verifier's reason.
 falseJob :: Text -> Text -> AgentM 'Verifier (Asked (Bool, Said 'Verifier))
-falseJob stmt claim =
-  askTwice (retryMessages (falseMessages stmt claim)) static (pure . parseFalse)
+falseJob stmt = falseJobFor (stmtGoal stmt) stmt
+
+-- | 'falseJob' with an explicit goal name for @"role_turn"@ logging.
+falseJobFor :: Text -> Text -> Text -> AgentM 'Verifier (Asked (Bool, Said 'Verifier))
+falseJobFor goal stmt claim =
+  askTwice (retryMessages (falseMessages stmt claim)) static readFalse'
+  where
+    ctx = T.stripEnd stmt
+    hist = T.stripEnd claim
+    readFalse' s = case parseFalse s of
+      Left e -> roleTurnEvent "false_check" goal ctx hist (saidText s) False (Just e) >> pure (Left e)
+      Right v -> roleTurnEvent "false_check" goal ctx hist (saidText s) True Nothing >> pure (Right v)
+
+stmtGoal :: Text -> Text
+stmtGoal stmt = case declarations stmt of
+  (d : _) -> dName d
+  [] -> ""

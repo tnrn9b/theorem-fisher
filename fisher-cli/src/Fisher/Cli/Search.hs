@@ -165,6 +165,9 @@ module Fisher.Cli.Search
   , learnPolicy
   , learnApplied
   , portfolioTactics
+    -- * Role drift
+  , driftEnabled
+  , searchDriftPairs
     -- * The smt arm
   , SmtSetup (..)
   , smtAvailable
@@ -185,6 +188,7 @@ module Fisher.Cli.Search
   , shapeOfKnown
   , searchLogSearchEvent
   , searchLogGraphEvent
+  , searchLogRoleEvent
   , searchLogInterrupted
   , keepChildEnd
   , finishSearchLog
@@ -235,6 +239,7 @@ import System.FilePath (dropTrailingPathSeparator, makeRelative, takeDirectory, 
 import System.IO
 import Numeric (showFFloat)
 
+import Fisher.Cli.Drift (lookupEnvOrDotenv, withDriftScorer)
 import Fisher.Cli.Launch (liveInputs)
 import Fisher.Cli.Watch
 import Fisher.Cli.Mine (lessonsConfigOn, lessonsEventFrom, lessonsJudgeOn, lessonsWarn, mineEnvFor, withLessons)
@@ -242,6 +247,7 @@ import Fisher.Cli.Rlm (liveModelFor)
 import Fisher.Cli.SearchLsp (openLsp)
 import Fisher.LLM.Auth.Config (loadConfigPy, modelConfig)
 import Fisher.LLM.Auth.Sha256 (sha256Hex)
+import Fisher.LLM.Http (Transport, tlsTransport)
 import Fisher.LLM.Normalize (Usage (..))
 import Fisher.LLM.Sys (Sys (..))
 import Fisher.LLM.SysIO (newSysIO)
@@ -250,7 +256,8 @@ import Fisher.Paths (fisherDirName, getFisherHome)
 import Fisher.Project (InitOptions (..), defaultInitOptions, initializeProject)
 import Fisher.Py.Value (PyVal (..), get)
 import Fisher.RLM.Types (Model, ModelError (..), Reply (..))
-import Fisher.Role (PromptPart, partText)
+import Fisher.Role (PromptPart, Role, partText)
+import Fisher.Role.Contract (defaultWeights)
 import Fisher.Search.Auto (AutoConfig (..), Lsp (..), defaultAutoConfig, gateTactics)
 import Fisher.Search.Check
 import Fisher.Search.Disprove (Disproof (..), SmtEnv (..))
@@ -260,6 +267,7 @@ import Fisher.Search.Library (libraryDir, libraryKey, loadLibraryReport, peekLib
 import Fisher.Search.Retrieval
 import Fisher.Search.Child (ChildStats (..), runChild, streamStats)
 import Fisher.Agent.UiHooks (runlogGuard, runlogWarn)
+import Fisher.Learn.Drift (loadSearchEpisode, scoreEpisodeWith, summarizeEpisodes)
 import Fisher.Learn.Policy (Defaults (..), GoalPolicy (..), Policy (..), computePolicy, exploreNow, policyDiff, policyFor, policyPath, readPolicy, writePolicy)
 import Fisher.Learn.Mine (judgeCostEstimate, mineReportJson, mineRun)
 import Fisher.Search.GraphJobs (Ask)
@@ -431,6 +439,8 @@ data RunArgs = RunArgs
   -- ^ @--record FILE@: the flat search's tape is written there
   , raReplay :: Maybe FilePath
   -- ^ @--replay FILE@: the search plays that tape instead of running models
+  , raDrift :: Bool
+  -- ^ @--drift@: attach ATC role-drift summary to @report.json@
   }
   deriving (Eq, Show)
 
@@ -439,7 +449,7 @@ defaultRunArgs = RunArgs Nothing ["claude-code", nativeBackend] 4 7200 1200 40 3
                          False False 3 2 25 Nothing False True True True Nothing Nothing Nothing 600
                          True True (fcMax defaultFacts) (fcChars defaultFacts) Nothing False False
                          Nothing True (srTurns defaultStallRule) (fromMaybe 1.5 (srDollars defaultStallRule)) True
-                         False True True True Nothing Nothing
+                         False True True True Nothing Nothing False
 
 runUsage :: IO a
 runUsage = do
@@ -463,7 +473,7 @@ runUsageText = unlines
     , "       both take [--auto | --no-auto] [--no-repair] [--no-disprove] [--auto-tactics A,B,...] [--auto-seconds 60]"
     , "                 [--repair-seconds 120] [--auto-warmup-seconds 600]"
     , "                 [--no-retrieval] [--no-library] [--facts N] [--facts-chars N] [--library-dir DIR]"
-    , "                 [--library-read-only] [--no-lessons]"
+    , "                 [--library-read-only] [--no-lessons] [--drift]"
     , "       fisher search FILE --print-facts [--facts N] [--facts-chars N] [--no-library] [--library-dir DIR]"
     , "       fisher search check --root ROOT --file FILE --goal NAME --agent AGENT_FILE [--native] [--allow AXIOM]..." ]
 
@@ -523,6 +533,7 @@ parseRun args a = case args of
   "--no-lessons" : r -> parseRun r a {raLessons = False}
   "--record" : v : r | not (null v) -> parseRun r a {raRecord = Just v}
   "--replay" : v : r | not (null v) -> parseRun r a {raReplay = Just v}
+  "--drift" : r -> parseRun r a {raDrift = True}
   f : r | not ("--" `isPrefixOf` f), raFile a == Nothing -> parseRun r a {raFile = Just f}
   _ -> Nothing
 
@@ -1156,6 +1167,7 @@ runMain ra0 file0 = do
             finishSearchLog slog attempts goals (RunEnd t1 Nothing outcome cost Nothing Nothing Nothing)
           -- after finish: the lessons pass over the run, its report's object
           mineAfter = mineSearch ra casc (liConfig li0) (mFisherHome m) root slog lessonsOn
+          driftAfter = searchDriftPairs ra (liConfig li0) (mFisherHome m) tlsTransport (lookupEnvOrDotenv (mFisherHome m)) slog
           runAttempt spec = do
             n <- atomicModifyIORef' counter (\c -> (c + 1, c + 1))
             let safe = T.unpack (T.map (\c -> if c `elem` ("/ ." :: String) then '_' else c) (asGoal spec))
@@ -1276,15 +1288,15 @@ runMain ra0 file0 = do
               autoStateJson (offAtStart <|> ("--single runs no automation" <$ raSingle ra)) ran during
                 <> either (const []) (maybe [] (\(_, w) -> ["auto_warmup_s" .= (fromIntegral (round (w * 10) :: Int) / 10 :: Double)])) started
       ( if raGraph ra
-          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) finish mineAfter smtOut
-          else swarmMain ra file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter smtOut writeTape )
+          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) finish mineAfter driftAfter smtOut
+          else swarmMain ra file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape )
         `finally` mapM_ (lspClose . aeLsp) (seAuto env1)
     ) `onException` cancelled `finally` closeSearchLog slog
 
 swarmMain :: RunArgs -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> (Event -> IO ()) -> SearchEnv -> SearchConfig -> Maybe T.Text
-          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> [(T.Text, T.Text)] -> Finish -> IO A.Value
+          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> [(T.Text, T.Text)] -> Finish -> IO A.Value -> IO [Pair]
           -> (T.Text -> (T.Text, [Pair])) -> IO () -> IO ()
-swarmMain ra file root rel runDir eventsH logE env0 cfg offAtStart startEvents autoExtra learnV original stmts finish mineAfter smtOut writeTape = do
+swarmMain ra file root rel runDir eventsH logE env0 cfg offAtStart startEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape = do
   r <- swarmSearch ra logE env0 cfg offAtStart startEvents original
   hClose eventsH
   case r of
@@ -1304,7 +1316,9 @@ swarmMain ra file root rel runDir eventsH logE env0 cfg offAtStart startEvents a
         (do BS.writeFile (runDir </> "base.lean") (TE.encodeUtf8 written)
             when (raApply ra) $ BS.writeFile file (TE.encodeUtf8 written))
         mineAfter
-        (\lv -> BL8.writeFile (runDir </> "report.json") (encodePretty (reportJson (extra lv) rep)))
+        (\lv -> do
+            dp <- driftOnComplete lv driftAfter
+            BL8.writeFile (runDir </> "report.json") (encodePretty (reportJson (extra lv <> dp) rep)))
       mapM_ TIO.putStrLn $ swarmReportLines rep $ "; report " <> T.pack (runDir </> "report.json")
         <> (if raApply ra then "; written to " <> T.pack file else "; merged file " <> T.pack (runDir </> "base.lean"))
 
@@ -1539,9 +1553,9 @@ replayMainWith rio ra0 file0 tapePath = do
 -- provider, the graph and whiteboards saved after every job, its events
 -- beside the attempts'.
 graphMain :: RunArgs -> Cascade -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> SearchEnv -> Maybe T.Text
-          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> Finish -> IO A.Value
+          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> (Role -> T.Text -> A.Value -> IO ()) -> Finish -> IO A.Value -> IO [Pair]
           -> (T.Text -> (T.Text, [Pair])) -> IO ()
-graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog finish mineAfter smtOut = do
+graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent finish mineAfter driftAfter smtOut = do
   home <- getHomeDirectory
   gh <- getFisherHome
   sys <- newSysIO home gh
@@ -1572,7 +1586,8 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
         , geOrch = \run -> realOrchestrator run (oNow orch0) (oLog orch0) priceJob
         , geAsk = \_ msgs -> askResult <$> model Nothing msgs
         , geLogG = logG
-        , geSave = saveG }
+        , geSave = saveG
+        , geRoleEvent = toRoleEvent }
       gcfg = GraphConfig
         { gcSlots = raSlots ra, gcMaxDepth = raMaxDepth ra, gcMaxSplits = raMaxSplits ra, gcCapUsd = raCapUsd ra
         , gcBudget = raBudget ra, gcTiers = cTiers casc, gcControl = cControl casc }
@@ -1607,7 +1622,9 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
         (do BS.writeFile (runDir </> "base.lean") (TE.encodeUtf8 written)
             when applied $ BS.writeFile file (TE.encodeUtf8 written))
         mineAfter
-        (\lv -> BL8.writeFile (runDir </> "report.json") (encodePretty (graphReportJson (extra lv) rep)))
+        (\lv -> do
+            dp <- driftOnComplete lv driftAfter
+            BL8.writeFile (runDir </> "report.json") (encodePretty (graphReportJson (extra lv <> dp) rep)))
       mapM_ (mapM_ TIO.putStrLn . graphTree g) (gRoots g)
       when (raApply ra && not applied) $
         TIO.putStrLn ("not applied: " <> T.pack (show (length left)) <> " lemmas from splits are still sorry; merged file " <> merged)
@@ -1616,6 +1633,52 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
         <> maybe "" (\w -> " (stopped: " <> w <> ")") (grStopped rep)
         <> "; report " <> T.pack (runDir </> "report.json")
         <> (if applied then "; written to " <> T.pack file else if raApply ra then "" else "; merged file " <> merged)
+
+-- | Whether opt-in role-drift reporting on @report.json@ is enabled:
+-- either @--drift@ or @fisher.drift.enabled: true@ in @config.yaml@.
+driftEnabled :: RunArgs -> A.Value -> Bool
+driftEnabled ra cfg = raDrift ra || getPath ["fisher", "drift", "enabled"] cfg == Just (A.Bool True)
+
+driftOnComplete :: A.Value -> IO [Pair] -> IO [Pair]
+driftOnComplete lv act = case lv of
+  A.Object o | KM.lookup "interrupted" o == Just (A.Bool True) -> pure []
+  _ -> act
+
+-- | Compute the opt-in @\"drift\"@ pair ('DriftSummary') for a finished search
+-- run when @--drift@ or @fisher.drift.enabled: true@ is set. Returns @[]@ when
+-- disabled so @report.json@ remains byte-for-byte identical.
+searchDriftPairs ::
+  RunArgs ->
+  A.Value ->
+  FilePath ->
+  IO Transport ->
+  (T.Text -> IO (Maybe T.Text)) ->
+  SearchLog ->
+  IO [Pair]
+searchDriftPairs ra cfg home mkTransport lookupEnvFn sl
+  | not (driftEnabled ra cfg) = pure []
+  | otherwise = do
+      r <- try @SomeException $ do
+        earlier <- readIORef (slWarned sl)
+        case slRunlog sl of
+          Nothing -> pure (summarizeEpisodes Nothing [] 1)
+          Just _ | earlier -> pure (summarizeEpisodes Nothing [] 1)
+          Just rl -> do
+            mRow <- getRun rl (slParent sl)
+            case mRow of
+              Nothing -> pure (summarizeEpisodes Nothing [] 1)
+              Just parentRow -> do
+                ep <- loadSearchEpisode rl parentRow
+                withDriftScorer home cfg False mkTransport lookupEnvFn $ \enc mOps mFallbackWhy -> do
+                  ed <- scoreEpisodeWith defaultWeights enc mOps mFallbackWhy ep
+                  pure (summarizeEpisodes Nothing [ed] 0)
+      case r of
+        Right summary -> pure ["drift" .= summary]
+        Left e
+          | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
+          | otherwise -> do
+              hPutStrLn stderr ("fisher: drift: " <> take 300 (displayException e))
+              pure ["drift" .= summarizeEpisodes Nothing [] 1]
 
 -- | The end of a finished search: its outputs (the merged file and the
 -- @--apply@ write, which do not wait for the lessons), then the lessons
@@ -1931,6 +1994,12 @@ searchLogGraphEvent sl e = do
       stop <- Map.lookup i <$> readIORef (slStops sl)
       endAttemptAt sl ((plainRecord i "" "" o 0 t Nothing) {arStopped = stop})
     _ -> pure ()
+
+-- | A role's event (such as @"role_turn"@), written to the search's run.
+searchLogRoleEvent :: SearchLog -> Role -> T.Text -> A.Value -> IO ()
+searchLogRoleEvent sl _ kind v = do
+  now <- clockNow
+  searchLogged sl (\rl -> event rl (slParent sl) (now - slStartedAt sl) kind v)
 
 -- | On an interrupted search, every attempt started and not ended ends as
 -- cancelled, now.

@@ -17,10 +17,12 @@ import System.FileLock (SharedExclusive (..), tryLockFile, unlockFile)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
+import Fisher.Learn.Drift (EpisodeInput (..), TurnInput (..), loadSearchEpisode)
 import Fisher.Learn.Lessons (Limits (..), defaultLimits)
 import Fisher.Learn.Mine
 import Fisher.Learn.Mistakes (AttemptView (..))
 import Fisher.Lessons.File (globalLessonsPath, loadTemplates, projectLessonsPath, renderLessonsFile, writeLessonsFile)
+import Fisher.Role (Role (..))
 import Fisher.Runlog
 import Fisher.Search.GraphJobs (Ask, AskError (..))
 
@@ -277,6 +279,77 @@ spec = do
         void (mineRun env "s1" False)
         rows <- listLessons (meRunlog env) (Just (meProjectKey env)) []
         map lrAgreements rows `shouldBe` [1]
+    it "emits redacted role_turn event for Judge" $
+      withEnv $ \env0 _ -> do
+        calls <- newIORef 0
+        let secret = "sk-or-v1-1234567890abcdef1234"
+            v = verdictWith ("Pass key " <> secret <> " to `Foo.bar_baz`.") "Check key first. Then go."
+            askSeq _ _ = do
+              n <- atomicModifyIORef' calls (\c -> (c + 1, c + 1))
+              pure (Right (if n == 1 then ("bad json", 0.01) else (v, 0.01)))
+            env = env0 {meJudge = Just askSeq}
+        searchRun env "s1" 10 [residue]
+        r <- mineRun env "s1" False
+        mrJudged r `shouldBe` 1
+        es <- runEvents (meRunlog env) "s1"
+        let roleTurns = [d | (_, _, "role_turn", d) <- es]
+        length roleTurns `shouldBe` 2
+        case roleTurns of
+          [d1, d2] -> do
+            map (field "role") [d1, d2] `shouldBe` [Just (String "judge"), Just (String "judge")]
+            map (field "job") [d1, d2] `shouldBe` [Just (String "judge"), Just (String "judge")]
+            map (field "goal") [d1, d2] `shouldBe` [Just (String "g"), Just (String "g")]
+            map (field "accepted") [d1, d2] `shouldBe` [Just (Bool False), Just (Bool True)]
+            field "output" d1 `shouldBe` Just (String "bad json")
+            case field "problem" d1 of
+              Just (String p) -> p `shouldSatisfy` (not . T.null)
+              other -> expectationFailure ("missing problem string on refused reply: " <> show other)
+            field "problem" d2 `shouldBe` Just Null
+            case field "output" d2 of
+              Just (String out) -> do
+                out `shouldSatisfy` (not . T.isInfixOf "1234567890abcdef")
+                out `shouldSatisfy` T.isInfixOf "sk-or-"
+              other -> expectationFailure ("missing output string: " <> show other)
+          _ -> expectationFailure ("unexpected role_turn events: " <> show roleTurns)
+    it "offsets parent role_turn timestamps so Judge turns sort after the child Worker attempt they judged" $
+      withEnv $ \env0 _ -> do
+        calls <- newIORef 0
+        let rl = meRunlog env0
+            env = env0 {meJudge = Just (fakeJudge calls verdict)}
+        startRun rl (newRun "s-ord" SearchRun Nothing (meRoot env) 100.0)
+        -- Child 1 starts 50s after parent, with 4 events ending at child-relative t=4.0 (seq=5 > parent's seq)
+        startRun rl (newRun "s-ord-1" SearchAttempt (Just "s-ord") (meRoot env) 150.0)
+        event rl "s-ord-1" 0.0 "attempt" (object ["goal" .= ("g1" :: Text), "shape" .= ("arith" :: Text), "backend" .= ("fisher" :: Text)])
+        event rl "s-ord-1" 1.0 "tool_start" (object ["name" .= ("lean_loogle" :: Text), "args" .= object ["query" .= ("x" :: Text)], "call_id" .= ("c1" :: Text)])
+        event rl "s-ord-1" 2.0 "tool_end" (object ["name" .= ("lean_loogle" :: Text), "call_id" .= ("c1" :: Text), "ok" .= True, "result" .= ("[]" :: Text)])
+        event rl "s-ord-1" 4.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("trying omega on g1" :: Text)])
+        endRun rl "s-ord-1" (RunEnd 155.0 Nothing "failed" Nothing Nothing Nothing Nothing)
+        event rl "s-ord" 55.0 "finished" (object ["attempt" .= (1 :: Int), "goal" .= ("g1" :: Text), "outcome" .= ("exit 1" :: Text)])
+
+        -- Child 2 starts 60s after parent, with events ending at child-relative t=3.0
+        startRun rl (newRun "s-ord-2" SearchAttempt (Just "s-ord") (meRoot env) 160.0)
+        event rl "s-ord-2" 0.0 "attempt" (object ["goal" .= ("g2" :: Text), "shape" .= ("arith" :: Text), "backend" .= ("fisher" :: Text)])
+        event rl "s-ord-2" 3.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("trying simp on g2" :: Text)])
+        endRun rl "s-ord-2" (RunEnd 165.0 Nothing "failed" Nothing Nothing Nothing Nothing)
+        event rl "s-ord" 65.0 "finished" (object ["attempt" .= (2 :: Int), "goal" .= ("g2" :: Text), "outcome" .= ("exit 1" :: Text)])
+
+        r <- mineRun env "s-ord" False
+        mrJudged r `shouldBe` 2
+        evs <- runEvents rl "s-ord"
+        let judgeTimes = [t | (_, t, "role_turn", _) <- evs]
+        length judgeTimes `shouldBe` 2
+        -- Must be offset by (attemptStartedAt - parentStartedAt), not raw lastT (4.0 / 3.0)
+        map (>= 54.0) judgeTimes `shouldBe` [True, True]
+        (judgeTimes !! 1) `shouldSatisfy` (>= 63.0)
+
+        Just parentRow <- getRun rl "s-ord"
+        ep <- loadSearchEpisode rl parentRow
+        map tiRole (eiTurns ep) `shouldBe` [Worker, Judge, Worker, Judge]
+        let ts = map tiTimestamp (eiTurns ep)
+        (ts !! 1) `shouldSatisfy` (> head ts)
+        (ts !! 2) `shouldSatisfy` (> (ts !! 1))
+        (ts !! 3) `shouldSatisfy` (> (ts !! 2))
+
     it "a verdict the sanitiser refuses makes no lesson, but the attempt counts as judged" $
       withEnv $ \env0 _ -> do
         calls <- newIORef 0

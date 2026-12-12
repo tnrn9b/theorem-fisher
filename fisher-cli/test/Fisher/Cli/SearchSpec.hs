@@ -26,6 +26,8 @@ import Test.Hspec
 
 import Fisher.Cli.Search
 import Fisher.Cli.Watch (Watched (..))
+import Fisher.LLM.Errors (LLMError (..))
+import Fisher.LLM.Http (Transport (..))
 import Fisher.Search.Child (ChildStats (..))
 import Fisher.LLM.Normalize (Usage (..))
 import Fisher.Py.Value (obj, str)
@@ -41,10 +43,11 @@ import Fisher.Smt.Lake (importSmtLine, insertImportSmt)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Fisher.Search.GraphRun (AskError (..))
+import Fisher.Search.Graph (emptyGraph)
+import Fisher.Search.GraphRun (AskError (..), GraphReport (..), Role (..))
 import Fisher.Runlog (Capture (..), GoalRow (..), NewRun (..), RunEnd (..), RunKind (..), RunRow (..), getRun, listRuns, runEvents, runGoals, runlogPath, withRunlog)
 import Fisher.Runlog.Stream (StreamEvent (..))
-import Fisher.Search.Report (eventJson, eventLine)
+import Fisher.Search.Report (eventJson, eventLine, graphReportJson, reportJson)
 import Fisher.Search.Attempt (AttemptSpec (..), plainResult)
 import Fisher.Search.Check (AxiomPolicy (..), standardAxioms)
 import qualified Fisher.Search.Lean as L
@@ -414,6 +417,7 @@ spec = do
   runlogSpec
   learnSpec
   lessonsSpec
+  driftSearchSpec
   smtSpec
   recordSpec
 
@@ -591,6 +595,23 @@ runlogSpec = describe "the run log" $ do
       searchLogInterrupted sl
       finishSearchLog sl [] [] (RunEnd 1 Nothing "failed" Nothing Nothing Nothing Nothing)
       closeSearchLog sl
+
+  it "searchLogRoleEvent writes redacted role_turn events onto the search run" $
+    withSystemTempDirectory "fisher-search-role-log" $ \tmp -> do
+      let home = tmp </> "home"
+          parent = "search-role-1"
+      sl <- openSearchLog home tag (pure 100) (new home parent SearchRun Nothing)
+      searchLogRoleEvent sl Planner "role_turn"
+        (A.object ["role" A..= ("planner" :: Text), "job" A..= ("plan" :: Text), "output" A..= ("key sk-or-v1-1234567890abcdef1234" :: Text), "accepted" A..= True])
+      closeSearchLog sl
+      evs <- withRunlog (runlogPath home) (\rl -> runEvents rl parent)
+      case [d | (_, _, "role_turn", d) <- evs] of
+        [d] -> case KM.lookup "output" =<< case d of A.Object o -> Just o; _ -> Nothing of
+          Just (A.String out) -> do
+            out `shouldSatisfy` (not . T.isInfixOf "1234567890abcdef")
+            out `shouldSatisfy` T.isInfixOf "sk-or-"
+          other -> expectationFailure ("missing output: " <> show other)
+        other -> expectationFailure ("unexpected role_turn events: " <> show other)
 
 learnSpec :: Spec
 learnSpec = describe "the learned policy" $ do
@@ -1416,3 +1437,73 @@ recordSpec = describe "--record and --replay" $ do
           actual `shouldSatisfy` T.isInfixOf "\"a\""
           actual `shouldSatisfy` T.isInfixOf "rejected"
         Right _ -> expectationFailure "the replay did not diverge"
+
+driftSearchSpec :: Spec
+driftSearchSpec = describe "--drift and fisher.drift.enabled" $ do
+  let noOpTr = Transport (\_ _ -> pure (Left ConnectionError)) (\_ _ _ -> pure (Left ConnectionError))
+      cfgOn = A.object ["fisher" A..= A.object ["drift" A..= A.object ["enabled" A..= True]]]
+      cfgOff = A.object ["fisher" A..= A.object ["drift" A..= A.object ["enabled" A..= False]]]
+  it "parses --drift (off by default) and lists it in usage text" $ do
+    raDrift defaultRunArgs `shouldBe` False
+    raDrift (ok ["F.lean"]) `shouldBe` False
+    raDrift (ok ["F.lean", "--drift"]) `shouldBe` True
+    runUsageText `shouldSatisfy` isInfixOf "--drift"
+
+  it "driftEnabled requires --drift or fisher.drift.enabled: true" $ do
+    driftEnabled (ok ["F.lean"]) (A.object []) `shouldBe` False
+    driftEnabled (ok ["F.lean"]) cfgOff `shouldBe` False
+    driftEnabled (ok ["F.lean"]) cfgOn `shouldBe` True
+    driftEnabled (ok ["F.lean", "--drift"]) (A.object []) `shouldBe` True
+    driftEnabled (ok ["F.lean", "--drift"]) cfgOff `shouldBe` True
+
+  it "leaves report.json byte-for-byte identical when disabled and attaches drift DriftSummary when enabled" $
+    withSystemTempDirectory "fisher-search-drift" $ \home -> do
+      let parent = "search-20261211-120000-ab12cd34"
+          tagD i = parent <> "-" <> T.pack (show (i :: Int))
+          root = home </> "proj"
+          newD i k p = NewRun
+            { nrId = i, nrKind = k, nrParent = p, nrProject = Just root, nrProver = Just "lean"
+            , nrBackend = Just "fisher", nrModel = Nothing, nrTier = Nothing, nrWorkflow = Just "prove"
+            , nrArgv = [], nrStartedAt = 100, nrRawDir = Nothing, nrCapture = Full }
+          rep = SearchReport
+            [("t", (gs Closed (Just "model") Nothing) {gsBy = Just (1, "fisher"), gsAt = Just 2})]
+            [plainRecord 1 "t" "fisher" "closed" 0 2 Nothing]
+            5 1 False "" False 0 False Nothing Nothing False 0
+      createDirectoryIfMissing True root
+      sl <- openSearchLog home tagD (pure 100) (newD parent SearchRun Nothing)
+      _ <- searchLogBegin sl 1 (newD (tagD 1) SearchAttempt (Just parent)) (attemptEventData "t" "theorem t : True := by" "fisher" Nothing)
+      searchLogged sl $ \rl -> do
+        R.event rl (tagD 1) 1 "message" (A.object ["role" A..= ("assistant" :: Text), "text" A..= ("Verified proof." :: Text)])
+        R.event rl (tagD 1) 2 "tool_start" (A.object ["name" A..= ("lean_diagnostic_messages" :: Text), "args" A..= A.object [], "call_id" A..= ("c1" :: Text)])
+        R.event rl (tagD 1) 3 "tool_end" (A.object ["name" A..= ("lean_diagnostic_messages" :: Text), "call_id" A..= ("c1" :: Text), "ok" A..= True, "result" A..= ("{\"items\":[]}" :: Text)])
+        R.endRun rl (tagD 1) (RunEnd 105 (Just 0) "closed" (Just 0.05) (Just 50) (Just 500) (Just 1))
+        R.endRun rl parent (RunEnd 110 (Just 0) "closed" (Just 0.05) Nothing Nothing Nothing)
+
+      dpOff <- searchDriftPairs (ok ["F.lean"]) (A.object []) home (pure noOpTr) (\_ -> pure Nothing) sl
+      dpOff `shouldBe` []
+      A.encode (reportJson (["file" A..= ("F.lean" :: Text)] <> dpOff) rep)
+        `shouldBe` A.encode (reportJson ["file" A..= ("F.lean" :: Text)] rep)
+
+      dpFlag <- searchDriftPairs (ok ["F.lean", "--drift"]) (A.object []) home (pure noOpTr) (\_ -> pure Nothing) sl
+      case A.object dpFlag of
+        A.Object o -> case KM.lookup "drift" o of
+          Just (A.Object d) -> do
+            KM.lookup "runs_scored" d `shouldBe` Just (A.Number 1)
+            KM.lookup "total_turns" d `shouldBe` Just (A.Number 1)
+            KM.lookup "output_tokens" d `shouldBe` Just (A.Number 500)
+            KM.lookup "geom_mode" d
+              `shouldBe` Just (A.String "skipped: no embedding URL configured (set fisher.drift.embedding.url in config.yaml)")
+          other -> expectationFailure ("expected drift object, got: " <> show other)
+        _ -> expectationFailure "expected Object"
+
+      dpCfg <- searchDriftPairs (ok ["F.lean"]) cfgOn home (pure noOpTr) (\_ -> pure Nothing) sl
+      dpCfg `shouldBe` dpFlag
+
+      -- Graph report integration: byte-for-byte identical when disabled, attaches "drift" when enabled
+      let grep = GraphReport emptyGraph [] Map.empty 5.0 Nothing "" 1 [] False Nothing Nothing False 0
+      A.encode (graphReportJson (["mode" A..= ("graph" :: Text)] <> dpOff) grep)
+        `shouldBe` A.encode (graphReportJson ["mode" A..= ("graph" :: Text)] grep)
+      case graphReportJson (["mode" A..= ("graph" :: Text)] <> dpFlag) grep of
+        A.Object go -> KM.member "drift" go `shouldBe` True
+        other -> expectationFailure ("expected graph report Object, got: " <> show other)
+      closeSearchLog sl

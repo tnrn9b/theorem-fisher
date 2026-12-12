@@ -13,6 +13,8 @@
 --   @oneLineOf@ of a reply) and the 'PromptPart' constructor (@askTwice@
 --   puts a role's refused reply into the same role's second call).
 -- * "Fisher.Learn.Judge": 'said'' (its @parseVerdict@).
+-- * "Fisher.Learn.Drift": 'said'' (to wrap logged output strings for
+--   @parseReview@, @parseFalse@, and @parseVerdict@).
 -- * Tests: "Fisher.RoleSpec" ('said'', 'untilStable'),
 --   "Fisher.Learn.JudgeSpec", "Fisher.Search.GraphRunSpec",
 --   "Fisher.Search.ReviewSpec" and "Fisher.Search.SplitSpec" ('said'', to
@@ -38,7 +40,16 @@ import Data.Text (Text)
 
 -- | Who speaks in a run. The run log spells them with
 -- 'Fisher.Role.roleName'.
-data Role = Worker | Planner | Verifier | Judge deriving (Eq, Ord, Show, Enum, Bounded)
+data Role
+  = Worker
+  | Planner
+  | Verifier
+  | Judge
+  | Coordinator
+  | Helper
+  | Retriever
+  | Summarizer
+  deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Text a model in role @r@ replied with.
 newtype Said (r :: Role) = Said {saidText :: Text} deriving (Eq, Show)

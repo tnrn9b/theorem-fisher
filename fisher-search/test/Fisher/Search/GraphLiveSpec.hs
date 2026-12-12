@@ -53,11 +53,11 @@ spec = describe "runGraph on a Lean project" $ do
                   "theorem t (a b : Nat) : a + b + 0 = b + a" "rw [l1, l2]"
               , 0 )
             Verifier -> Right (accept, 0)
-            Worker -> Left (AskFailed "no model")
+            _ -> Left (AskFailed "no model")
       orch <- realOrchestrator run (pure 0) (\_ -> pure ()) (\_ -> pure Nothing)
       let senv = SearchEnv orch (lakeLeanRun 600) (AxiomPolicy standardAxioms False) root "GraphProj.lean"
                    (\_ -> pure ()) Nothing Nothing
-          genv = GraphEnv senv (\runIt -> realOrchestrator runIt (pure 0) (\_ -> pure ()) (\_ -> pure Nothing)) ask (\_ -> pure ()) (\_ _ -> pure ())
+          genv = GraphEnv senv (\runIt -> realOrchestrator runIt (pure 0) (\_ -> pure ()) (\_ -> pure Nothing)) ask (\_ -> pure ()) (\_ _ -> pure ()) (\_ _ _ -> pure ())
       r <- timeout 900000000 (runGraph defaultGraphConfig genv file)
       case r of
         Nothing -> expectationFailure "the run did not end"

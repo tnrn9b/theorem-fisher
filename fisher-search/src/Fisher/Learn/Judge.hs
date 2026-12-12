@@ -37,7 +37,7 @@ import Fisher.Learn.Mistakes (AttemptView (..), ToolCall (..), resultText, toolC
 import Fisher.Lessons.File (levenshtein, normaliseLesson)
 import Fisher.Redact (redactSensitiveText)
 import Fisher.Role (Prompt, PromptPart, Promptable (..), Role (..), Said, saidText, source, static, tool, worker)
-import Fisher.Role.Agent (AgentM, askTwice)
+import Fisher.Role.Agent (AgentM, askTwice, roleTurnEvent)
 import Fisher.Role.Internal (said')
 import Fisher.Search.Ask (Asked)
 import Fisher.Search.Review (jsonObject, retryMessages, textOr)
@@ -149,7 +149,20 @@ parseVerdict s = case jsonObject (saidText s) of
 -- judge's own reply and why, as 'askTwice' hands them back). Why a reply
 -- could not be read is Fisher's sentence ('static').
 judgeAttempt :: AttemptView -> AgentM 'Judge (Asked Verdict)
-judgeAttempt av = askTwice (retryMessages (judgeMessages av)) static (pure . parseVerdict)
+judgeAttempt av = askTwice (retryMessages (judgeMessages av)) static readVerdict
+  where
+    outcome = redactSensitiveText (avOutcomeText av)
+    ctx =
+      avGoal av
+        <> ": "
+        <> avClass av
+        <> (if T.null outcome then "" else " " <> outcome)
+        <> (if T.null (avShape av) then "" else " (" <> avShape av <> ")")
+    -- Tail-prioritize so prefix truncation preserves the most recent failure events.
+    hist = T.unlines (reverse (transcript (avEvents av)))
+    readVerdict s = case parseVerdict s of
+      Left e -> roleTurnEvent "judge" (avGoal av) ctx hist (saidText s) False (Just e) >> pure (Left e)
+      Right v -> roleTurnEvent "judge" (avGoal av) ctx hist (saidText s) True Nothing >> pure (Right v)
 
 -- | A lesson's dedup key: the first Lean identifier it mentions,
 -- normalised, else the whole text normalised. An identifier is a dotted name

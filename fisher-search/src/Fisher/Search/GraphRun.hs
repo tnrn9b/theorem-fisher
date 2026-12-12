@@ -55,6 +55,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (newMVar)
 import Control.Exception (SomeException, displayException, toException)
 import Control.Monad (forM, forM_, join, unless, void, when)
+import Data.Aeson (Value)
 import Data.Char (isSpace)
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
@@ -174,6 +175,8 @@ data GraphEnv = GraphEnv
   , geLogG :: GraphEvent -> IO ()
   , geSave :: Graph -> [(NodeId, Text)] -> IO ()
   -- ^ the graph and each root's whiteboard, after every job
+  , geRoleEvent :: Role -> Text -> Value -> IO ()
+  -- ^ a role's event (such as @"role_turn"@), outside the graph event stream
   }
 
 data GraphReport = GraphReport
@@ -321,22 +324,20 @@ data Ctx = Ctx
   -- ^ the graph's orchestrator
   }
 
--- | The role contexts of the model-call jobs, built once from 'geAsk' and
--- the run's checker. Their spend writer does nothing: the run's dollars
--- are the jobs' 'Asked' dollars, charged by role where a job's result is
--- applied ('addCost'). Their event writer logs nothing (the run's events
--- are the loop's).
+-- | The role contexts of the model-call jobs, built once from 'geAsk',
+-- the run's checker, and 'geRoleEvent'. Their spend writer does nothing:
+-- the run's dollars are the jobs' 'Asked' dollars, charged by role where a
+-- job's result is applied ('addCost').
 data RoleCtxs = RoleCtxs
   { rcPlanner :: RoleCtx 'Planner
   , rcVerifier :: RoleCtx 'Verifier
   }
 
--- | The role contexts over the run's 'geAsk' and checker.
+-- | The role contexts over the run's 'geAsk', checker and 'geRoleEvent'.
 roleCtxs :: GraphEnv -> Checker -> RoleCtxs
-roleCtxs env ck = RoleCtxs (roleCtx (geAsk env) (Just ck) noSpend noEvent) (roleCtx (geAsk env) (Just ck) noSpend noEvent)
+roleCtxs env ck = RoleCtxs (roleCtx (geAsk env) (Just ck) noSpend (geRoleEvent env)) (roleCtx (geAsk env) (Just ck) noSpend (geRoleEvent env))
   where
     noSpend _ _ = pure ()
-    noEvent _ _ _ = pure ()
 
 -- | Run one job of the graph: a worker's attempt to its end on the
 -- attempts' orchestrator, or a role's call over the job's inputs.
@@ -345,8 +346,8 @@ runGraphJob rc orch job = case jKind job of
   KWorker spec _ -> OutWorker <$> runToEnd orch spec
   KPlan _ i -> OutPlan <$> runRole (rcPlanner rc)
     (planJob (piBase i) (piName i) (piExpected i) (piUsable i) (piBoard i) (piNotes i) (piRetrieved i))
-  KReview _ p i -> OutReview <$> runRole (rcVerifier rc) (reviewJob (riStatement i) p (riBoard i))
-  KFalse claim i -> OutFalse <$> runRole (rcVerifier rc) (falseJob (fiStatement i) claim)
+  KReview _ p i -> OutReview <$> runRole (rcVerifier rc) (reviewJobFor (jName job) (riStatement i) p (riBoard i))
+  KFalse claim i -> OutFalse <$> runRole (rcVerifier rc) (falseJobFor (jName job) (fiStatement i) claim)
 
 -- | Search the open goals of @base0@ as a lemma graph.
 runGraph :: GraphConfig -> GraphEnv -> Text -> IO (Either Text GraphReport)

@@ -543,6 +543,43 @@ controllerSpec = describe "the controller in graph mode" $ do
         map (field "stopped") (toList as) `shouldBe` [Just (A.String "turns"), Just A.Null]
         map (field "dollars") (toList as) `shouldBe` [Just (A.Number 0.5), Just (A.Number 1.25)]
       other -> expectationFailure (show other)
+
+  it "emits role_turn events for Planner and Verifier (including refused first replies) without changing GraphEvents" $ do
+    let goodPlan = plan [("l1", "P"), ("l2", "Q")] "theorem r1 : A" "exact combine l1 l2"
+        runs = [("r1", [bad]), ("l1", [(w "exact done") {rClock = 0.01}]), ("l2", [(w "exact done") {rClock = 0.03}])]
+        replies = [say Planner garbage, say Planner goodPlan, say Verifier accept]
+    baseline <- runG cfg oneRoot runs replies
+    (o, roleEvs) <- runGCapturingRoleEvents cfg oneRoot runs replies
+    oEvents o `shouldBe` oEvents baseline
+    tags o `shouldBe`
+      [ "launch r1", "end r1", "proposed r1", "accepted r1", "added l1", "added l2"
+      , "launch l1", "launch l2", "end l1", "proved l1", "end l2", "proved l2", "proved r1" ]
+    length roleEvs `shouldBe` 3
+    map (\(r, k, _) -> (r, k)) roleEvs `shouldBe`
+      [(Planner, "role_turn"), (Planner, "role_turn"), (Verifier, "role_turn")]
+    let payloads = map (\(_, _, v) -> v) roleEvs
+    map (field "role") payloads `shouldBe`
+      [Just (A.String "planner"), Just (A.String "planner"), Just (A.String "verifier")]
+    map (field "job") payloads `shouldBe`
+      [Just (A.String "plan"), Just (A.String "plan"), Just (A.String "review")]
+    map (field "goal") payloads `shouldBe`
+      [Just (A.String "r1"), Just (A.String "r1"), Just (A.String "r1")]
+    map (field "output") payloads `shouldBe`
+      [Just (A.String garbage), Just (A.String goodPlan), Just (A.String accept)]
+    map (field "accepted") payloads `shouldBe`
+      [Just (A.Bool False), Just (A.Bool True), Just (A.Bool True)]
+    case map (field "problem") payloads of
+      [Just (A.String p1), Just A.Null, Just A.Null] ->
+        p1 `shouldSatisfy` (not . T.null)
+      other -> expectationFailure ("unexpected problem fields: " <> show other)
+    let falseRun = [("r1", [bad {rFinal = Just "FALSE: n = 0"}])]
+        falseReplies = [say Verifier "bad json", say Verifier "{\"false\": false, \"reason\": \"n = 0 works\"}"]
+    (_, falseEvs) <- runGCapturingRoleEvents cfg oneRoot falseRun falseReplies
+    map (\(r, k, _) -> (r, k)) falseEvs `shouldBe` [(Verifier, "role_turn"), (Verifier, "role_turn")]
+    let fPayloads = map (\(_, _, v) -> v) falseEvs
+    map (field "job") fPayloads `shouldBe` [Just (A.String "false_check"), Just (A.String "false_check")]
+    map (field "goal") fPayloads `shouldBe` [Just (A.String "r1"), Just (A.String "r1")]
+    map (field "accepted") fPayloads `shouldBe` [Just (A.Bool False), Just (A.Bool True)]
   where
     toList = foldr (:) []
 

@@ -28,6 +28,7 @@ module Fisher.Search.GraphHarness
   , runGTimed
   , runGBy
   , runGOn
+  , runGCapturingRoleEvents
   , runGInterrupted
   , splitOf
   , declsNamed
@@ -44,6 +45,7 @@ import Control.Concurrent.Async (async, asyncThreadId, race, waitCatch)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (AsyncException (UserInterrupt), SomeException, finally, throwTo)
 import Control.Monad (when)
+import Data.Aeson (Value)
 import qualified Data.ByteString as BS
 import Data.Char (isSpace)
 import Data.IORef
@@ -220,13 +222,28 @@ runGTimed = runGOn simFor
 runGBy :: OrchFor -> GraphConfig -> Text -> [(Text, [Run])] -> [Reply] -> IO GOut
 runGBy orchFor = runGOn orchFor [] (\_ -> pure Nothing) (\_ -> pure Nothing) keyLean Nothing
 
--- | The scripted graph run every builder above is: the graph's
--- orchestrator from 'graphScript' (the inner one an empty simulator,
--- since no job reaches it), and what the run did.
 runGOn
   :: OrchFor -> [(AttemptKey, Double)] -> (AttemptSpec -> IO (Maybe Double)) -> (FilePath -> IO (Maybe RetrievalEnv)) -> LeanRun
   -> Maybe (IORef [Text] -> AutoEnv) -> GraphConfig -> Text -> [(Text, [Run])] -> [Reply] -> IO GOut
-runGOn orchFor timed price mkRet leanRun mkAuto gcfg file runs0 replies0 = withSystemTempDirectory "graph" $ \root -> do
+runGOn = runGOnWithRoleEvent (\_ _ _ -> pure ())
+
+-- | Like 'runG', also capturing every event sent to 'geRoleEvent'.
+runGCapturingRoleEvents :: GraphConfig -> Text -> [(Text, [Run])] -> [Reply] -> IO (GOut, [(Role, Text, Value)])
+runGCapturingRoleEvents gcfg file runs0 replies0 = do
+  roleEvs <- newIORef []
+  let onRoleEv r k v = atomicModifyIORef' roleEvs (\xs -> ((r, k, v) : xs, ()))
+  out <- runGOnWithRoleEvent onRoleEv simFor [] (\_ -> pure Nothing) (\_ -> pure Nothing) keyLean Nothing gcfg file runs0 replies0
+  evs <- reverse <$> readIORef roleEvs
+  pure (out, evs)
+
+-- | The scripted graph run every builder above is: the graph's
+-- orchestrator from 'graphScript' (the inner one an empty simulator,
+-- since no job reaches it), and what the run did.
+runGOnWithRoleEvent
+  :: (Role -> Text -> Value -> IO ())
+  -> OrchFor -> [(AttemptKey, Double)] -> (AttemptSpec -> IO (Maybe Double)) -> (FilePath -> IO (Maybe RetrievalEnv)) -> LeanRun
+  -> Maybe (IORef [Text] -> AutoEnv) -> GraphConfig -> Text -> [(Text, [Run])] -> [Reply] -> IO GOut
+runGOnWithRoleEvent onRoleEv orchFor timed price mkRet leanRun mkAuto gcfg file runs0 replies0 = withSystemTempDirectory "graph" $ \root -> do
   BS.writeFile (root </> "F.lean") (TE.encodeUtf8 file)
   ret <- mkRet root
   repliesRef <- newIORef replies0
@@ -282,7 +299,7 @@ runGOn orchFor timed price mkRet leanRun mkAuto gcfg file runs0 replies0 = withS
         KWorker sp _ -> price sp
         _ -> pure Nothing
       orch run = (\o -> o {oPrice = priceJob}) <$> orchFor (graphScript worker runs0 timed run) run
-      genv = GraphEnv senv orch ask (\e -> atomicModifyIORef' events (\es -> (e : es, ()))) (\_ _ -> pure ())
+      genv = GraphEnv senv orch ask (\e -> atomicModifyIORef' events (\es -> (e : es, ()))) (\_ _ -> pure ()) onRoleEv
   -- a guard against a run that never ends, not a part of any scenario
   r <- timeout 20000000 (runGraph gcfg genv file)
   rep <- case r of
@@ -323,7 +340,7 @@ runGInterrupted stopAt mkRet gcfg file runs0 replies0 = withSystemTempDirectory 
   (inner, _) <- simOrchestrator attemptKey emptyScript
   let senv = SearchEnv inner keyLean (AxiomPolicy standardAxioms False) root "F.lean"
                (\_ -> pure ()) Nothing ret
-      genv = GraphEnv senv (\run -> simFor (graphScript (\r sp -> pure (resultOf r sp)) runs0 [] run) run) ask logE (\_ _ -> pure ())
+      genv = GraphEnv senv (\run -> simFor (graphScript (\r sp -> pure (resultOf r sp)) runs0 [] run) run) ask logE (\_ _ -> pure ()) (\_ _ _ -> pure ())
   a <- async (runGraph gcfg genv file)
   -- the run reaches the point, or ends without it
   r <- race (takeMVar ready) (waitCatch a) >>= \case

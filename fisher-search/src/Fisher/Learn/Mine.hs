@@ -283,8 +283,8 @@ mineOne env pass rid again = do
     Just _ -> do
       attempts <- attemptsOf rl rid
       st <- (\spent calls -> Judging spent calls (pBroke pass) (pStarted pass) (pNoTemplate pass) (pRefused pass)) <$> newIORef 0 <*> newIORef 0
-      mined <- forM attempts $ \(aid, av, prior) ->
-        guarded env aid (Mined 0 0 0 []) (mineAttempt env st rid aid av prior again)
+      mined <- forM attempts $ \(aid, judgeOffset, av, prior) ->
+        guarded env aid (Mined 0 0 0 []) (mineAttempt env st rid aid judgeOffset av prior again)
       unless (null attempts) . guarded env "noting the run in force" () $ do
         shown <- shownIds rl rid
         let hits = Map.fromListWith (+) [(k, 1) | m <- mined, k <- miKeys m]
@@ -325,8 +325,8 @@ shownIds rl rid = do
     d : _ | Just (Array xs) <- field "ids" d -> [i | Number n <- toList xs, Just i <- [toBoundedInteger n]]
     _ -> []
 
-mineAttempt :: MineEnv -> Judging -> Text -> Text -> AttemptView -> [Value] -> Bool -> IO Mined
-mineAttempt env st rid aid av prior again
+mineAttempt :: MineEnv -> Judging -> Text -> Text -> Double -> AttemptView -> [Value] -> Bool -> IO Mined
+mineAttempt env st rid aid judgeOffset av prior again
   | not again && not (null prior) = do
       -- the evidence of the events already written (once per run: a run
       -- already counted changes nothing)
@@ -347,7 +347,7 @@ mineAttempt env st rid aid av prior again
       if not residue
         then pure (Mined (length fresh) 0 0 (nub (priorKeys <> newKeys)))
         else do
-          j <- judgeOne env st rid aid av
+          j <- judgeOne env st rid aid judgeOffset av
           pure $ case j of
             Nothing -> Mined (length fresh) 0 1 (nub (priorKeys <> newKeys))
             Just ks -> Mined (length fresh) 1 0 (nub (priorKeys <> newKeys <> ks))
@@ -405,8 +405,8 @@ ruleEvidence env st rid aid kind name new key = case find ((== kind) . tKind) (m
 -- the pass's time budget: the keys of the mistake events it wrote (none
 -- for a reply that could not be read), or Nothing when the attempt was not
 -- judged.
-judgeOne :: MineEnv -> Judging -> Text -> Text -> AttemptView -> IO (Maybe [Text])
-judgeOne env st rid aid av = case meJudge env of
+judgeOne :: MineEnv -> Judging -> Text -> Text -> Double -> AttemptView -> IO (Maybe [Text])
+judgeOne env st rid aid judgeOffset av = case meJudge env of
   Nothing -> pure Nothing
   Just ask -> do
     broke <- readIORef (jBroke st)
@@ -428,8 +428,16 @@ judgeOne env st rid aid av = case meJudge env of
             let limit = min (meJudgeTimeout env) left
             -- the judge's role context: no checker; its spend writer does
             -- nothing (the caps and the spend record count the 'Asked'
-            -- dollars, 'charge' below); it logs no events
-            let ctx = roleCtx @'Judge ask Nothing (\_ _ -> pure ()) (\_ _ _ -> pure ())
+            -- dollars, 'charge' below); its event writer logs role events
+            -- (such as @"role_turn"@) on the mined run (parent search or
+            -- standalone run).
+            let roleEv _ kind val =
+                  try @SomeException (event rl rid judgeT kind val) >>= \case
+                    Right () -> pure ()
+                    Left e
+                      | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
+                      | otherwise -> meWarn env ("role_turn log: " <> T.take 300 (T.pack (displayException e)))
+                ctx = roleCtx @'Judge ask Nothing (\_ _ -> pure ()) roleEv
             timeout (round (limit * 1000000)) (runRole ctx (judgeAttempt av)) >>= \case
               Nothing -> do
                 charge judgeCostEstimate
@@ -480,6 +488,13 @@ judgeOne env st rid aid av = case meJudge env of
     logged = redactSensitiveText . saidText
     lastSeq = maybe 0 (\(s, _, _, _) -> s) (listToMaybe (reverse (avEvents av)))
     lastT = maybe 0 (\(_, t, _, _) -> t) (listToMaybe (reverse (avEvents av)))
+    -- @"role_turn"@ is written onto @rid@ (parent search or standalone run),
+    -- so child-attempt-relative @lastT@ is offset by @(attemptStartedAt -
+    -- parentStartedAt)@ (clamped >= 0) with a sub-millisecond nudge so
+    -- @Drift.loadSearchEpisode@ sorts Judge turns after the child Worker.
+    judgeT
+      | rid == aid = max 0 lastT
+      | otherwise = max 0 (lastT + max 0 judgeOffset) + 1e-4
     base kind = ["kind" .= (kind :: Text), "seq" .= lastSeq, "goal" .= avGoal av, "shape" .= avShape av]
     -- the evidence first, then the events (which carry the rows' keys; a
     -- text the sanitiser refused has none)
@@ -510,17 +525,18 @@ field k = \case
 -- | A run's attempts as the classifiers see them, by run id: a search
 -- run's children, any other run itself.
 attemptViews :: Runlog -> Text -> IO [(Text, AttemptView)]
-attemptViews rl rid = map (\(a, v, _) -> (a, v)) <$> attemptsOf rl rid
+attemptViews rl rid = map (\(a, _, v, _) -> (a, v)) <$> attemptsOf rl rid
 
--- Each attempt with its view and its @mistake@ events' data.
-attemptsOf :: Runlog -> Text -> IO [(Text, AttemptView, [Value])]
+-- Each attempt with its parent start-time offset, its view and its @mistake@ events' data.
+attemptsOf :: Runlog -> Text -> IO [(Text, Double, AttemptView, [Value])]
 attemptsOf rl rid =
   getRun rl rid >>= \case
     Nothing -> pure []
     Just run
       | rrKind run == SearchRun -> do
           parent <- runEvents rl rid
-          let finished =
+          let parentStart = rrStartedAt run
+              finished =
                 Map.fromList
                   [ (n, o) | (_, _, "finished", d) <- parent
                   , Just (Number x) <- [field "attempt" d], Just n <- [toBoundedInteger x :: Maybe Int]
@@ -533,14 +549,15 @@ attemptsOf rl rid =
                 outcome = fromMaybe cls (n >>= (`Map.lookup` finished))
                 att = listToMaybe [d | (_, _, "attempt", d) <- es]
                 str key = case att >>= field key of Just (String x) -> x; _ -> ""
-            pure (rrId k, view es outcome cls (str "goal") (str "shape"), mistakesOf es)
+                offset = max 0 (rrStartedAt k - parentStart)
+            pure (rrId k, offset, view es outcome cls (str "goal") (str "shape"), mistakesOf es)
       | otherwise -> do
           es <- runEvents rl rid
           let cls = fromMaybe "" (rrOutcome run)
               outcome = case reverse [o | (_, _, "outcome", d) <- es, Just (String o) <- [field "outcome" d]] of
                 o : _ -> o
                 [] -> cls
-          pure [(rid, view es outcome cls "" "", mistakesOf es)]
+          pure [(rid, 0, view es outcome cls "" "", mistakesOf es)]
   where
     view es outcome cls goal shape =
       AttemptView

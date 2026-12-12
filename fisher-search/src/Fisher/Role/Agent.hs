@@ -14,6 +14,7 @@ module Fisher.Role.Agent
   , check
   , withChecker
   , event
+  , roleTurnEvent
   , excerpt
   , oneLineOf
   , runRole
@@ -22,12 +23,12 @@ module Fisher.Role.Agent
   ) where
 
 import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, throwIO, try)
-import Data.Aeson (Value)
+import Data.Aeson (Value, object, (.=))
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import qualified Data.Text as T
 
-import Fisher.Role (KnownRole (..), Prompt, Role (..), Said, partText, saidText, static, tool)
+import Fisher.Role (KnownRole (..), Prompt, Role (..), Said, partText, roleName, saidText, static, tool)
 import Fisher.Role.Internal (PromptPart (..), said')
 import Fisher.Search.Ask (Ask, AskError (..), Asked (..), Checker (..), locked)
 import Fisher.Search.Check (Probe, probe)
@@ -79,9 +80,11 @@ class Sealed (r :: Role)
 
 instance Sealed 'Planner
 instance Sealed 'Verifier
+instance Sealed 'Helper
 
 instance CanCheck 'Planner
 instance CanCheck 'Verifier
+instance CanCheck 'Helper
 
 -- | A role's context from the run's 'Ask', its checker ('Nothing' for a
 -- role that does not check, the judge's always) and the run's spend and
@@ -173,3 +176,18 @@ oneLineOf n = said' . T.take n . T.unwords . T.words . saidText
 -- | A run-log event, tagged with this role.
 event :: Text -> Value -> AgentM r ()
 event name v = withCtx $ \c -> rcEvent c name v
+
+-- | Emit a @"role_turn"@ run-log event for this role.
+roleTurnEvent :: forall r. KnownRole r => Text -> Text -> Text -> Text -> Text -> Bool -> Maybe Text -> AgentM r ()
+roleTurnEvent job goal ctx hist out accepted prob =
+  event "role_turn" $
+    object
+      [ "role" .= roleName (roleVal (Proxy @r))
+      , "job" .= job
+      , "goal" .= goal
+      , "context" .= T.take 4000 ctx
+      , "history" .= T.take 4000 hist
+      , "output" .= T.take 4000 out
+      , "accepted" .= accepted
+      , "problem" .= prob
+      ]

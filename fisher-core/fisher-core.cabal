@@ -44,6 +44,7 @@ library
       Fisher.Cron.Zone
       Fisher.Db.ReadOnly
       Fisher.Difflib
+      Fisher.EmbedCache
       Fisher.Env
       Fisher.EnvVars
       Fisher.Lessons.File
@@ -67,8 +68,10 @@ library
       Fisher.Rich.Style
       Fisher.Rich.Text
       Fisher.Role
+      Fisher.Role.Contract
       Fisher.Role.Internal
       Fisher.Role.Part
+      Fisher.Role.Subspace
       Fisher.Runlog
       Fisher.Runlog.Stream
       Fisher.Sha256
@@ -127,6 +130,7 @@ test-suite fisher-core-test
       Fisher.ConfigSpec
       Fisher.CronSpec
       Fisher.DifflibSpec
+      Fisher.EmbedCacheSpec
       Fisher.EnvSpec
       Fisher.Golden
       Fisher.GoldenCoreSpec
@@ -143,6 +147,8 @@ test-suite fisher-core-test
       Fisher.PyValueSpec
       Fisher.RedactSpec
       Fisher.RichSpec
+      Fisher.Role.ContractSpec
+      Fisher.Role.SubspaceSpec
       Fisher.RoleSpec
       Fisher.RunlogSpec
       Fisher.ShlexTermSpec

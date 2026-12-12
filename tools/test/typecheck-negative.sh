@@ -25,4 +25,8 @@ expect tools/test/negative/JudgePrompt.hs Promptable Judge
 expect tools/test/negative/JudgeCheck.hs CanCheck Judge
 expect tools/test/negative/OrphanPrompt.hs Sealed Judge Promptable
 expect tools/test/negative/OrphanCheck.hs Sealed Judge CanCheck
+expect tools/test/negative/JudgeTask.hs CanTask Judge
+expect tools/test/negative/VerifierTask.hs CanTask Verifier
+expect tools/test/negative/RetrieverCheck.hs CanCheck Retriever
+expect tools/test/negative/OrphanTask.hs SealedTask Verifier CanTask
 exit $rc

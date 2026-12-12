@@ -26,7 +26,8 @@ module Fisher.Cli.Runs
   ) where
 
 import Control.Exception (finally)
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
+import Data.Aeson (Value)
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit)
@@ -42,13 +43,18 @@ import System.Directory (doesFileExist, makeAbsolute)
 
 import Options.Applicative
 
+import Fisher.Cli.Drift (showEpisodeDriftLines, withDriftScorer)
 import Fisher.Cli.RunsImport (findReports, importSearchDir, importSessions)
+import Fisher.LLM.Http (Transport)
+import Fisher.Learn.Drift (loadSearchEpisode, loadSingleRunEpisode, scoreEpisodeWith)
+import Fisher.Role.Contract (defaultWeights)
 import Fisher.Runlog
 
 data RunsCmd
   = RList (Maybe Text) (Maybe Text) (Maybe Text) Int
   -- ^ since, project, kind, limit
-  | RShow Text
+  | RShow Text Bool Bool
+  -- ^ id, drift, no-embed
   | RExport (Maybe Text) FilePath
   -- ^ project, file
   | RImport Bool FilePath
@@ -56,12 +62,17 @@ data RunsCmd
   | RImportSessions
   deriving (Eq, Show)
 
--- | Where the run log and the session store are, the clock, how to print.
+-- | Where the run log and the session store are, the Fisher home, the
+-- configuration, the clock, how to print, transport factory, and env lookup.
 data RunsEnv = RunsEnv
   { reRunlogPath :: FilePath
   , reStorePath :: FilePath
+  , reFisherHome :: FilePath
+  , reConfig :: Value
   , reNow :: IO Double
   , rePut :: Text -> IO ()
+  , reTransport :: IO Transport
+  , reLookupEnv :: Text -> IO (Maybe Text)
   }
 
 -- | What an empty run log prints.
@@ -88,7 +99,7 @@ runRuns env = \case
               put (row ["started", "id", "kind", "backend", "outcome", "cost"])
               forM_ rows $ \r ->
                 put (row [date (rrStartedAt r), rrId r, renderRunKind (rrKind r), dash (rrBackend r), dash (rrOutcome r), dollars (rrCostUsd r)])
-  RShow rid -> reading $ \case
+  RShow rid showDrift noEmbed -> reading $ \case
     Nothing -> put ("no run " <> rid)
     Just rl ->
       getRun rl rid >>= \case
@@ -97,6 +108,14 @@ runRuns env = \case
           goals <- runGoals rl rid
           evs <- runEvents rl rid
           mapM_ put (showRun r goals evs)
+          when showDrift $ do
+            ep <-
+              if rrKind r `elem` [SearchRun, BenchImport, ImportRun]
+                then loadSearchEpisode rl r
+                else loadSingleRunEpisode rl r
+            withDriftScorer (reFisherHome env) (reConfig env) noEmbed (reTransport env) (reLookupEnv env) $ \enc mOps mFallbackWhy -> do
+              ed <- scoreEpisodeWith defaultWeights enc mOps mFallbackWhy ep
+              mapM_ put (showEpisodeDriftLines mFallbackWhy ed)
   RExport project file -> do
     key <- traverse projectKey project
     vs <- reading $ \case
@@ -201,7 +220,9 @@ runsParser = hsubparser
                    <*> option auto (long "limit" <> value 20 <> metavar "N" <> help "At most N runs (0: all)"))
             (progDesc "List logged runs, newest first"))
  <> command "show"
-      (info (RShow . T.pack <$> strArgument (metavar "ID"))
+      (info (RShow <$> (T.pack <$> strArgument (metavar "ID"))
+                   <*> switch (long "drift" <> help "Compute and display per-turn ATC role-drift trajectory")
+                   <*> switch (long "no-embed" <> help "Skip behavioral embeddings (with --drift)"))
             (progDesc "Show a run, its goals and its first 20 events"))
  <> command "export"
       (info (RExport <$> optional (T.pack <$> strOption (long "project" <> metavar "P" <> help "Only the project at P"))

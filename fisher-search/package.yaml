@@ -4,6 +4,9 @@ synopsis:    The proof-search swarm (D) - open goals, parallel attempts across b
 license:     BSD-3-Clause
 author:      Tom Reynolds
 
+extra-source-files:
+- data/role-demos.yaml
+
 language: GHC2021
 
 default-extensions:
@@ -23,6 +26,7 @@ dependencies:
 - bytestring
 - containers
 - directory
+- file-embed
 - filelock
 - filepath
 - process
@@ -30,6 +34,8 @@ dependencies:
 - text
 - time
 - unix
+- vector
+- yaml
 
 library:
   source-dirs: src
