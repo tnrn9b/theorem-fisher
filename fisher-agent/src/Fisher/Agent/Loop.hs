@@ -680,7 +680,9 @@ newAgent cfg env = do
   summaryModel <- sysGetEnv sys "CONTEXT_COMPRESSION_MODEL"
   let pct = maybe 0.5 (\t -> fromMaybe 0.5 (readD (T.unpack t))) thresholdEnv
       compressionOn = T.toLower (fromMaybe "true" enabledEnv) `elem` ["true", "1", "yes"]
-  ctx <- getModelContextLength (envMeta env) (cfgModel cfg) (cfgBaseUrl cfg)
+  ctx <- if cfgProvider cfg == "custom"
+    then fromMaybe (head contextProbeTiers) <$> getCachedContextLength home (cfgModel cfg) (cfgBaseUrl cfg)
+    else getModelContextLength (envMeta env) (cfgModel cfg) (cfgBaseUrl cfg)
   let comp = newCompressor (cfgModel cfg) (cfgBaseUrl cfg) pct 3 4 500 q (summaryModel >>= \m -> if T.null m then Nothing else Just m) ctx
   unless q $
     out $

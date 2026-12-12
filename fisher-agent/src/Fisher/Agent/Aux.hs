@@ -29,7 +29,7 @@ import qualified Data.Text as T
 import qualified Fisher.LLM.Anthropic as An
 import Fisher.LLM.Auth.Anthropic (resolveAnthropicToken)
 import Fisher.LLM.Auth.Registry
-import Fisher.LLM.Auth.Resolve (RuntimeRequest (..), resolveRuntimeProvider)
+import Fisher.LLM.Auth.Resolve (RuntimeRequest (..), managedCustomRoute, resolveRuntimeProvider)
 import Fisher.LLM.Auth.Store (loadAuthStore, loadProviderState)
 import Fisher.LLM.Chat (fisherReferer)
 import Fisher.LLM.Client (readEvents)
@@ -339,7 +339,19 @@ cachedClient env provider model baseUrl apiKey = do
 -- a chat-completions dict.
 callLlm :: AuxEnv -> AuxCall -> IO (Either AuxError PyVal)
 callLlm env call = do
-  (rp, rm, rb, rk) <- resolveTaskProviderModel env (axTask call) (axProvider call) (axModel call) (axBaseUrl call) (axApiKey call)
+  strict <- axLoadConfig env >>= managedCustomRoute (axSys env)
+  case strict of
+    Just (Left e) -> pure (Left (AuxNoProvider e))
+    Just (Right (base, model)) -> do
+      key <- envStrip env "OPENAI_API_KEY"
+      if T.null key then pure (Left (AuxNoProvider "Custom endpoint requires OPENAI_API_KEY."))
+      else callResolved env call "custom" (Just model) (Just base) (Just key)
+    Nothing -> do
+      (rp, rm, rb, rk) <- resolveTaskProviderModel env (axTask call) (axProvider call) (axModel call) (axBaseUrl call) (axApiKey call)
+      callResolved env call rp rm rb rk
+
+callResolved :: AuxEnv -> AuxCall -> Text -> Maybe Text -> Maybe Text -> Maybe Text -> IO (Either AuxError PyVal)
+callResolved env call rp rm rb rk = do
   (c0, m0) <- cachedClient env rp rm rb rk
   (client, finalModel) <- case c0 of
     Nothing | rp /= "openrouter", rb == Nothing -> do

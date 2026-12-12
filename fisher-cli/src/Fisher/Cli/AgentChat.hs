@@ -507,7 +507,8 @@ buildAgent cs store = do
           , cfgMaxIterations = maxTurns, cfgEnabledToolsets = Just enabledSets, cfgVerbose = verbose, cfgQuiet = not verbose
           , cfgEphemeral = if T.null systemPrompt then Nothing else Just systemPrompt, cfgPrefill = prefill
           , cfgReasoning = textAt ["agent", "reasoning_effort"] cli >>= parseReasoning, cfgRouting = routing
-          , cfgSessionId = Just sid, cfgPlatform = Just "cli", cfgPassSessionId = coPassSessionId opts, cfgFallback = fallback }
+          , cfgSessionId = Just sid, cfgPlatform = Just "cli", cfgPassSessionId = coPassSessionId opts
+          , cfgFallback = if field' "provider" == "custom" then Nothing else fallback }
       sys = recordUuids lg sys0
       reg = atRegistry at
       deps = csDeps cs

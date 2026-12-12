@@ -69,6 +69,23 @@ reqVal hr =
 
 spec :: Spec
 spec = do
+  it "keeps managed custom auxiliary calls off public providers, including on missing credentials" $
+    withSystemTempDirectory "custom-aux" $ \home -> do
+      let cfg = PDict [("fisher", obj [("autoformalize",obj [("native_provider",str "custom")])]),
+                       ("model",obj [("provider",str "custom"),("default",str "sample"),("base_url",str "https://example.invalid/v1")])]
+      sent <- newIORef []
+      let tr = Transport (\hr _ -> do
+                   modifyIORef' sent (<> [(hrUrl hr, hrBody hr >>= get "model")])
+                   pure (Right (HttpResp 401 [] "denied"))) (\_ _ _ -> pure (Left ConnectionError))
+          attempt keys = do
+            st <- newAuxState
+            let sys = testSys home (("OPENROUTER_API_KEY","public-fixture") : keys) (const (pure ()))
+            callLlm (AuxEnv sys systemRuntime tr (pure cfg) (const (pure ())) st) (auxCall "compression" [])
+      first <- attempt []
+      first `shouldSatisfy` \case Left (AuxNoProvider _) -> True; _ -> False
+      readIORef sent `shouldReturn` []
+      _ <- attempt [("OPENAI_API_KEY","local-fixture")]
+      readIORef sent `shouldReturn` [("https://example.invalid/v1/chat/completions", Just (str "sample"))]
   cases <- runIO (loadCases "test/golden/b3/aux.json")
   describe "agent/auxiliary_client.py" $
     forM_ (zip [1 :: Int ..] cases) $ \(i, c) -> it (show i <> " " <> T.unpack (txt "task" c)) $

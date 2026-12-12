@@ -104,6 +104,7 @@ module Fisher.Cli.Search
   -- * For the specs
   , RunArgs (..)
   , defaultRunArgs
+  , nativeSearchDefaults
   , parseRun
   , checkGraph
   , withBrief
@@ -244,7 +245,7 @@ import Fisher.LLM.Auth.Sha256 (sha256Hex)
 import Fisher.LLM.Normalize (Usage (..))
 import Fisher.LLM.Sys (Sys (..))
 import Fisher.LLM.SysIO (newSysIO)
-import Fisher.Config (getPath, loadConfigAt)
+import Fisher.Config (getPath, loadConfigAt, nativeProviderName)
 import Fisher.Paths (fisherDirName, getFisherHome)
 import Fisher.Project (InitOptions (..), defaultInitOptions, initializeProject)
 import Fisher.Py.Value (PyVal (..), get)
@@ -284,6 +285,7 @@ import Fisher.Search.Verify
 import Fisher.Search.Workspace (makeWorkspace)
 import Fisher.Workflow.Handoff (HandoffRequest (..))
 import Fisher.Workflow.Plan (LaunchInputs (..), WorkflowPlan (..), promptLessonsFor, resolveWorkflowRequest)
+import Fisher.Workflow.Settings (Backend (Fisher), resolveBackend, resolveLaunchModel)
 import Fisher.Workflow.Types (Env, Machine (..), errorMessage)
 
 readUtf8 :: FilePath -> IO T.Text
@@ -653,7 +655,15 @@ policyDefaults ra casc ac = Defaults (raBackends ra) (cTiers casc) (maybe [] acT
 savedDefaults :: A.Value -> Defaults
 savedDefaults cfg = policyDefaults unflagged (cascadeFor unflagged (searchTiersConfig cfg)) (autoConfig unflagged)
   where
-    unflagged = defaultRunArgs
+    unflagged = nativeSearchDefaults cfg [] defaultRunArgs
+
+nativeSearchDefaults :: A.Value -> [(String, String)] -> RunArgs -> RunArgs
+nativeSearchDefaults cfg env ra
+  | nativeProviderName cfg (T.pack <$> lookup "FISHER_AUTOFORMALIZE_NATIVE_PROVIDER" env) == "custom"
+  , resolveBackend cfg env == Right Fisher =
+      ra { raBackends = if raBackendsGiven ra then raBackends ra else [nativeBackend]
+         , raModel = resolveLaunchModel (raModel ra) cfg }
+  | otherwise = ra
 
 -- | The shapes a policy is computed over: those of the given statements,
 -- the project's shapes in the stats and the previous policy's (so a
@@ -1067,7 +1077,8 @@ runMain ra0 file0 = do
   liLive <- liveInputs
   -- the smt arm, decided once: every stage sees the same base text and
   -- tactics
-  smt <- smtSetup (liConfig liLive) root ra0 onDisk
+  let effective = nativeSearchDefaults (liConfig liLive) (Map.toList (liBaseEnv liLive)) ra0
+  smt <- smtSetup (liConfig liLive) root effective onDisk
   mapM_ (hPutStrLn stderr . T.unpack) (ssWarning smt)
   mapM_ (hPutStrLn stderr . T.unpack) (ssSolverWarning smt)
   let ra = ssArgs smt

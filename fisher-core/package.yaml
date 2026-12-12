@@ -28,6 +28,7 @@ dependencies:
 - scientific
 - directory
 - file-embed
+- network-uri
 - filepath
 - temporary
 - text

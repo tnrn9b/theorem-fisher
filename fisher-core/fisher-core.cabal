@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -103,6 +103,7 @@ library
     , file-embed
     , filepath
     , libyaml
+    , network-uri
     , process
     , resourcet
     , scientific
@@ -177,6 +178,7 @@ test-suite fisher-core-test
     , fisher-core
     , hspec
     , libyaml
+    , network-uri
     , process
     , resourcet
     , scientific

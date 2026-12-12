@@ -43,7 +43,7 @@ import Fisher.Smt.Lake (hasSmt)
 import Fisher.Term
 import Fisher.Which (whichIn)
 import Fisher.Workflow.LocalAuth
-import Fisher.Workflow.Plan (nativeProvider)
+import Fisher.Workflow.Plan (checkCustomAuth, nativeProvider)
 import Fisher.Workflow.Settings
 
 data DoctorEnv = DoctorEnv
@@ -231,6 +231,10 @@ checkManagedWorkflowsWith de line issue fixed = do
           Right ("anthropic", model) -> do
             ok st o "Native agent" (paren ("fisher chat, anthropic " <> model))
             claudeAuthChecks
+          Right ("custom", model) ->
+            checkCustomAuth cfg env (deGetPersisted de) >>= \case
+              Right url -> ok st o "Native agent" (paren ("fisher chat, custom " <> model <> " at " <> url))
+              Left e -> failed st o "Custom endpoint auth" "(not configured)" >> issue e
           Right (provider, model) -> do
             ok st o "Native agent" (paren ("fisher chat, " <> provider <> " " <> model))
             key <- case lookup "OPENROUTER_API_KEY" env of

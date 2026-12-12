@@ -45,6 +45,36 @@ use.
 
 The `claude-code` and `codex` backends use those tools' own logins instead.
 
+### Use an OpenAI-compatible endpoint for Lean workflows
+
+If native chat already uses a custom endpoint, keep its `model` settings and
+`OPENAI_API_KEY`. Opt in to the same route for managed `/prove` and search:
+
+```yaml
+model:
+  provider: custom
+  default: example-model
+  base_url: https://inference.example.org/v1
+fisher:
+  autoformalize:
+    backend: fisher
+    native_provider: custom
+```
+
+Set the real values only in your Fisher home. Use HTTPS (HTTP is accepted
+on loopback for local servers); leave `OPENAI_BASE_URL` unset or matching
+`model.base_url`. The model must support OpenAI-style tool calls. This mode
+does not use an OpenRouter key or switch providers after an error.
+`fisher doctor` checks the configuration; `fisher plan /prove Main.lean`
+shows the selected provider and model without proving anything.
+
+Flat search defaults to Fisher alone in this configuration unless you
+explicitly request other backends. Graph search uses the endpoint for workers,
+planning and split review. Use `--no-auto` when testing model participation;
+otherwise Lean may close a simple goal before a model is called. Bound
+turns, attempts and wall time: a dollar cap alone cannot bound requests
+whose cost the endpoint does not report.
+
 To log in to Claude Code from Fisher, run
 `fisher login --provider claude-code` (add `--console` for an Anthropic
 Console account with API billing, `--sso` to force SSO, `--email E` to name
