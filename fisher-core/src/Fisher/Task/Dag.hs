@@ -127,12 +127,15 @@ mkIdeaWorkerRecord tid domain =
     , agFollowUpSent = 0
     }
 
-finishAgentTask :: TaskKind -> TaskId -> AgentRecord -> AgentRecord
-finishAgentTask kind tid ag =
+finishAgentTask :: Map TaskId TaskNode -> TaskKind -> TaskId -> AgentRecord -> AgentRecord
+finishAgentTask tasks kind tid ag =
   let remaining = filter (/= tid) (agAssigned ag)
+      hasRunningRemaining =
+        any (\rtid -> fmap tnStatus (Map.lookup rtid tasks) == Just TInProgress) remaining
       nextState
         | kind == IdeaTask || agLifecycle ag == IdeaTask = AgTerminal
         | null remaining = AgIdle
+        | agState ag == AgRunning && not hasRunningRemaining = AgIdle
         | otherwise = agState ag
    in ag
         { agAssigned = remaining
@@ -441,15 +444,12 @@ replaceActiveTask _ now staleId spec dag = do
           , tnUpdatedAt = now
           }
       finalTasks = Map.insert staleId staleNode' tasksUnwiredStale
-      finalAgents = Map.adjust (finishAgentTask kind staleId) (tnOwner staleNode) agentsWithNew
+      finalAgents = Map.adjust (finishAgentTask finalTasks kind staleId) (tnOwner staleNode) agentsWithNew
       groupsWithNew = appendGroupMember (tnGroup staleNode) newId (tdGroups dag1)
-      finalGroups = case tnGroup staleNode of
-        Nothing -> groupsWithNew
-        Just gid ->
-          Map.adjust
-            (\g -> if tgSummaryTask g == Just staleId then g {tgSummaryTask = Just newId} else g)
-            gid
-            groupsWithNew
+      finalGroups =
+        Map.map
+          (\g -> if tgSummaryTask g == Just staleId then g {tgSummaryTask = Just newId} else g)
+          groupsWithNew
   Right
     ( newId
     , dag1
@@ -470,14 +470,15 @@ cancelTask _ now tid reason dag = do
         , not (isTerminal (tnStatus d))
         , Set.member tid (tnBlockedBy d)
         ]
-  when (tnStatus tn `elem` [TPending, TInProgress, THeld] && not (null liveDeps)) $
+  when (not (null liveDeps)) $
     Left (ErrCancelWouldUnblockDependents tid liveDeps)
   ownerAg <- lookupAgent (tnOwner tn) dag
   let tn' = tn {tnStatus = TCancelled reason, tnUpdatedAt = now}
-      ownerAg' = finishAgentTask (tnKind tn) tid ownerAg
+      tasks' = Map.insert tid tn' (tdTasks dag)
+      ownerAg' = finishAgentTask tasks' (tnKind tn) tid ownerAg
   Right
     dag
-      { tdTasks = Map.insert tid tn' (tdTasks dag)
+      { tdTasks = tasks'
       , tdAgents = Map.insert (tnOwner tn) ownerAg' (tdAgents dag)
       }
 
@@ -523,10 +524,11 @@ finishTaskWith now tid newStatus mSummary dag = do
               Just _ -> mSummary
               Nothing -> tnSummary tn
           }
-      ownerAg' = finishAgentTask (tnKind tn) tid ownerAg
+      tasks' = Map.insert tid tn' (tdTasks dag)
+      ownerAg' = finishAgentTask tasks' (tnKind tn) tid ownerAg
   Right
     dag
-      { tdTasks = Map.insert tid tn' (tdTasks dag)
+      { tdTasks = tasks'
       , tdAgents = Map.insert (tnOwner tn) ownerAg' (tdAgents dag)
       }
 

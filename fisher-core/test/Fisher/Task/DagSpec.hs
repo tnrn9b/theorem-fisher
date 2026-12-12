@@ -387,6 +387,84 @@ spec = do
       -- Visual grouping never adds blocked_by edges or blocks members
       readyTasks d3 `shouldBe` [t1, t2, tSum]
 
+      -- Replacing a group's summary WorkTask (whose tnGroup is Nothing) updates tgSummaryTask
+      fmap tnGroup (Map.lookup tSum (tdTasks d3)) `shouldBe` Just Nothing
+      (sumAid2, d4) <- either (fail . show) pure (createWorkAgent coord Summarizer "lean" d3)
+      (tSumRep, d5) <-
+        either (fail . show) pure $
+          replaceActiveTask
+            coord
+            2.0
+            tSum
+            (ReplaceSpec (Just "sum-retry") Nothing (AssignAgent sumAid2) "stale summarizer")
+            d4
+      case Map.lookup gid (tdGroups d5) of
+        Nothing -> expectationFailure "missing group after summary replacement"
+        Just grp -> do
+          tgSummaryTask grp `shouldBe` Just tSumRep
+          tgMembers grp `shouldBe` [t1, t2]
+
+    it "AssignSelf transitions to AgIdle when its TInProgress task finishes while a blocked TPending task remains, and preserves AgRunning/AgPausedByUser otherwise" $ do
+      (helperAid, d0) <- either (fail . show) pure (createWorkAgent coord Helper "lean" emptyDag)
+      ([tBlocker, tBlockedSelf, tRun1, tRun2], d1) <-
+        either (fail . show) pure $
+          createTaskBatch
+            coord
+            1.0
+            [ mkBatchSpec "blocker" WorkTask (AssignAgent helperAid)
+            , (mkBatchSpec "self-blocked" WorkTask AssignSelf) {bsBlockedByBatch = ["blocker"]}
+            , mkBatchSpec "self-run-1" WorkTask AssignSelf
+            , mkBatchSpec "self-run-2" WorkTask AssignSelf
+            ]
+            d0
+      d2 <- either (fail . show) pure (startTask coord 2.0 tBlocker d1)
+      d3 <- either (fail . show) pure (failTask coord 3.0 tBlocker "boom" d2)
+      d4 <- either (fail . show) pure (startTask coord 4.0 tRun1 d3)
+      d5 <- either (fail . show) pure (startTask coord 5.0 tRun2 d4)
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents d5)) `shouldBe` Just AgRunning
+
+      -- Finishing one TInProgress self-task while another TInProgress self-task remains keeps AgRunning
+      d6 <- either (fail . show) pure (completeTask coord 6.0 tRun1 (Just "done 1") d5)
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents d6)) `shouldBe` Just AgRunning
+
+      -- Finishing the last TInProgress self-task while blocked TPending self-task remains transitions to AgIdle
+      d7 <- either (fail . show) pure (completeTask coord 7.0 tRun2 (Just "done 2") d6)
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents d7)) `shouldBe` Just AgIdle
+      fmap agAssigned (Map.lookup coordinatorAgentId (tdAgents d7)) `shouldBe` Just [tBlockedSelf]
+
+      -- Same transition via failTask, cancelTask, and replaceActiveTask
+      ([tFailSelf, tCancelSelf, tRepSelf], d8) <-
+        either (fail . show) pure $
+          createTaskBatch
+            coord
+            8.0
+            [ mkBatchSpec "self-fail" WorkTask AssignSelf
+            , mkBatchSpec "self-cancel" WorkTask AssignSelf
+            , mkBatchSpec "self-rep" WorkTask AssignSelf
+            ]
+            d7
+      d9 <- either (fail . show) pure (startTask coord 9.0 tFailSelf d8)
+      d10 <- either (fail . show) pure (failTask coord 10.0 tFailSelf "err" d9)
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents d10)) `shouldBe` Just AgIdle
+
+      d11 <- either (fail . show) pure (startTask coord 11.0 tCancelSelf d10)
+      d12 <- either (fail . show) pure (cancelTask coord 12.0 tCancelSelf "cancelled" d11)
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents d12)) `shouldBe` Just AgIdle
+
+      d13 <- either (fail . show) pure (startTask coord 13.0 tRepSelf d12)
+      (_, d14) <-
+        either (fail . show) pure $
+          replaceActiveTask coord 14.0 tRepSelf (ReplaceSpec Nothing Nothing AssignSelf "re-queue") d13
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents d14)) `shouldBe` Just AgIdle
+
+      -- Non-AgRunning state (AgPausedByUser) is preserved when remaining tasks exist
+      let dPaused =
+            d14
+              { tdAgents = Map.adjust (\a -> a {agState = AgPausedByUser}) coordinatorAgentId (tdAgents d14)
+              }
+      dPausedAfter <- either (fail . show) pure (cancelTask coord 15.0 tBlockedSelf "drop blocked" dPaused)
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents dPausedAfter)) `shouldBe` Just AgPausedByUser
+
     it "TaskDag JSON round-trip" $ do
       (h1, d1) <- either (fail . show) pure (createWorkAgent coord Helper "lean" emptyDag)
       (s1, d2) <- either (fail . show) pure (createWorkAgent coord Summarizer "lean" d1)

@@ -10,6 +10,7 @@ module Fisher.Task.Engine
   , EngineTableError (..)
   , TaskEngine
   , newTaskEngine
+  , newTaskEngineFromSnapshot
   , teWaitHub
   , teDials
   , teEvents
@@ -34,7 +35,7 @@ module Fisher.Task.Engine
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
 import Control.Exception (IOException, displayException, finally, mask, try)
-import Control.Monad (void)
+import Control.Monad (replicateM_, void)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, (.:), (.:?), (.=))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Types as AT
@@ -220,17 +221,29 @@ data TaskEngine = TaskEngine
 
 -- | Create a new 'TaskEngine', minting its sealed 'RuntimeStamp' once.
 newTaskEngine :: BehaviorDials -> Text -> (Text -> Value -> IO ()) -> IO TaskEngine
-newTaskEngine dials stampLabel logEv = do
-  stVar <- newTVarIO (EngineState emptyDag Map.empty [])
+newTaskEngine dials =
+  newTaskEngineFromSnapshot (TaskSnapshot emptyDag Map.empty dials)
+
+-- | Create a 'TaskEngine' preloaded with a 'TaskSnapshot' (for example when
+-- resuming persisted state), minting a fresh sealed 'RuntimeStamp' and
+-- seeding 'WaitHub' with terminal tasks and agent activity sequences.
+newTaskEngineFromSnapshot :: TaskSnapshot -> Text -> (Text -> Value -> IO ()) -> IO TaskEngine
+newTaskEngineFromSnapshot snap stampLabel logEv = do
+  stVar <- newTVarIO (EngineState (tsDag snap) (tsTables snap) [])
   lock <- newMVar ()
   hub <- newWaitHub
+  mapM_ (notifyTaskTerminal hub . tnId) $
+    filter (isTerminal . tnStatus) (Map.elems (tdTasks (tsDag snap)))
+  mapM_
+    (\ag -> replicateM_ (max 0 (agSeq ag)) (void (notifyAgentActivity hub (agId ag))))
+    (Map.elems (tdAgents (tsDag snap)))
   let label = if T.null (T.strip stampLabel) then "task-engine" else stampLabel
   pure
     TaskEngine
       { teState = stVar
       , teLock = lock
       , teWaitHub = hub
-      , teDials = dials
+      , teDials = tsDials snap
       , teStamp = mkRuntimeStamp label
       , teLogEvent = logEv
       }

@@ -5,8 +5,9 @@ import Control.Concurrent.Async (async, cancel, wait, withAsync)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (newTVarIO)
 import Control.Exception (IOException, throwIO, try)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), eitherDecode, encode)
 import qualified Data.Aeson.KeyMap as KM
+import Data.Either (isLeft)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -318,3 +319,69 @@ spec = describe "Fisher.Task.Engine" $ do
 
     -- Engine lock was released cleanly so subsequent mutations succeed
     teRecordAgentActivity engAsync 4.0 w2 >>= (`shouldBe` Right 3)
+
+  it "round-trips all 12 TaskEvent JSON constructors, records chronological teEvents, and handles teRecordAgentActivity recovery and errors" $ do
+    let allEvents =
+          [ TeWorkAgentCreated (AgentId "helper-1") Helper "lean"
+          , TeBatchCreated 1.0 [TaskId "T-1", TaskId "T-2"]
+          , TeIdeaProposed 2.0 (TaskId "T-1") (TaskId "T-3")
+          , TeTaskReplaced 3.0 (TaskId "T-1") (TaskId "T-4") "stale worker"
+          , TeTaskCancelled 4.0 (TaskId "T-2") "no longer needed"
+          , TeTaskStarted 5.0 (TaskId "T-3") (AgentId "worker-T-3")
+          , TeTaskCompleted 6.0 (TaskId "T-3") (Just "proved")
+          , TeTaskCompleted 6.5 (TaskId "T-4") Nothing
+          , TeTaskFailed 7.0 (TaskId "T-4") "timeout"
+          , TeGroupCreated (GroupId "G-1") "Stage 1" [TaskId "T-1", TaskId "T-2"] (Just (TaskId "T-5"))
+          , TeGroupCreated (GroupId "G-2") "Stage 2" [TaskId "T-3"] Nothing
+          , TeTableDefined "proof_results"
+          , TeRuntimeRowRecorded 8.0 "proof_results" (TaskId "T-3") "engine-test"
+          , TeAgentActivity 9.0 (AgentId "helper-1") 4
+          ]
+    mapM_ (\ev -> eitherDecode (encode ev) `shouldBe` Right ev) allEvents
+    (eitherDecode "{\"event\":\"unknown_event\"}" :: Either String TaskEvent) `shouldSatisfy` isLeft
+    (eitherDecode "{\"event\":\"work_agent_created\",\"agent_id\":\"h-1\",\"role\":\"bogus\",\"domain\":\"lean\"}" :: Either String TaskEvent)
+      `shouldSatisfy` isLeft
+
+    -- teEvents returns committed events in chronological order
+    eng <- newTaskEngine defaultDials "events-test" (\_ _ -> pure ())
+    helperId <- either (fail . show) pure =<< teCreateWorkAgent eng Helper "lean"
+    [t1] <- either (fail . show) pure =<< teCreateBatch eng 1.0 [mkWorkSpec "w1" (AssignAgent helperId)]
+    either (fail . show) pure =<< teStartTask eng 2.0 t1
+    either (fail . show) pure =<< teCompleteTask eng 3.0 t1 (Just "done")
+    teEvents eng
+      `shouldReturn` [ TeWorkAgentCreated helperId Helper "lean"
+                     , TeBatchCreated 1.0 [t1]
+                     , TeTaskStarted 2.0 t1 helperId
+                     , TeTaskCompleted 3.0 t1 (Just "done")
+                     ]
+
+    -- Unknown agent returns ErrUnknownAgent without appending an event
+    let missingAid = AgentId "does-not-exist"
+    teRecordAgentActivity eng 4.0 missingAid `shouldReturn` Left (ErrUnknownAgent missingAid)
+    length <$> teEvents eng `shouldReturn` 4
+
+    -- AgIdleWithoutReply -> AgIdle recovery via teRecordAgentActivity
+    snap0 <- teSnapshot eng
+    let dagIdleNoReply =
+          (tsDag snap0)
+            { tdAgents =
+                Map.adjust
+                  (\ag -> ag {agState = AgIdleWithoutReply, agFollowUpSent = 1})
+                  helperId
+                  (tdAgents (tsDag snap0))
+            }
+        snapIdleNoReply = snap0 {tsDag = dagIdleNoReply}
+    engRecovered <- newTaskEngineFromSnapshot snapIdleNoReply "recover-test" (\_ _ -> pure ())
+    teCheckNudge engRecovered helperId `shouldReturn` Right BlockNudgeLimitReached
+
+    teRecordAgentActivity engRecovered 5.0 helperId `shouldReturn` Right 3
+    latestAgentSeq (teWaitHub engRecovered) helperId `shouldReturn` 3
+    teCheckNudge engRecovered helperId `shouldReturn` Right AllowFollowUp
+    snapAfter <- teSnapshot engRecovered
+    case Map.lookup helperId (tdAgents (tsDag snapAfter)) of
+      Nothing -> expectationFailure "missing helper after recovery"
+      Just ag -> do
+        agState ag `shouldBe` AgIdle
+        agFollowUpSent ag `shouldBe` 0
+        agSeq ag `shouldBe` 3
+    teEvents engRecovered `shouldReturn` [TeAgentActivity 5.0 helperId 3]

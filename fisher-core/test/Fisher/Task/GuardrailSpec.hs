@@ -58,7 +58,9 @@ spec = do
       mkSkipReason "        " `shouldSatisfy` isLeft
       mkSkipReason "\t\n  " `shouldSatisfy` isLeft
       mkSkipReason "too sh" `shouldSatisfy` isLeft
-      mkSkipReason "  1234567  " `shouldSatisfy` isLeft
+      case mkSkipReason "  1234567  " of
+        Left err -> err `shouldBe` "skip reason must be at least 8 characters (excluding leading/trailing whitespace)"
+        Right r -> expectationFailure ("expected Left for 7-char trimmed reason, got: " <> show r)
       case mkSkipReason "  user aborted early  " of
         Left err -> expectationFailure ("expected valid SkipReason, got: " <> show err)
         Right r -> srText r `shouldBe` "user aborted early"
@@ -137,13 +139,13 @@ spec = do
           }
 
       -- Adding an unblocked task for helper2 provides live work so GrNoLiveWorkForUnmetGoal clears
-      ([_tLive], dagWithLive) <-
+      ([tLive], dagWithLive) <-
         either (fail . show) pure $
           createTaskBatch coord 10.0 [mkWorkSpec "live-work" (AssignAgent helper2)] dagI
       evaluateExitGuardrails cfg helper2 dagWithLive [tbl2] Nothing
         `shouldBe` GuardrailBlocked
           { gvBlocking =
-              [ GrUnfinishedAssigned [_tLive]
+              [ GrUnfinishedAssigned [tLive]
               , GrEmptyOrErroredCells
                   "proof_results"
                   [ (tDoneSelf, "goal")
@@ -151,6 +153,34 @@ spec = do
                   , (tDoneSelf, "note")
                   , (tDoneNull, "goal")
                   ]
+              ]
+          , gvNonSkippable = []
+          }
+
+    it "reports GrNoLiveWorkForUnmetGoal after AssignSelf finishes its active task while a blocked TPending self-task remains" $ do
+      (helperAid, dag0) <- either (fail . show) pure (createWorkAgent coord Helper "lean" emptyDag)
+      ([tFail, tBlockedSelf, tActiveSelf], dag1) <-
+        either (fail . show) pure $
+          createTaskBatch
+            coord
+            1.0
+            [ mkWorkSpec "fail-blocker" (AssignAgent helperAid)
+            , (mkWorkSpec "self-blocked" AssignSelf) {bsBlockedByBatch = ["fail-blocker"]}
+            , mkWorkSpec "self-active" AssignSelf
+            ]
+            dag0
+      dag2 <- either (fail . show) pure (startTask coord 2.0 tFail dag1)
+      dag3 <- either (fail . show) pure (failTask coord 3.0 tFail "boom" dag2)
+      dag4 <- either (fail . show) pure (startTask coord 4.0 tActiveSelf dag3)
+      dag5 <- either (fail . show) pure (completeTask coord 5.0 tActiveSelf (Just "done") dag4)
+
+      fmap agState (Map.lookup coordinatorAgentId (tdAgents dag5)) `shouldBe` Just AgIdle
+      let cfg = defaultGuardrailConfig {gcGoalMet = False, gcStrict = True}
+      evaluateExitGuardrails cfg coordinatorAgentId dag5 [] Nothing
+        `shouldBe` GuardrailBlocked
+          { gvBlocking =
+              [ GrUnfinishedAssigned [tBlockedSelf]
+              , GrNoLiveWorkForUnmetGoal
               ]
           , gvNonSkippable = []
           }

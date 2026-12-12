@@ -71,9 +71,8 @@ spec = do
       -- Reject unknown column without mutating table
       let badUnknown = recordRuntimeRow stamp1 11.0 (TaskId "T-1") (Map.singleton "bogus" (VText "x")) tbl1
       badUnknown `shouldBe` Left (ErrUnknownColumn "bogus")
-      case badUnknown of
-        Left _ -> rtRows tbl1 `shouldBe` rtRows tbl1
-        Right _ -> expectationFailure "expected failure"
+      Map.size (rtRows tbl1) `shouldBe` 1
+      (Map.lookup (TaskId "T-1") (rtRows tbl1) >>= Map.lookup "bogus" . trCells) `shouldBe` Nothing
 
       -- Reject type mismatch without mutating table
       let badType = recordRuntimeRow stamp1 11.0 (TaskId "T-1") (Map.singleton "attempts" (VText "two")) tbl1
@@ -152,6 +151,22 @@ spec = do
       -- Errored row T-2 and newest row T-4 should be prioritized over oldest T-1
       truncTxt `shouldSatisfy` T.isInfixOf "T-2"
       truncTxt `shouldSatisfy` (not . T.isInfixOf "T-1")
+
+      -- Budget smaller than header preserves full header without truncating it
+      let headerOnly = "# Table: results\n| row_id | goal | status |\n| --- | --- | --- |"
+      partText (renderTablePrompt 10 tbl4) `shouldBe` headerOnly
+
+      -- Pipe and newline characters in cell values are escaped cleanly
+      tblEsc <-
+        either (fail . show) pure $
+          recordRuntimeRow
+            stamp
+            5.0
+            (TaskId "T-5")
+            (Map.fromList [("goal", VText "a | b\nc"), ("status", VText "ok\r\ndone")])
+            tbl0
+      let escTxt = partText (renderTablePrompt 5000 tblEsc)
+      escTxt `shouldSatisfy` T.isInfixOf "| T-5 | a \\| b c | ok  done |"
 
     it "ResultTable JSON round-trip preserves all CellVal constructors" $ do
       tbl0 <- either (fail . show) pure (defineTable coord baseSchema)

@@ -57,13 +57,14 @@ defaultGuardrailConfig =
 newtype SkipReason = SkipReason {srText :: Text}
   deriving (Eq, Show)
 
--- | Construct a 'SkipReason' requiring at least 8 non-whitespace characters.
+-- | Construct a 'SkipReason' requiring at least 8 characters after trimming
+-- leading and trailing whitespace.
 mkSkipReason :: Text -> Either Text SkipReason
 mkSkipReason raw =
   let trimmed = T.strip raw
    in if T.length trimmed >= 8
         then Right (SkipReason trimmed)
-        else Left "skip reason must be at least 8 non-whitespace characters"
+        else Left "skip reason must be at least 8 characters (excluding leading/trailing whitespace)"
 
 -- | Result of evaluating all turn-exit guardrails.
 data GuardrailVerdict

@@ -20,7 +20,7 @@ module Fisher.Task.Wait
   , simWait
   ) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.STM
   ( STM
   , TQueue
@@ -201,10 +201,7 @@ waitWithDeadline hub timeoutSecs target =
       | remaining <= 0 = atomically (writeTVar timedOutVar True)
       | otherwise = do
           let chunk = min remaining maxChunk
-          chunkVar <- registerDelay (fromInteger chunk)
-          atomically $ do
-            done <- readTVar chunkVar
-            if done then pure () else retry
+          threadDelay (fromInteger chunk)
           sleepChunks (remaining - chunk) maxChunk timedOutVar
 
 -- | Wait for the next activity from @aid@ using a caller-owned cursor map,
