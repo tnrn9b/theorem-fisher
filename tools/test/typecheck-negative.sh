@@ -29,4 +29,5 @@ expect tools/test/negative/JudgeTask.hs CanTask Judge
 expect tools/test/negative/VerifierTask.hs CanTask Verifier
 expect tools/test/negative/RetrieverCheck.hs CanCheck Retriever
 expect tools/test/negative/OrphanTask.hs SealedTask Verifier CanTask
+expect tools/test/negative/WorkerCreateBatch.hs CanTask Worker
 exit $rc
