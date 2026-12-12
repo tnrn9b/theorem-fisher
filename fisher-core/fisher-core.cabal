@@ -44,6 +44,7 @@ library
       Fisher.Cron.Zone
       Fisher.Db.ReadOnly
       Fisher.Difflib
+      Fisher.EmbedCache
       Fisher.Env
       Fisher.EnvVars
       Fisher.Lessons.File
@@ -129,6 +130,7 @@ test-suite fisher-core-test
       Fisher.ConfigSpec
       Fisher.CronSpec
       Fisher.DifflibSpec
+      Fisher.EmbedCacheSpec
       Fisher.EnvSpec
       Fisher.Golden
       Fisher.GoldenCoreSpec
