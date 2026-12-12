@@ -25,6 +25,7 @@ library
       Fisher.Learn.Policy
       Fisher.Learn.Stats
       Fisher.Role.Agent
+      Fisher.Role.AtcGate
       Fisher.Search.Ask
       Fisher.Search.Attempt
       Fisher.Search.Auto
@@ -105,6 +106,7 @@ test-suite fisher-search-test
       Fisher.Learn.PolicySpec
       Fisher.Learn.StatsSpec
       Fisher.Role.AgentSpec
+      Fisher.Role.AtcGateSpec
       Fisher.Search.AutoSpec
       Fisher.Search.Bm25Spec
       Fisher.Search.CheckSpec
