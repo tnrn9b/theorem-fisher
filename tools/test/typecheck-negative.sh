@@ -21,6 +21,17 @@ expect() {  # file, instance class, role, and for an orphan the class it extends
     rc=1
   fi
 }
+expect_err() {  # file, regex pattern, label
+  local file="$1" pat="$2" label="$3" out
+  out="$(stack ghc -- -fno-code -XOverloadedStrings -XLambdaCase "${inc[@]}" "$file" 2>&1)"
+  if [[ $? -ne 0 ]] && print -r -- "$out" | grep -Eq "$pat"; then
+    echo "ok: $file rejected ($label)"
+  else
+    echo "FAIL: $file was not rejected ($label); got:"
+    print -r -- "$out" | head -30
+    rc=1
+  fi
+}
 expect tools/test/negative/JudgePrompt.hs Promptable Judge
 expect tools/test/negative/JudgeCheck.hs CanCheck Judge
 expect tools/test/negative/OrphanPrompt.hs Sealed Judge Promptable
@@ -30,4 +41,5 @@ expect tools/test/negative/VerifierTask.hs CanTask Verifier
 expect tools/test/negative/RetrieverCheck.hs CanCheck Retriever
 expect tools/test/negative/OrphanTask.hs SealedTask Verifier CanTask
 expect tools/test/negative/WorkerCreateBatch.hs CanTask Worker
+expect_err tools/test/negative/ForgedRuntimeStamp.hs "(Data constructor not in scope|Not in scope: data constructor|Illegal term-level use of the type constructor or class).*RuntimeStamp" "RuntimeStamp constructor not in scope"
 exit $rc
