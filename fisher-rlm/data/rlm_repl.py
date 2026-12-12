@@ -62,6 +62,18 @@ class _AnswerDict(dict):
                 pass
 
 
+def safe_inspect(obj, max_chars=500):
+    """Return bounded metadata (type, public attrs, truncated repr) for obj."""
+    n = max(0, int(max_chars))
+    r = repr(obj)
+    return {
+        "type": type(obj).__name__,
+        "attrs": [a for a in dir(obj) if not a.startswith("__")][:30],
+        "repr": r[:n],
+        "truncated": len(r) > n,
+    }
+
+
 # Safe builtins - blocks dangerous operations like eval/exec/input
 _SAFE_BUILTINS = {
     # Core types and functions
@@ -114,6 +126,7 @@ _SAFE_BUILTINS = {
     "delattr": delattr,
     "dir": dir,
     "vars": vars,
+    "safe_inspect": safe_inspect,
     "bytes": bytes,
     "bytearray": bytearray,
     "memoryview": memoryview,

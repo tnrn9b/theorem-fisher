@@ -60,6 +60,7 @@ mkIdeaSpec key batchDeps =
     , bsBlockedByExisting = []
     , bsBlockedByBatch = batchDeps
     , bsParentIdea = Nothing
+    , bsComputeKey = Nothing
     }
 
 mkWorkSpec :: Text -> TargetAssign -> BatchSpec
@@ -75,6 +76,7 @@ mkWorkSpec key target =
     , bsBlockedByExisting = []
     , bsBlockedByBatch = []
     , bsParentIdea = Nothing
+    , bsComputeKey = Nothing
     }
 
 spec :: Spec

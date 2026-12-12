@@ -33,6 +33,7 @@ mkWorkSpec key target =
     , bsBlockedByExisting = []
     , bsBlockedByBatch = []
     , bsParentIdea = Nothing
+    , bsComputeKey = Nothing
     }
 
 mkResultsTable :: [(TaskId, Map.Map Text CellVal)] -> Either TableError ResultTable

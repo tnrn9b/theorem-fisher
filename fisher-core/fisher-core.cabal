@@ -80,6 +80,7 @@ library
       Fisher.Smt.Lake
       Fisher.Smt.Reservoir
       Fisher.Store
+      Fisher.Task.Budget
       Fisher.Task.Dag
       Fisher.Task.Dials
       Fisher.Task.Guardrail
@@ -161,6 +162,7 @@ test-suite fisher-core-test
       Fisher.Smt.LakeSpec
       Fisher.Smt.ReservoirSpec
       Fisher.SmtSpec
+      Fisher.Task.BudgetSpec
       Fisher.Task.DagSpec
       Fisher.Task.DialsSpec
       Fisher.Task.GuardrailSpec

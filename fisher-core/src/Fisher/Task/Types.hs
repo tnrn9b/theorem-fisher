@@ -252,12 +252,13 @@ data TaskNode = TaskNode
   , tnCreatedAt :: Double
   , tnUpdatedAt :: Double
   , tnSummary :: Maybe Text -- Compact runtime-recorded outcome summary
+  , tnComputeKey :: Maybe Text -- Optional shared compute/workspace key
   }
   deriving (Eq, Show)
 
 instance ToJSON TaskNode where
   toJSON tn =
-    A.object
+    A.object $
       [ "id" .= tnId tn
       , "kind" .= tnKind tn
       , "title" .= tnTitle tn
@@ -274,6 +275,7 @@ instance ToJSON TaskNode where
       , "updated_at" .= tnUpdatedAt tn
       , "summary" .= tnSummary tn
       ]
+        <> maybe [] (\k -> ["compute_key" .= k]) (tnComputeKey tn)
   toEncoding tn =
     A.pairs
       ( "id" .= tnId tn
@@ -291,6 +293,7 @@ instance ToJSON TaskNode where
           <> "created_at" .= tnCreatedAt tn
           <> "updated_at" .= tnUpdatedAt tn
           <> "summary" .= tnSummary tn
+          <> maybe mempty ("compute_key" .=) (tnComputeKey tn)
       )
 
 instance FromJSON TaskNode where
@@ -313,6 +316,7 @@ instance FromJSON TaskNode where
       <*> o .: "created_at"
       <*> o .: "updated_at"
       <*> o .:? "summary"
+      <*> o .:? "compute_key"
 
 data TaskGroup = TaskGroup
   { tgId :: GroupId

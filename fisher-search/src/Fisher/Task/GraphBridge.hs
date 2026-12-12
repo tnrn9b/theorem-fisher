@@ -214,6 +214,7 @@ projectGraphTasks dials g attempts roleDollars =
               , tnCreatedAt = createdAt
               , tnUpdatedAt = updatedAt
               , tnSummary = mSummary
+              , tnComputeKey = Nothing
               }
           ag =
             AgentRecord
@@ -274,6 +275,7 @@ projectGraphTasks dials g attempts roleDollars =
                       , tnCreatedAt = splitTime
                       , tnUpdatedAt = splitTime
                       , tnSummary = if sumDone then Just ("split " <> tshow sid <> " closed " <> parentName) else Nothing
+                      , tnComputeKey = Nothing
                       }
                   sumAgent =
                     AgentRecord

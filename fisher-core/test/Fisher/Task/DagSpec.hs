@@ -2,7 +2,8 @@
 
 module Fisher.Task.DagSpec (spec) where
 
-import Data.Aeson (eitherDecode, encode, fromJSON, toJSON, Result (..))
+import Data.Aeson (Value (..), eitherDecode, encode, fromJSON, toJSON, Result (..))
+import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
@@ -27,6 +28,7 @@ mkBatchSpec key kind target =
     , bsBlockedByExisting = []
     , bsBlockedByBatch = []
     , bsParentIdea = Nothing
+    , bsComputeKey = Nothing
     }
 
 coord :: Proxy 'Coordinator
@@ -497,3 +499,68 @@ spec = do
           states = [AgIdle, AgRunning, AgPausedByUser, AgPendingConfirmation, AgIdleWithoutReply, AgTerminal]
       mapM_ (\st -> eitherDecode (encode st) `shouldBe` Right st) statuses
       mapM_ (\as -> eitherDecode (encode as) `shouldBe` Right as) states
+
+    it "tnComputeKey/bsComputeKey round-trip, omit compute_key when Nothing (Phase 1 JSON compatible), and sharedComputeTasks returns active/pending tasks sharing a key" $ do
+      -- Phase 1 JSON without "compute_key" decodes with tnComputeKey == Nothing
+      let legacyNode =
+            TaskNode
+              { tnId = TaskId "T-1"
+              , tnKind = IdeaTask
+              , tnTitle = "legacy"
+              , tnDescription = "legacy desc"
+              , tnDomain = "lean"
+              , tnGroup = Nothing
+              , tnOwner = AgentId "worker-T-1"
+              , tnRole = Worker
+              , tnStatus = TPending
+              , tnBlockedBy = Set.empty
+              , tnParentIdea = Nothing
+              , tnReplacedBy = Nothing
+              , tnCreatedAt = 1.0
+              , tnUpdatedAt = 1.0
+              , tnSummary = Nothing
+              , tnComputeKey = Nothing
+              }
+      case toJSON legacyNode of
+        Object obj -> do
+          KM.member "compute_key" obj `shouldBe` False
+          let withoutKey = Object (KM.delete "compute_key" obj)
+          eitherDecode (encode withoutKey) `shouldBe` Right legacyNode
+        other -> expectationFailure ("expected Object, got: " <> show other)
+
+      -- Propagate bsComputeKey, preserve across replaceActiveTask, set Nothing in proposeChildIdea, and share across active/pending tasks
+      let s1 = (mkBatchSpec "k1" IdeaTask AssignAutoIdea) {bsComputeKey = Just "lake:Kernel.lean"}
+          s2 = (mkBatchSpec "k2" IdeaTask AssignAutoIdea) {bsComputeKey = Just "lake:Kernel.lean"}
+          s3 = (mkBatchSpec "k3" IdeaTask AssignAutoIdea) {bsComputeKey = Just "lake:Other.lean"}
+          s4 = mkBatchSpec "k4" WorkTask AssignSelf
+      ([t1, t2, t3, t4], d1) <- either (fail . show) pure (createTaskBatch coord 1.0 [s1, s2, s3, s4] emptyDag)
+      fmap tnComputeKey (Map.lookup t1 (tdTasks d1)) `shouldBe` Just (Just "lake:Kernel.lean")
+      fmap tnComputeKey (Map.lookup t4 (tdTasks d1)) `shouldBe` Just Nothing
+
+      -- JSON round-trip when Just
+      case toJSON <$> Map.lookup t1 (tdTasks d1) of
+        Just (Object obj) -> KM.lookup "compute_key" obj `shouldBe` Just (String "lake:Kernel.lean")
+        other -> expectationFailure ("expected compute_key in JSON, got: " <> show other)
+      eitherDecode (encode d1) `shouldBe` Right d1
+
+      -- sharedComputeTasks returns sorted non-terminal TaskIds matching key
+      sharedComputeTasks d1 "lake:Kernel.lean" `shouldBe` [t1, t2]
+      sharedComputeTasks d1 "lake:Other.lean" `shouldBe` [t3]
+      sharedComputeTasks d1 "missing" `shouldBe` []
+
+      -- Child idea does not inherit compute_key automatically
+      (tChild, d2) <- either (fail . show) pure (proposeChildIdea (Proxy :: Proxy 'Worker) 2.0 t1 "child" "desc" d1)
+      fmap tnComputeKey (Map.lookup tChild (tdTasks d2)) `shouldBe` Just Nothing
+
+      -- Completing t1 removes it from sharedComputeTasks; starting t2 keeps it in sharedComputeTasks
+      d3 <- either (fail . show) pure (startTask coord 3.0 t1 d2)
+      sharedComputeTasks d3 "lake:Kernel.lean" `shouldBe` [t1, t2]
+      d4 <- either (fail . show) pure (completeTask coord 4.0 t1 (Just "done") d3)
+      sharedComputeTasks d4 "lake:Kernel.lean" `shouldBe` [t2]
+
+      -- replaceActiveTask preserves tnComputeKey on replacement and excludes cancelled stale task
+      (t2Rep, d5) <-
+        either (fail . show) pure $
+          replaceActiveTask coord 5.0 t2 (ReplaceSpec Nothing Nothing AssignAutoIdea "retry") d4
+      fmap tnComputeKey (Map.lookup t2Rep (tdTasks d5)) `shouldBe` Just (Just "lake:Kernel.lean")
+      sharedComputeTasks d5 "lake:Kernel.lean" `shouldBe` [t2Rep]

@@ -15,6 +15,7 @@ module Fisher.RLM.Prompt
   , initialMessages
   , turnMessage
   , defaultAnswerMessage
+  , rlmInspectNote
   ) where
 
 import Data.FileEmbed (embedFile)
@@ -114,3 +115,8 @@ turnMessage iteration maxIterations = ("user", prefix <> body)
 defaultAnswerMessage :: Message
 defaultAnswerMessage =
   ("assistant", "Please provide a final answer to the user's question based on the information provided.")
+
+-- | Concise guidance on using bounded @safe_inspect@ inside the REPL.
+rlmInspectNote :: Text
+rlmInspectNote =
+  "Use safe_inspect(obj, max_chars=500) to inspect large objects cleanly without overflowing REPL stdout."

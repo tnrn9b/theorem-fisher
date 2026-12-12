@@ -12,6 +12,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Fisher.Py.Value (PyVal (..))
 import Fisher.RLM.Parse (BlockResult (..))
+import Fisher.RLM.Prompt (rlmInspectNote)
 import Fisher.RLM.Repl
 import System.Directory (doesDirectoryExist, findExecutable, getPermissions, setPermissions, setOwnerExecutable)
 import System.Environment (setEnv, unsetEnv)
@@ -240,6 +241,55 @@ spec = describe "Fisher.RLM.Repl" $ do
         setPermissions p (setOwnerExecutable True perms)
         r <- pythonRepl p 5 (PStr "c")
         leftOnly r `shouldBe` Left "python3 is older than 3.9: Python 2.7.18"
+
+  it "safe_inspect returns bounded type, attrs, repr (<= 500), and truncated flag without altering SHOW_VARS" $ do
+    T.isInfixOf "safe_inspect" rlmInspectNote `shouldBe` True
+    withRepl 30 $ \h -> do
+      r <-
+        rhExec
+          h
+          ( T.unlines
+              [ "import json, types"
+              , "big = types.SimpleNamespace(payload='z' * 1200)"
+              , "big_str = 'z' * 1200"
+              , "small = [1, 2, 3]"
+              , "info_big = safe_inspect(big)"
+              , "info_str = safe_inspect(big_str)"
+              , "info_small = safe_inspect(small)"
+              , "info_clamped = safe_inspect(big, max_chars=-5)"
+              , "print(json.dumps({'big': info_big, 'str': info_str, 'small': info_small, 'clamped': info_clamped, 'vars': SHOW_VARS()}))"
+              ]
+          )
+          noCallback
+      brStderr r `shouldBe` ""
+      brVars r `shouldBe` ["answer", "context_0", "context", "big_str", "small", "info_big", "info_str", "info_small", "info_clamped"]
+      -- Ensure SHOW_VARS output does not list safe_inspect
+      T.isInfixOf "safe_inspect" (brStdout r) `shouldBe` False
+      -- Verify JSON fields via Python assertions
+      r2 <-
+        rhExec
+          h
+          ( T.unlines
+              [ "assert info_big['type'] == 'SimpleNamespace'"
+              , "assert 'payload' in info_big['attrs']"
+              , "assert len(info_big['attrs']) <= 30"
+              , "assert len(info_big['repr']) == 500"
+              , "assert info_big['truncated'] is True"
+              , "assert info_str['type'] == 'str'"
+              , "assert len(info_str['attrs']) == 30"
+              , "assert len(info_str['repr']) == 500"
+              , "assert info_str['truncated'] is True"
+              , "assert info_small['type'] == 'list'"
+              , "assert info_small['repr'] == '[1, 2, 3]'"
+              , "assert info_small['truncated'] is False"
+              , "assert info_clamped['repr'] == ''"
+              , "assert info_clamped['truncated'] is True"
+              , "print('OK')"
+              ]
+          )
+          noCallback
+      brStderr r2 `shouldBe` ""
+      brStdout r2 `shouldBe` "OK\n"
   where
     leftOnly :: Either Text ReplHandle -> Either Text ()
     leftOnly = fmap (const ())

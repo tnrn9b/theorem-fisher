@@ -20,6 +20,7 @@ module Fisher.Task.Dag
   , failTask
   , createTaskGroup
   , causalLineage
+  , sharedComputeTasks
   ) where
 
 import Control.Monad (foldM, forM, forM_, when)
@@ -81,6 +82,7 @@ data BatchSpec = BatchSpec
   , bsBlockedByExisting :: [TaskId]
   , bsBlockedByBatch :: [Text]
   , bsParentIdea :: Maybe TaskId
+  , bsComputeKey :: Maybe Text
   }
   deriving (Eq, Show)
 
@@ -297,6 +299,7 @@ createTaskBatch _ now specs dag = do
         , tnCreatedAt = now
         , tnUpdatedAt = now
         , tnSummary = Nothing
+        , tnComputeKey = bsComputeKey s
         }
 
     validateTarget s = case (bsKind s, bsTarget s) of
@@ -373,6 +376,7 @@ proposeChildIdea _ now parentId title desc dag = do
           , tnCreatedAt = now
           , tnUpdatedAt = now
           , tnSummary = Nothing
+          , tnComputeKey = Nothing
           }
       dag2 =
         dag1
@@ -424,6 +428,7 @@ replaceActiveTask _ now staleId spec dag = do
           , tnCreatedAt = now
           , tnUpdatedAt = now
           , tnSummary = Nothing
+          , tnComputeKey = tnComputeKey staleNode
           }
       isLiveDependent n = not (isTerminal (tnStatus n)) && Set.member staleId (tnBlockedBy n)
       -- Step 1: wire newId into every non-terminal downstream dependent first
@@ -596,3 +601,12 @@ causalLineage dag startId
       case Seq.viewl queue of
         Seq.EmptyL -> reverse acc
         x Seq.:< rest -> bfs rest visited acc (directUpstream x)
+
+-- | Sorted non-terminal 'TaskId's sharing the given @compute_key@.
+sharedComputeTasks :: TaskDag -> Text -> [TaskId]
+sharedComputeTasks dag key =
+  [ tid
+  | (tid, tn) <- Map.toAscList (tdTasks dag)
+  , not (isTerminal (tnStatus tn))
+  , tnComputeKey tn == Just key
+  ]
