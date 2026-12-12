@@ -34,6 +34,7 @@ library
       Fisher.Search.Child
       Fisher.Search.Controller
       Fisher.Search.Disprove
+      Fisher.Search.DualRetrieval
       Fisher.Search.Facts
       Fisher.Search.Graph
       Fisher.Search.GraphJobs
@@ -113,6 +114,7 @@ test-suite fisher-search-test
       Fisher.Search.CheckSpec
       Fisher.Search.ControllerSpec
       Fisher.Search.DisproveSpec
+      Fisher.Search.DualRetrievalSpec
       Fisher.Search.FactsSpec
       Fisher.Search.FakeLean
       Fisher.Search.FakeLsp
