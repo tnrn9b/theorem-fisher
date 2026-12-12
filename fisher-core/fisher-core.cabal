@@ -47,6 +47,7 @@ library
       Fisher.EmbedCache
       Fisher.Env
       Fisher.EnvVars
+      Fisher.JsonSchema
       Fisher.Lessons.File
       Fisher.Lessons.Prompt
       Fisher.Paths
@@ -141,6 +142,7 @@ test-suite fisher-core-test
       Fisher.EnvSpec
       Fisher.Golden
       Fisher.GoldenCoreSpec
+      Fisher.JsonSchemaSpec
       Fisher.Lessons.FileSpec
       Fisher.Lessons.PromptSpec
       Fisher.MigrateSpec
