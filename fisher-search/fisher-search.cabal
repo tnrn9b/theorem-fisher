@@ -57,6 +57,7 @@ library
       Fisher.Search.Verify
       Fisher.Search.Whiteboard
       Fisher.Search.Workspace
+      Fisher.Task.Wait
   other-modules:
       Paths_fisher_search
   autogen-modules:
@@ -81,6 +82,7 @@ library
     , fisher-llm
     , process
     , scientific
+    , stm
     , text
     , time
     , unix
@@ -147,6 +149,7 @@ test-suite fisher-search-test
       Fisher.Search.SplitSpec
       Fisher.Search.StreamSpec
       Fisher.Search.WhiteboardSpec
+      Fisher.Task.WaitSpec
       Fisher.Test.FakeLean
       Paths_fisher_search
   autogen-modules:
@@ -177,6 +180,7 @@ test-suite fisher-search-test
     , hspec
     , process
     , scientific
+    , stm
     , temporary
     , text
     , time
