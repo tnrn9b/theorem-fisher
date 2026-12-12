@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -33,6 +33,7 @@ library
       Fisher.Agent.Context.Rlm
       Fisher.Agent.Context.RlmModels
       Fisher.Agent.Display
+      Fisher.Agent.Hygiene
       Fisher.Agent.Inbox
       Fisher.Agent.Ledger
       Fisher.Agent.Loop
@@ -100,6 +101,7 @@ test-suite fisher-agent-test
       Fisher.Agent.ClmStoreSpec
       Fisher.Agent.CompressSpec
       Fisher.Agent.DisplaySpec
+      Fisher.Agent.HygieneSpec
       Fisher.Agent.InboxSpec
       Fisher.Agent.LedgerSpec
       Fisher.Agent.LoopSpec
