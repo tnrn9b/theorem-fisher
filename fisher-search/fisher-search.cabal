@@ -57,6 +57,8 @@ library
       Fisher.Search.Verify
       Fisher.Search.Whiteboard
       Fisher.Search.Workspace
+      Fisher.Task.Engine
+      Fisher.Task.GraphBridge
       Fisher.Task.Wait
   other-modules:
       Paths_fisher_search
@@ -149,6 +151,8 @@ test-suite fisher-search-test
       Fisher.Search.SplitSpec
       Fisher.Search.StreamSpec
       Fisher.Search.WhiteboardSpec
+      Fisher.Task.EngineSpec
+      Fisher.Task.GraphBridgeSpec
       Fisher.Task.WaitSpec
       Fisher.Test.FakeLean
       Paths_fisher_search

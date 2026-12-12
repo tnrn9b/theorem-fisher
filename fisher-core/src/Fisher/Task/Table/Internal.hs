@@ -7,8 +7,8 @@
 --   when creating a live 'TaskEngine').
 -- * "Fisher.Task.GraphBridge": 'RuntimeStamp' and 'mkRuntimeStamp' (for the
 --   @"graph-runtime"@ stamp used when projecting kernel-verified results).
--- * Tests: "Fisher.Task.TableSpec" (and runtime engine/bridge specs, using
---   'mkRuntimeStamp' in test fixtures).
+-- * Tests: "Fisher.Task.TableSpec" and "Fisher.Task.GuardrailSpec"
+--   (using 'mkRuntimeStamp' in test fixtures).
 --
 -- Nothing re-exports the 'RuntimeStamp' constructor or 'mkRuntimeStamp', so
 -- code outside this list cannot forge runtime provenance to write into a

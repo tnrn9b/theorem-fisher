@@ -90,6 +90,8 @@ import Fisher.Search.Sketch
 import Fisher.Search.Split (Message)
 import Fisher.Search.Verify
 import Fisher.Search.Whiteboard
+import Fisher.Task.GraphBridge (projectGraphTable)
+import Fisher.Task.Table (renderTablePrompt)
 
 data GraphConfig = GraphConfig
   { gcSlots :: Int
@@ -102,12 +104,14 @@ data GraphConfig = GraphConfig
   -- ^ the workers' model tiers, cheapest first; empty is the backend's own model
   , gcControl :: Bool
   -- ^ the compute controller is on
+  , gcStructuredBoard :: Bool
+  -- ^ append a runtime-stamped @"proof_results"@ table to worker and planner briefs
   }
   deriving (Eq, Show)
 
 defaultGraphConfig :: GraphConfig
 defaultGraphConfig = GraphConfig
-  { gcSlots = 4, gcMaxDepth = 3, gcMaxSplits = 2, gcCapUsd = 25, gcBudget = 7200, gcTiers = [], gcControl = False }
+  { gcSlots = 4, gcMaxDepth = 3, gcMaxSplits = 2, gcCapUsd = 25, gcBudget = 7200, gcTiers = [], gcControl = False, gcStructuredBoard = False }
 
 -- | The planner's and the verifier's model: the last tier when tiers are
 -- set, else the model given (@--model@).
@@ -443,6 +447,12 @@ usableOf s n =
 boardOf :: St -> NodeId -> PromptPart
 boardOf s r = whiteboard (stGraph s) r (IM.findWithDefault [] r (stFailures s))
 
+structuredBoardPart :: Ctx -> St -> PromptPart
+structuredBoardPart c s
+  | gcStructuredBoard (cCfg c) =
+      renderTablePrompt 2000 (projectGraphTable (stGraph s) (reverse (stRecords s)) (stDollars s))
+  | otherwise = mempty
+
 -- | Each root's whiteboard as text, for graph.json, the whiteboard files
 -- and the report (not a prompt).
 boards :: St -> [(NodeId, Text)]
@@ -650,7 +660,9 @@ startWorker c n = do
         Just (st, holes) -> (st, brief <> static "\n" <> holes <> static "\n")
         Nothing -> (stBase s, brief)
       -- the note on the node's stopped worker, used once
-      brief' = maybe brief1 (\note -> brief1 <> static "\n" <> note <> static "\n") (IM.lookup n (stStall s))
+      brief1b = maybe brief1 (\note -> brief1 <> static "\n" <> note <> static "\n") (IM.lookup n (stStall s))
+      tblPart = structuredBoardPart c s
+      brief' = if tblPart == mempty then brief1b else brief1b <> static "\n" <> tblPart <> static "\n"
       -- the node's tier: its step is its counted attempts (launchAll starts
       -- no worker once every tier is skipped)
       tiers = gcTiers (cCfg c)
@@ -678,9 +690,11 @@ startPlan c n = do
   s <- getSt c
   let (sid, g') = proposeSplit n (recordAction n (stGraph s))
       root = nRoot (nodeOf s n)
+      tblPart = structuredBoardPart c s
+      board = if tblPart == mempty then boardOf s root else boardOf s root <> static "\n\n" <> tblPart
   modify c (\s' -> s' {stGraph = g'})
   startJob c n . KPlan sid $
-    PlanInputs (stBase s) (nameOf s n) (expectedOf s n) (usableOf s n) (boardOf s root) (IM.findWithDefault [] n (stNotes s)) retrieved
+    PlanInputs (stBase s) (nameOf s n) (expectedOf s n) (usableOf s n) board (IM.findWithDefault [] n (stNotes s)) retrieved
   logG c (\t -> SplitProposed t sid n)
 
 -- | Cancel what runs and end the run.
