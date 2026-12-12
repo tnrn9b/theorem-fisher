@@ -271,6 +271,10 @@ applySimNonMsg ev st = case ev of
 
 -- | Deterministic virtual-time interpreter matching 'WaitHub' priority order
 -- (@WakeMessage@ > target satisfied > @WakeTimeout@) without sleeps.
+-- Like 'WaitHub' (where @whExecDone@, @whTerminalTasks@, and @whAgentSeqs@
+-- persist across @waitOn@ calls while only @whMessages@ pops delivered
+-- messages), non-message events are retained in the returned event list so
+-- sequential @simWait@ calls compose identically to @WaitHub@.
 simWait :: Double -> [SimEvent] -> Double -> WaitTarget -> (Double, WakeReason, [SimEvent])
 simWait now events timeoutSecs target
   | Just err <- validateTarget target = (now, WakeRejected err, events)
@@ -289,29 +293,37 @@ simWait now events timeoutSecs target
             Nothing ->
               let st0 = foldl' (flip applySimNonMsg) emptySimState pastOrNow
                in case checkTarget (ssExecDone st0) (ssTerminalTasks st0) (ssAgentSeqs st0) target of
-                    Just reason -> (now, reason, afterNow)
-                    Nothing -> stepFuture deadline st0 afterNow target
+                    Just reason -> (now, reason, sorted)
+                    Nothing -> stepFuture deadline sorted (reverse pastOrNow) st0 afterNow target
 
-stepFuture :: Double -> SimState -> [SimEvent] -> WaitTarget -> (Double, WakeReason, [SimEvent])
-stepFuture deadline st0 evs0 target = go st0 evs0
+stepFuture ::
+  Double ->
+  [SimEvent] ->
+  [SimEvent] ->
+  SimState ->
+  [SimEvent] ->
+  WaitTarget ->
+  (Double, WakeReason, [SimEvent])
+stepFuture deadline sortedEvents seenRev0 st0 evs0 target = go seenRev0 st0 evs0
   where
-    go _ [] = (deadline, WakeTimeout, [])
-    go curSt evs@(e : _)
-      | simEventTime e > deadline = (deadline, WakeTimeout, evs)
+    go _ _ [] = (deadline, WakeTimeout, sortedEvents)
+    go seenRev curSt evs@(e : _)
+      | simEventTime e > deadline = (deadline, WakeTimeout, sortedEvents)
       | otherwise =
           let t = simEventTime e
               (atT, later) = span (\x -> simEventTime x == t) evs
            in case extractFirstMessage atT of
                 Just (msg, restAtT) ->
-                  (t, WakeMessage msg, restAtT <> later)
-                Nothing -> goAtT t curSt atT later
+                  (t, WakeMessage msg, reverse seenRev <> restAtT <> later)
+                Nothing -> goAtT t seenRev curSt atT atT later
 
-    goAtT _ curSt [] later = go curSt later
-    goAtT t curSt (x : xs) later =
+    goAtT _ seenRev curSt fullAtT [] later =
+      go (reverse fullAtT <> seenRev) curSt later
+    goAtT t seenRev curSt fullAtT (x : xs) later =
       let nextSt = applySimNonMsg x curSt
        in case checkTarget (ssExecDone nextSt) (ssTerminalTasks nextSt) (ssAgentSeqs nextSt) target of
-            Just reason -> (t, reason, xs <> later)
-            Nothing -> goAtT t nextSt xs later
+            Just reason -> (t, reason, sortedEvents)
+            Nothing -> goAtT t seenRev nextSt fullAtT xs later
 
 extractFirstMessage :: [SimEvent] -> Maybe (IncomingMsg, [SimEvent])
 extractFirstMessage = go []

@@ -72,25 +72,51 @@ spec = describe "Fisher.Task.Wait" $ do
     rNan `shouldSatisfy` isWakeRejected
     remNan `shouldBe` sampleEvents
 
-    -- WaitExec skips non-matching execs, wakes on matching exec, and times out when absent
-    simWait 0.0 [SimExecDone 1.0 "other", SimExecDone 2.5 "target", SimExecDone 4.0 "later"] 10.0 (WaitExec "target")
-      `shouldBe` (2.5, WakeExecDone "target", [SimExecDone 4.0 "later"])
-    simWait 0.0 [SimExecDone 1.0 "other", SimExecDone 5.0 "target"] 3.0 (WaitExec "target")
-      `shouldBe` (3.0, WakeTimeout, [SimExecDone 5.0 "target"])
+    -- WaitExec skips non-matching execs, wakes on matching exec, and retains non-message events
+    let execEvents1 = [SimExecDone 1.0 "other", SimExecDone 2.5 "target", SimExecDone 4.0 "later"]
+    simWait 0.0 execEvents1 10.0 (WaitExec "target")
+      `shouldBe` (2.5, WakeExecDone "target", execEvents1)
+    let execEvents2 = [SimExecDone 1.0 "other", SimExecDone 5.0 "target"]
+    let (clkExecTo, rExecTo, remExecTo) = simWait 0.0 execEvents2 3.0 (WaitExec "target")
+    (clkExecTo, rExecTo, remExecTo) `shouldBe` (3.0, WakeTimeout, execEvents2)
+    -- Subsequent simWait still sees earlier non-message event ("other") and later event ("target")
+    simWait clkExecTo remExecTo 0.0 (WaitExec "other")
+      `shouldBe` (3.0, WakeExecDone "other", execEvents2)
+    simWait clkExecTo remExecTo 5.0 (WaitExec "target")
+      `shouldBe` (5.0, WakeExecDone "target", execEvents2)
 
-    -- WaitAny wakes on first terminal task and preserves later events
-    simWait 0.0 [SimTaskTerminal 1.5 t2, SimTaskTerminal 3.0 t1] 10.0 (WaitTasks [t1, t2, t3] WaitAny)
-      `shouldBe` (1.5, WakeTasksReady [t2], [SimTaskTerminal 3.0 t1])
+    -- WaitAny wakes on first terminal task and preserves all non-message events
+    let anyEvents = [SimTaskTerminal 1.5 t2, SimTaskTerminal 3.0 t1]
+    simWait 0.0 anyEvents 10.0 (WaitTasks [t1, t2, t3] WaitAny)
+      `shouldBe` (1.5, WakeTasksReady [t2], anyEvents)
 
     -- WaitAll waits until all requested tasks are terminal, deduplicating requested IDs
-    simWait 0.0 [SimTaskTerminal 1.0 t2, SimTaskTerminal 2.0 t3, SimTaskTerminal 3.5 t1, SimExecDone 4.0 "e"] 10.0 (WaitTasks [t1, t2, t1] WaitAll)
-      `shouldBe` (3.5, WakeTasksReady [t1, t2], [SimExecDone 4.0 "e"])
+    let allEvents = [SimTaskTerminal 1.0 t2, SimTaskTerminal 2.0 t3, SimTaskTerminal 3.5 t1, SimExecDone 4.0 "e"]
+    simWait 0.0 allEvents 10.0 (WaitTasks [t1, t2, t1] WaitAll)
+      `shouldBe` (3.5, WakeTasksReady [t1, t2], allEvents)
 
-    -- WaitAll times out if one task only finishes after deadline
-    simWait 0.0 [SimTaskTerminal 1.0 t1, SimTaskTerminal 6.0 t2] 5.0 (WaitTasks [t1, t2] WaitAll)
-      `shouldBe` (5.0, WakeTimeout, [SimTaskTerminal 6.0 t2])
+    -- WaitAll times out if one task only finishes after deadline, retaining events
+    let allTimeoutEvents = [SimTaskTerminal 1.0 t1, SimTaskTerminal 6.0 t2]
+    simWait 0.0 allTimeoutEvents 5.0 (WaitTasks [t1, t2] WaitAll)
+      `shouldBe` (5.0, WakeTimeout, allTimeoutEvents)
 
-    -- Monotonic WaitAgent since_seq/latest_seq tracking across events (ignoring other agents)
+    -- Chained WaitAll interrupted by WakeMessage then resumed keeps prior SimTaskTerminal events
+    let interruptedAllEvents = [SimTaskTerminal 1.0 t1, SimMessage 2.0 "user" "hi", SimTaskTerminal 3.0 t2]
+    let (clkAllMsg, rAllMsg, remAllMsg) = simWait 0.0 interruptedAllEvents 10.0 (WaitTasks [t1, t2] WaitAll)
+    clkAllMsg `shouldBe` 2.0
+    rAllMsg `shouldBe` WakeMessage (IncomingMsg "user" "hi" 1)
+    remAllMsg `shouldBe` [SimTaskTerminal 1.0 t1, SimTaskTerminal 3.0 t2]
+    simWait clkAllMsg remAllMsg 10.0 (WaitTasks [t1, t2] WaitAll)
+      `shouldBe` (3.0, WakeTasksReady [t1, t2], [SimTaskTerminal 1.0 t1, SimTaskTerminal 3.0 t2])
+
+    -- Unrelated non-message events occurring while waiting on another target are preserved across chained waits
+    let mixedEvents = [SimExecDone 1.0 "bg-exec", SimTaskTerminal 2.0 t1]
+    let (clkTask, rTask, remTask) = simWait 0.0 mixedEvents 10.0 (WaitTasks [t1] WaitAny)
+    (clkTask, rTask, remTask) `shouldBe` (2.0, WakeTasksReady [t1], mixedEvents)
+    simWait clkTask remTask 10.0 (WaitExec "bg-exec")
+      `shouldBe` (2.0, WakeExecDone "bg-exec", mixedEvents)
+
+    -- Monotonic WaitAgent since_seq/latest_seq tracking chained across returned remaining events
     let agentEvents =
           [ SimAgentActivity 1.0 a2
           , SimAgentActivity 2.0 a1
@@ -98,14 +124,14 @@ spec = describe "Fisher.Task.Wait" $ do
           , SimAgentActivity 4.0 a1
           , SimAgentActivity 5.0 a1
           ]
-    simWait 0.0 agentEvents 10.0 (WaitAgent a1 0)
-      `shouldBe` (2.0, WakeAgentActivity a1 1, [SimAgentActivity 3.0 a2, SimAgentActivity 4.0 a1, SimAgentActivity 5.0 a1])
-    simWait 0.0 agentEvents 10.0 (WaitAgent a1 1)
-      `shouldBe` (4.0, WakeAgentActivity a1 2, [SimAgentActivity 5.0 a1])
-    simWait 0.0 agentEvents 10.0 (WaitAgent a1 2)
-      `shouldBe` (5.0, WakeAgentActivity a1 3, [])
-    simWait 0.0 agentEvents 10.0 (WaitAgent a1 3)
-      `shouldBe` (10.0, WakeTimeout, [])
+    let (clkAg1, rAgSim1, remAg1) = simWait 0.0 agentEvents 10.0 (WaitAgent a1 0)
+    (clkAg1, rAgSim1, remAg1) `shouldBe` (2.0, WakeAgentActivity a1 1, agentEvents)
+    let (clkAg2, rAgSim2, remAg2) = simWait clkAg1 remAg1 10.0 (WaitAgent a1 1)
+    (clkAg2, rAgSim2, remAg2) `shouldBe` (4.0, WakeAgentActivity a1 2, agentEvents)
+    let (clkAg3, rAgSim3, remAg3) = simWait clkAg2 remAg2 10.0 (WaitAgent a1 2)
+    (clkAg3, rAgSim3, remAg3) `shouldBe` (5.0, WakeAgentActivity a1 3, agentEvents)
+    simWait clkAg3 remAg3 10.0 (WaitAgent a1 3)
+      `shouldBe` (15.0, WakeTimeout, agentEvents)
 
     -- Early WakeMessage interrupt before target completion (even if event list is unsorted)
     simWait 0.0 [SimTaskTerminal 3.0 t1, SimMessage 0.5 "user" "halt"] 10.0 (WaitTasks [t1] WaitAny)
@@ -120,8 +146,10 @@ spec = describe "Fisher.Task.Wait" $ do
       `shouldBe` (10.0, WakeTimeout, [SimTaskTerminal 12.0 t1])
     simWait 10.0 [SimTaskTerminal 12.0 t1] (-5.0) (WaitTasks [t1] WaitAny)
       `shouldBe` (10.0, WakeTimeout, [SimTaskTerminal 12.0 t1])
-    simWait 10.0 [SimTaskTerminal 8.0 t1, SimMessage 9.0 "user" "now"] (-5.0) (WaitTasks [t1] WaitAny)
-      `shouldBe` (10.0, WakeMessage (IncomingMsg "user" "now" 1), [SimTaskTerminal 8.0 t1])
+    let (clkNeg, rNeg, remNeg) = simWait 10.0 [SimTaskTerminal 8.0 t1, SimMessage 9.0 "user" "now"] (-5.0) (WaitTasks [t1] WaitAny)
+    (clkNeg, rNeg, remNeg) `shouldBe` (10.0, WakeMessage (IncomingMsg "user" "now" 1), [SimTaskTerminal 8.0 t1])
+    simWait clkNeg remNeg (-5.0) (WaitTasks [t1] WaitAny)
+      `shouldBe` (10.0, WakeTasksReady [t1], [SimTaskTerminal 8.0 t1])
 
   it "real WaitHub wakes early (< 0.2s) on pushIncomingMsg during a 30s wait" $ do
     hub <- newWaitHub
@@ -188,10 +216,17 @@ spec = describe "Fisher.Task.Wait" $ do
     rRealAll `shouldBe` rSimAll
     rRealAll `shouldBe` WakeTasksReady [t1, t2]
 
-    -- 4. waitNextAgent cursor tracking parity with simWait
+    -- 4. waitNextAgent cursor tracking parity with chained simWait
     hubAg <- newWaitHub
     cursorVar <- newTVarIO Map.empty
     latestAgentSeq hubAg a1 >>= (`shouldBe` 0)
+
+    let simAgStream =
+          [ SimAgentActivity 0.005 a1
+          , SimAgentActivity 0.030 a1
+          , SimMessage 0.030 "user" "hold on"
+          , SimAgentActivity 0.50 a1
+          ]
 
     seq1 <- notifyAgentActivity hubAg a1
     seq1 `shouldBe` 1
@@ -199,14 +234,14 @@ spec = describe "Fisher.Task.Wait" $ do
 
     -- First waitNextAgent sees seq 1 and advances cursor to 1
     rAg1 <- waitNextAgent hubAg cursorVar a1 1.0
-    let (_, rSimAg1, _) = simWait 0.0 [SimAgentActivity 0.5 a1] 1.0 (WaitAgent a1 0)
+    let (sClk1, rSimAg1, sRem1) = simWait 0.0 simAgStream 1.0 (WaitAgent a1 0)
     rAg1 `shouldBe` rSimAg1
     rAg1 `shouldBe` WakeAgentActivity a1 1
     (Map.lookup a1 <$> readTVarIO cursorVar) >>= (`shouldBe` Just 1)
 
-    -- No new activity -> subsequent waitNextAgent times out (matches simWait with since_seq=1)
+    -- No new activity -> subsequent waitNextAgent times out (matches chained simWait with since_seq=1)
     rAgTimeout <- waitNextAgent hubAg cursorVar a1 0.02
-    let (_, rSimAgTimeout, _) = simWait 0.0 [SimAgentActivity 0.005 a1] 0.02 (WaitAgent a1 1)
+    let (sClk2, rSimAgTimeout, sRem2) = simWait sClk1 sRem1 0.02 (WaitAgent a1 1)
     rAgTimeout `shouldBe` rSimAgTimeout
     rAgTimeout `shouldBe` WakeTimeout
 
@@ -215,18 +250,22 @@ spec = describe "Fisher.Task.Wait" $ do
     seq2 `shouldBe` 2
     msg2 <- pushIncomingMsg hubAg "user" "hold on"
     rAgInterrupt <- waitNextAgent hubAg cursorVar a1 1.0
+    let (sClk3, rSimAgInterrupt, sRem3) = simWait sClk2 sRem2 1.0 (WaitAgent a1 1)
     rAgInterrupt `shouldBe` WakeMessage msg2
+    rSimAgInterrupt `shouldBe` WakeMessage (IncomingMsg "user" "hold on" 1)
     (Map.lookup a1 <$> readTVarIO cursorVar) >>= (`shouldBe` Just 1)
 
     -- Now waitNextAgent delivers WakeAgentActivity a1 2 and updates cursor to 2
     rAg2 <- waitNextAgent hubAg cursorVar a1 1.0
-    let (_, rSimAg2, _) = simWait 0.0 [SimAgentActivity 0.1 a1, SimAgentActivity 0.2 a1] 1.0 (WaitAgent a1 1)
+    let (sClk4, rSimAg2, sRem4) = simWait sClk3 sRem3 1.0 (WaitAgent a1 1)
     rAg2 `shouldBe` rSimAg2
     rAg2 `shouldBe` WakeAgentActivity a1 2
     (Map.lookup a1 <$> readTVarIO cursorVar) >>= (`shouldBe` Just 2)
 
-    -- Concurrent notifyAgentActivity during waitNextAgent wakes with seq 3
+    -- Concurrent notifyAgentActivity during waitNextAgent wakes with seq 3 (matches final chained simWait)
     rAg3 <- withAsync (threadDelay 10000 >> notifyAgentActivity hubAg a1) $ \_ ->
       waitNextAgent hubAg cursorVar a1 2.0
+    let (_, rSimAg3, _) = simWait sClk4 sRem4 2.0 (WaitAgent a1 2)
+    rAg3 `shouldBe` rSimAg3
     rAg3 `shouldBe` WakeAgentActivity a1 3
     (Map.lookup a1 <$> readTVarIO cursorVar) >>= (`shouldBe` Just 3)
