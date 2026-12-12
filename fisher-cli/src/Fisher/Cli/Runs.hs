@@ -5,9 +5,10 @@
 -- * @list [--since D] [--project P] [--kind K] [--limit N]@: one line per
 --   run, newest first (start, id, kind, backend, outcome, cost); @D@ is a
 --   date (@2026-10-01@, UTC) or an age (@7d@, @12h@, @2w@).
--- * @show ID@: the run's row, its goals and its first 20 events. The
---   events are printed from the stored data, which the log redacted as it
---   wrote them.
+-- * @show ID [--drift] [--no-embed] [--tasks]@: the run's row, its goals and
+--   its first 20 events. The events are printed from the stored data, which
+--   the log redacted as it wrote them. With @--tasks@, displays the run's
+--   @TaskSnapshot@ (dials, visual groups, DAG nodes, and result tables).
 -- * @export [--project P] FILE@: every run (of the project) as a JSON
 --   array, each with its goals and events.
 -- * @import [--bench] DIR@: the search run directories at or under DIR
@@ -31,7 +32,9 @@ import Data.Aeson (Value)
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy as LBS
 import Data.Char (isDigit)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -40,6 +43,7 @@ import Data.Time.Clock (UTCTime)
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Numeric (showFFloat)
 import System.Directory (doesFileExist, makeAbsolute)
+import System.FilePath ((</>))
 
 import Options.Applicative
 
@@ -47,14 +51,19 @@ import Fisher.Cli.Drift (showEpisodeDriftLines, withDriftScorer)
 import Fisher.Cli.RunsImport (findReports, importSearchDir, importSessions)
 import Fisher.LLM.Http (Transport)
 import Fisher.Learn.Drift (loadSearchEpisode, loadSingleRunEpisode, scoreEpisodeWith)
+import Fisher.Role (roleName)
 import Fisher.Role.Contract (defaultWeights)
 import Fisher.Runlog
+import Fisher.Task.Dials (BehaviorDials (..), renderDial)
+import Fisher.Task.Engine (TaskSnapshot (..), readTaskSnapshot)
+import Fisher.Task.Table (CellVal (..), ResultTable (..), TableRow (..), TableSchema (..))
+import Fisher.Task.Types (GroupId (..), TaskDag (..), TaskGroup (..), TaskId (..), TaskKind (..), TaskNode (..), TaskStatus (..))
 
 data RunsCmd
   = RList (Maybe Text) (Maybe Text) (Maybe Text) Int
   -- ^ since, project, kind, limit
-  | RShow Text Bool Bool
-  -- ^ id, drift, no-embed
+  | RShow Text Bool Bool Bool
+  -- ^ id, drift, no-embed, tasks
   | RExport (Maybe Text) FilePath
   -- ^ project, file
   | RImport Bool FilePath
@@ -99,7 +108,7 @@ runRuns env = \case
               put (row ["started", "id", "kind", "backend", "outcome", "cost"])
               forM_ rows $ \r ->
                 put (row [date (rrStartedAt r), rrId r, renderRunKind (rrKind r), dash (rrBackend r), dash (rrOutcome r), dollars (rrCostUsd r)])
-  RShow rid showDrift noEmbed -> reading $ \case
+  RShow rid showDrift noEmbed showTasks -> reading $ \case
     Nothing -> put ("no run " <> rid)
     Just rl ->
       getRun rl rid >>= \case
@@ -108,6 +117,11 @@ runRuns env = \case
           goals <- runGoals rl rid
           evs <- runEvents rl rid
           mapM_ put (showRun r goals evs)
+          when showTasks $
+            loadRunTaskSnapshot r evs >>= \case
+              Left err -> put ("tasks: failed to load snapshot: " <> err)
+              Right Nothing -> put ("no task snapshot for run " <> rrId r)
+              Right (Just snap) -> mapM_ put (showTaskSnapshot snap)
           when showDrift $ do
             ep <-
               if rrKind r `elem` [SearchRun, BenchImport, ImportRun]
@@ -179,6 +193,99 @@ showRun r goals evs =
     n = length evs
     clip x = if T.length x > 200 then T.take 200 x <> "..." else x
 
+-- | Load a run's 'TaskSnapshot' from its @"task_snapshot"@ event in @runs.db@,
+-- falling back to @raw_dir/tasks.json@ if present.
+loadRunTaskSnapshot :: RunRow -> [(Int, Double, Text, Value)] -> IO (Either Text (Maybe TaskSnapshot))
+loadRunTaskSnapshot r evs =
+  case [d | (_, _, "task_snapshot", d) <- reverse evs] of
+    d : _ -> case A.fromJSON d of
+      A.Success snap -> pure (Right (Just snap))
+      A.Error err -> fallbackFile (Just ("task_snapshot event unreadable: " <> T.pack err))
+    [] -> fallbackFile Nothing
+  where
+    fallbackFile mEventErr = case rrRawDir r of
+      Nothing -> pure (maybe (Right Nothing) Left mEventErr)
+      Just dir -> do
+        let path = dir </> "tasks.json"
+        there <- doesFileExist path
+        if not there
+          then pure (maybe (Right Nothing) Left mEventErr)
+          else fmap Just <$> readTaskSnapshot path
+
+-- | Render a compact summary of a 'TaskSnapshot': behavior dials, visual
+-- 'TaskGroup's, 'TaskDag' nodes (with @blocked_by@ lineage), and 'ResultTable'
+-- rows.
+showTaskSnapshot :: TaskSnapshot -> [Text]
+showTaskSnapshot snap =
+  let dials = tsDials snap
+      dag = tsDag snap
+      groups = Map.elems (tdGroups dag)
+      tasks = Map.elems (tdTasks dag)
+      tables = Map.toAscList (tsTables snap)
+   in [ "tasks:"
+      , "  dials  curiosity=" <> renderDial (bdCuriosity dials)
+          <> "  parallelism=" <> renderDial (bdParallelism dials)
+          <> "  independence=" <> renderDial (bdIndependence dials)
+      , "  " <> count (length groups) "group" <> (if null groups then "" else ":")
+      ]
+        <> [ "    "
+               <> unGroupId (tgId grp)
+               <> "  "
+               <> tgLabel grp
+               <> "  members=["
+               <> T.intercalate ", " (map unTaskId (tgMembers grp))
+               <> "]"
+               <> maybe "" (\sid -> "  summary=" <> unTaskId sid) (tgSummaryTask grp)
+           | grp <- groups
+           ]
+        <> [ "  " <> count (length tasks) "task" <> (if null tasks then "" else ":") ]
+        <> [ "    "
+               <> T.intercalate
+                 "  "
+                 [ unTaskId (tnId tn)
+                 , renderKind (tnKind tn)
+                 , roleName (tnRole tn)
+                 , renderStatus (tnStatus tn)
+                 , "blocked_by=" <> renderBlockers (tnBlockedBy tn)
+                 , tnTitle tn
+                 ]
+           | tn <- tasks
+           ]
+        <> [ "  " <> count (length tables) "table" <> (if null tables then "" else ":") ]
+        <> concatMap renderTableSection tables
+  where
+    renderKind = \case
+      IdeaTask -> "idea"
+      WorkTask -> "work"
+    renderStatus = \case
+      THeld -> "held"
+      TPending -> "pending"
+      TInProgress -> "in_progress"
+      TCompleted -> "completed"
+      TFailed why -> "failed(" <> why <> ")"
+      TCancelled why -> "cancelled(" <> why <> ")"
+    renderBlockers bs
+      | Set.null bs = "-"
+      | otherwise = "[" <> T.intercalate ", " (map unTaskId (Set.toAscList bs)) <> "]"
+    renderTableSection (name, tbl) =
+      let cols = map fst (tsColumns (rtSchema tbl))
+          rows = Map.elems (rtRows tbl)
+       in [ "    table " <> name <> " (" <> count (length rows) "row" <> ")" ]
+            <> [ "      "
+                   <> unTaskId (trRowId tr)
+                   <> "  "
+                   <> T.intercalate "  " [c <> "=" <> renderCellVal (Map.findWithDefault VNull c (trCells tr)) | c <- cols]
+               | tr <- rows
+               ]
+    renderCellVal = \case
+      VText t -> if T.null t then "-" else t
+      VInt i -> tshow i
+      VDouble d -> fixed 2 d
+      VBool True -> "true"
+      VBool False -> "false"
+      VJson v -> TE.decodeUtf8 (LBS.toStrict (A.encode v))
+      VNull -> "-"
+
 -- | A @--since@: a date (@YYYY-MM-DD@, UTC midnight) or an age before now
 -- (@<n>h@, @<n>d@, @<n>w@), as seconds since the epoch.
 parseSince :: Double -> Text -> Either Text Double
@@ -222,7 +329,8 @@ runsParser = hsubparser
  <> command "show"
       (info (RShow <$> (T.pack <$> strArgument (metavar "ID"))
                    <*> switch (long "drift" <> help "Compute and display per-turn ATC role-drift trajectory")
-                   <*> switch (long "no-embed" <> help "Skip behavioral embeddings (with --drift)"))
+                   <*> switch (long "no-embed" <> help "Skip behavioral embeddings (with --drift)")
+                   <*> switch (long "tasks" <> help "Display the run's TaskSnapshot (dials, task groups, DAG nodes, and result tables)"))
             (progDesc "Show a run, its goals and its first 20 events"))
  <> command "export"
       (info (RExport <$> optional (T.pack <$> strOption (long "project" <> metavar "P" <> help "Only the project at P"))
