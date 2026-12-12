@@ -43,8 +43,12 @@ import Fisher.Smt.Lake (importSmtLine, insertImportSmt)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Fisher.Search.Graph (emptyGraph)
-import Fisher.Search.GraphRun (AskError (..), GraphReport (..), Role (..))
+import Fisher.Search.Graph (addRoot, acceptSplit, closeSplit, emptyGraph, markProved, proposeSplit)
+import Fisher.Search.GraphRun (AskError (..), GraphConfig (..), GraphEnv (..), GraphReport (..), Role (..), defaultGraphConfig, runGraph)
+import Fisher.Task.Dials (BehaviorDials (..), DialLevel (..), defaultDials)
+import Fisher.Task.Engine (TaskSnapshot (..), readTaskSnapshot)
+import Fisher.Task.GraphBridge (nodeTaskId, projectGraphTasks, proofResultsTableName)
+import Fisher.Task.Types (TaskDag (..), TaskNode (..), TaskStatus (..))
 import Fisher.Runlog (Capture (..), GoalRow (..), NewRun (..), RunEnd (..), RunKind (..), RunRow (..), getRun, listRuns, runEvents, runGoals, runlogPath, withRunlog)
 import Fisher.Runlog.Stream (StreamEvent (..))
 import Fisher.Search.Report (eventJson, eventLine, graphReportJson, reportJson)
@@ -418,6 +422,7 @@ spec = do
   learnSpec
   lessonsSpec
   driftSearchSpec
+  dialsAndTaskSnapshotSpec
   smtSpec
   recordSpec
 
@@ -1507,3 +1512,147 @@ driftSearchSpec = describe "--drift and fisher.drift.enabled" $ do
         A.Object go -> KM.member "drift" go `shouldBe` True
         other -> expectationFailure ("expected graph report Object, got: " <> show other)
       closeSearchLog sl
+
+dialsAndTaskSnapshotSpec :: Spec
+dialsAndTaskSnapshotSpec = describe "behavior dials, --structured-board, and task_snapshot persistence" $ do
+  it "parses --curiosity, --parallelism, --independence, --structured-board and applies explicit overrides" $ do
+    -- defaults match existing defaults verbatim
+    let defFlat = ok ["F.lean"]
+        defGraph = ok ["F.lean", "--graph"]
+    effectiveDials defFlat `shouldBe` defaultDials
+    effectiveDials defGraph `shouldBe` defaultDials
+    raStructuredBoard defGraph `shouldBe` False
+    gcStructuredBoard (graphConfigFor defGraph (cascadeFor defGraph [])) `shouldBe` False
+    (raSlots defGraph, raMaxDepth defGraph, raMaxSplits defGraph) `shouldBe` (4, 3, 2)
+    (scSlots (searchConfigFor defFlat (cascadeFor defFlat [])), scParallelPerGoal (searchConfigFor defFlat (cascadeFor defFlat [])))
+      `shouldBe` (4, True)
+
+    -- dial flags on --graph
+    let raHigh = ok ["F.lean", "--graph", "--curiosity", "high", "--parallelism", "high", "--independence", "low", "--structured-board"]
+        gcfgHigh = graphConfigFor raHigh (cascadeFor raHigh [])
+    effectiveDials raHigh `shouldBe` BehaviorDials DialHigh DialHigh DialLow
+    raStructuredBoard raHigh `shouldBe` True
+    (gcMaxDepth gcfgHigh, gcMaxSplits gcfgHigh, gcSlots gcfgHigh, gcStructuredBoard gcfgHigh)
+      `shouldBe` (5, 4, 8, True)
+
+    -- explicit flags override dial-derived defaults on --graph
+    let raOver = ok ["F.lean", "--graph", "--curiosity", "high", "--parallelism", "high", "--max-depth", "2", "--max-splits", "1", "--parallel", "3"]
+        gcfgOver = graphConfigFor raOver (cascadeFor raOver [])
+    (gcMaxDepth gcfgOver, gcMaxSplits gcfgOver, gcSlots gcfgOver) `shouldBe` (2, 1, 3)
+
+    -- dial flags and explicit overrides on flat search
+    let raFlatLow = ok ["F.lean", "--parallelism", "low", "--independence", "high"]
+        scFlatLow = searchConfigFor raFlatLow (cascadeFor raFlatLow [])
+    effectiveDials raFlatLow `shouldBe` BehaviorDials DialMedium DialLow DialHigh
+    (scSlots scFlatLow, scParallelPerGoal scFlatLow) `shouldBe` (1, False)
+
+    let raFlatOver = ok ["F.lean", "--parallelism", "high", "--one-per-goal", "--parallel", "2"]
+        scFlatOver = searchConfigFor raFlatOver (cascadeFor raFlatOver [])
+    (scSlots scFlatOver, scParallelPerGoal scFlatOver) `shouldBe` (2, False)
+
+    -- invalid dial values are usage errors
+    run ["F.lean", "--graph", "--curiosity", "extreme"] `shouldBe` Nothing
+    run ["F.lean", "--parallelism", "fast"] `shouldBe` Nothing
+    run ["F.lean", "--independence", "zero"] `shouldBe` Nothing
+
+    -- usage text mentions the new flags
+    mapM_ (\f -> runUsageText `shouldSatisfy` isInfixOf f)
+      ["--curiosity", "--parallelism", "--independence", "--structured-board"]
+
+  it "accepts --parallelism low on --graph (gcSlots=1), refuses explicit --one-per-goal on --graph, refuses --structured-board and --curiosity on flat search without breaking existing --max-depth error text" $ do
+    -- --graph accepts --parallelism low (sets gcSlots=1, ignores deParallelPerGoal)
+    let raGraphLow = ok ["F.lean", "--graph", "--parallelism", "low"]
+        gcfgGraphLow = graphConfigFor raGraphLow (cascadeFor raGraphLow [])
+    gcSlots gcfgGraphLow `shouldBe` 1
+
+    -- --graph refuses explicit --one-per-goal (with or without --parallelism)
+    run ["F.lean", "--graph", "--one-per-goal"]
+      `shouldBe` Just (Left "--graph does not take --single or --one-per-goal")
+    run ["F.lean", "--graph", "--parallelism", "low", "--one-per-goal"]
+      `shouldBe` Just (Left "--graph does not take --single or --one-per-goal")
+
+    -- flat search refuses --structured-board and --curiosity
+    run ["F.lean", "--structured-board"]
+      `shouldBe` Just (Left "--structured-board needs --graph")
+    run ["F.lean", "--curiosity", "high"]
+      `shouldBe` Just (Left "--curiosity needs --graph")
+
+    -- existing --max-depth error text is preserved verbatim
+    run ["F.lean", "--max-depth", "2"]
+      `shouldBe` Just (Left "--max-depth, --max-splits and --cap-usd need --graph")
+
+  it "real --graph search writes tasks.json and logs task_snapshot to runs.db while leaving default report.json unchanged" $
+    withSystemTempDirectory "fisher-graph-tasks" $ \tmp -> do
+      let home = tmp </> "home"
+          runDir = tmp </> "run"
+          ws = tmp </> "ws"
+          parent = "search-graph-tasks-ab12cd34"
+          src = "theorem main_thm : True := by\n  sorry\n"
+      createDirectoryIfMissing True home
+      createDirectoryIfMissing True runDir
+      createDirectoryIfMissing True ws
+      BS.writeFile (ws </> "F.lean") (TE.encodeUtf8 src)
+
+      let ra = ok ["F.lean", "--graph", "--curiosity", "low", "--parallelism", "low", "--structured-board"]
+          gcfg = graphConfigFor ra (cascadeFor ra [])
+          solveAttempt sp = do
+            let ls = T.splitOn "\n" (asStart sp)
+                d = maybe (error "no goal") id (L.findDecl (asGoal sp) (L.declarations (asStart sp)))
+                patched = T.intercalate "\n" (take (dStmtEnd d + 1) ls <> ["  trivial"] <> drop (dEnd d) ls)
+            pure (plainResult (Just patched) Nothing "closed")
+          senv o = SearchEnv
+            { seOrch = o, seLean = fakeLean, sePolicy = AxiomPolicy standardAxioms False, seRoot = ws, seRel = "F.lean"
+            , seBaseChanged = \_ -> pure (), seAuto = Nothing, seRetrieval = Nothing }
+      orch0 <- realOrchestrator solveAttempt (pure 1.0) (\_ -> pure ()) (\_ -> pure Nothing)
+      let genv = GraphEnv
+            { geSearch = senv orch0
+            , geOrch = \runJob -> realOrchestrator runJob (pure 1.0) (\_ -> pure ()) (\_ -> pure Nothing)
+            , geAsk = \_ _ -> pure (Left (AskFailed "unused"))
+            , geLogG = \_ -> pure ()
+            , geSave = \_ _ -> pure ()
+            , geRoleEvent = \_ _ _ -> pure ()
+            }
+      Right rep <- runGraph gcfg genv src
+
+      let parentNr = NewRun
+            { nrId = parent, nrKind = SearchRun, nrParent = Nothing, nrProject = Just ws, nrProver = Just "lean"
+            , nrBackend = Just "fisher", nrModel = Nothing, nrTier = Nothing, nrWorkflow = Just "prove"
+            , nrArgv = ["search", "F.lean", "--graph"], nrStartedAt = 100, nrRawDir = Just runDir, nrCapture = Full }
+      sl <- openSearchLog home (\i -> parent <> "-" <> T.pack (show i)) (pure 100) parentNr
+      snap <- persistGraphTaskSnapshot ra runDir sl rep
+      closeSearchLog sl
+
+      -- tasks.json written atomically and decodes back cleanly
+      doesFileExist (runDir </> "tasks.json") `shouldReturn` True
+      readTaskSnapshot (runDir </> "tasks.json") `shouldReturn` Right snap
+      tsDials snap `shouldBe` BehaviorDials DialLow DialLow DialMedium
+      fmap tnStatus (Map.lookup (nodeTaskId 1) (tdTasks (tsDag snap))) `shouldBe` Just TCompleted
+      Map.member proofResultsTableName (tsTables snap) `shouldBe` True
+
+      -- runs.db contains exactly one task_snapshot event matching the snapshot
+      evs <- withRunlog (runlogPath home) (`runEvents` parent)
+      case [d | (_, _, "task_snapshot", d) <- evs] of
+        [val] -> A.fromJSON val `shouldBe` A.Success snap
+        other -> expectationFailure ("expected exactly 1 task_snapshot event, got " <> show (length other))
+
+      -- default report.json remains unchanged (same fields & values with defaultGraphConfig/defaultRunArgs)
+      let defRa = ok ["F.lean", "--graph"]
+          defGcfg = graphConfigFor defRa (cascadeFor defRa [])
+      defGcfg `shouldBe` defaultGraphConfig
+      let baseExtra =
+            [ "file" A..= ("F.lean" :: Text), "project" A..= ws, "mode" A..= ("graph" :: Text)
+            , "backends" A..= raBackends defRa, "slots" A..= raSlots defRa
+            , "max_depth" A..= raMaxDepth defRa, "max_splits" A..= raMaxSplits defRa ]
+          expectedExtra =
+            [ "file" A..= ("F.lean" :: Text), "project" A..= ws, "mode" A..= ("graph" :: Text)
+            , "backends" A..= (["fisher"] :: [Text]), "slots" A..= (4 :: Int)
+            , "max_depth" A..= (3 :: Int), "max_splits" A..= (2 :: Int) ]
+      A.encode (graphReportJson baseExtra rep) `shouldBe` A.encode (graphReportJson expectedExtra rep)
+
+      -- also verify split graph projection persists groups and blocked_by cleanly
+      let (rId, g1) = addRoot "root_goal" "theorem root_goal : True" emptyGraph
+          (sId, g2) = proposeSplit rId g1
+      (g3, _) <- either (fail . T.unpack) pure (acceptSplit (const False) sId [("lem_a", "lemma lem_a : True")] g2)
+      let g4 = closeSplit sId (markProved rId (markProved 2 g3))
+          splitSnap = projectGraphTasks defaultDials g4 [] Map.empty
+      Map.size (tdGroups (tsDag splitSnap)) `shouldBe` 1

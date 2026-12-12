@@ -80,6 +80,12 @@ library
       Fisher.Smt.Lake
       Fisher.Smt.Reservoir
       Fisher.Store
+      Fisher.Task.Dag
+      Fisher.Task.Dials
+      Fisher.Task.Guardrail
+      Fisher.Task.Table
+      Fisher.Task.Table.Internal
+      Fisher.Task.Types
       Fisher.Template
       Fisher.Template.Run
       Fisher.Term
@@ -155,6 +161,10 @@ test-suite fisher-core-test
       Fisher.Smt.LakeSpec
       Fisher.Smt.ReservoirSpec
       Fisher.SmtSpec
+      Fisher.Task.DagSpec
+      Fisher.Task.DialsSpec
+      Fisher.Task.GuardrailSpec
+      Fisher.Task.TableSpec
       Fisher.Template.RunSpec
       Fisher.TemplateSpec
       Fisher.TestUtil

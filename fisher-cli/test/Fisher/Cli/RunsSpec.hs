@@ -32,9 +32,14 @@ import Fisher.Py.Value (PyVal (..))
 import Fisher.Role (Role (..), roleName)
 import Fisher.Role.Contract (DriftWeights (..), defaultWeights)
 import Fisher.Runlog
+import Fisher.Search.Graph (acceptSplit, addRoot, closeSplit, emptyGraph, markProved, proposeSplit)
 import Fisher.Search.Lean (Decl (..), declarations)
 import Fisher.Search.Shape (renderShape, shapeOf)
 import Fisher.Store (appendMessage, createSession, createSessionFull, endSession, withStore)
+import Fisher.Task.Dials (BehaviorDials (..), DialLevel (..))
+import Fisher.Task.Engine (TaskSnapshot, writeTaskSnapshot)
+import Fisher.Task.GraphBridge (projectGraphTasks)
+import qualified Data.Map.Strict as Map
 
 fixtureDir :: FilePath
 fixtureDir = "test/fixtures/runs/h"
@@ -329,9 +334,9 @@ spec = do
       let parseOk argv = case execParserPure defaultPrefs (info runsParser mempty) argv of
             Success c -> pure c
             _ -> fail ("did not parse: " <> show argv)
-      parseOk ["show", "s1"] >>= (`shouldBe` RShow "s1" False False)
-      parseOk ["show", "s1", "--drift"] >>= (`shouldBe` RShow "s1" True False)
-      parseOk ["show", "s1", "--drift", "--no-embed"] >>= (`shouldBe` RShow "s1" True True)
+      parseOk ["show", "s1"] >>= (`shouldBe` RShow "s1" False False False)
+      parseOk ["show", "s1", "--drift"] >>= (`shouldBe` RShow "s1" True False False)
+      parseOk ["show", "s1", "--drift", "--no-embed"] >>= (`shouldBe` RShow "s1" True True False)
 
     it "prints per-turn drift trajectory, '-' for skipped D_out/D_leak, violations, and cumulative D_i(T)" $
       withSystemTempDirectory "runs-drift" $ \tmp -> do
@@ -392,5 +397,62 @@ spec = do
         let workerRow = head [l | l <- T.lines out, "worker" `elem` take 2 (T.words l)]
         T.words workerRow !! 3 `shouldNotBe` "-"
         T.words workerRow !! 4 `shouldNotBe` "-"
+
+  describe "show --tasks" $ do
+    let sampleSnapshot :: TaskSnapshot
+        sampleSnapshot =
+          let (rId, g1) = addRoot "root_thm" "theorem root_thm : True" emptyGraph
+              (sId, g2) = proposeSplit rId g1
+              g3 = either (error . T.unpack) fst (acceptSplit (const False) sId [("lem_one", "lemma lem_one : True")] g2)
+              g4 = closeSplit sId (markProved rId (markProved 2 g3))
+              dials = BehaviorDials DialHigh DialLow DialMedium
+           in projectGraphTasks dials g4 [] Map.empty
+
+    it "parses runs show ID --tasks and renders TaskSnapshot from runs.db task_snapshot event" $
+      withSystemTempDirectory "runs-tasks-ev" $ \tmp -> do
+        let parseOk argv = case execParserPure defaultPrefs (info runsParser mempty) argv of
+              Success c -> pure c
+              _ -> fail ("did not parse: " <> show argv)
+        parseOk ["show", "s-tasks", "--tasks"] >>= (`shouldBe` RShow "s-tasks" False False True)
+
+        withLog tmp $ \rl -> do
+          startRun rl (newRun "s-tasks" SearchRun Nothing (Just "fisher") 100)
+          event rl "s-tasks" 5.0 "task_snapshot" (A.toJSON sampleSnapshot)
+          endRun rl "s-tasks" (RunEnd 110 (Just 0) "closed" Nothing Nothing Nothing Nothing)
+
+        out <- runIn tmp ["show", "s-tasks", "--tasks"]
+        out `shouldSatisfy` T.isInfixOf "curiosity=high"
+        out `shouldSatisfy` T.isInfixOf "parallelism=low"
+        out `shouldSatisfy` T.isInfixOf "independence=medium"
+        out `shouldSatisfy` T.isInfixOf "G-1"
+        out `shouldSatisfy` T.isInfixOf "split-1-root_thm"
+        out `shouldSatisfy` T.isInfixOf "N-1"
+        out `shouldSatisfy` T.isInfixOf "N-2"
+        out `shouldSatisfy` T.isInfixOf "S-1"
+        out `shouldSatisfy` T.isInfixOf "blocked_by=[N-2]"
+        out `shouldSatisfy` T.isInfixOf "proof_results"
+        out `shouldSatisfy` T.isInfixOf "root_thm"
+        out `shouldSatisfy` T.isInfixOf "lem_one"
+
+    it "runs show ID --tasks falls back to raw_dir/tasks.json when no task_snapshot event exists, and prints clean notice when neither exists" $
+      withSystemTempDirectory "runs-tasks-fallback" $ \tmp -> do
+        let rawDir = tmp </> "raw-run"
+        createDirectoryIfMissing True rawDir
+        writeTaskSnapshot (rawDir </> "tasks.json") sampleSnapshot
+
+        withLog tmp $ \rl -> do
+          startRun rl ((newRun "s-file" SearchRun Nothing (Just "fisher") 100) {nrRawDir = Just rawDir})
+          endRun rl "s-file" (RunEnd 110 (Just 0) "closed" Nothing Nothing Nothing Nothing)
+          startRun rl (newRun "s-none" SearchRun Nothing (Just "fisher") 100)
+          endRun rl "s-none" (RunEnd 110 (Just 0) "closed" Nothing Nothing Nothing Nothing)
+
+        outFile <- runIn tmp ["show", "s-file", "--tasks"]
+        outFile `shouldSatisfy` T.isInfixOf "curiosity=high"
+        outFile `shouldSatisfy` T.isInfixOf "split-1-root_thm"
+        outFile `shouldSatisfy` T.isInfixOf "blocked_by=[N-2]"
+        outFile `shouldSatisfy` T.isInfixOf "proof_results"
+
+        outNone <- runIn tmp ["show", "s-none", "--tasks"]
+        outNone `shouldSatisfy` T.isInfixOf "no task snapshot"
   where
     pad i = if i < 10 then "0" <> show i else show i

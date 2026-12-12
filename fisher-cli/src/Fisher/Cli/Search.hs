@@ -144,6 +144,9 @@ module Fisher.Cli.Search
   , attemptWatched
   , attemptDollars
   , searchConfigFor
+  , graphConfigFor
+  , effectiveDials
+  , persistGraphTaskSnapshot
   , attemptEnv
   , isNative
     -- * The learned policy
@@ -291,6 +294,9 @@ import Fisher.Smt (Solver, SmtConfig (..), findSolver, runQuery, smtConfig, solv
 import Fisher.Smt.Lake (HeaderKind (..), hasSmt, headerKind, insertImportSmt)
 import Fisher.Search.Verify
 import Fisher.Search.Workspace (makeWorkspace)
+import Fisher.Task.Dials (BehaviorDials (..), DialEffects (..), DialLevel (..), defaultDials, parseDial, resolveDials)
+import Fisher.Task.Engine (TaskSnapshot, writeTaskSnapshot)
+import Fisher.Task.GraphBridge (projectGraphTasks)
 import Fisher.Workflow.Handoff (HandoffRequest (..))
 import Fisher.Workflow.Plan (LaunchInputs (..), WorkflowPlan (..), promptLessonsFor, resolveWorkflowRequest)
 import Fisher.Workflow.Settings (Backend (Fisher), resolveBackend, resolveLaunchModel)
@@ -441,6 +447,22 @@ data RunArgs = RunArgs
   -- ^ @--replay FILE@: the search plays that tape instead of running models
   , raDrift :: Bool
   -- ^ @--drift@: attach ATC role-drift summary to @report.json@
+  , raOnePerGoalGiven :: Bool
+  -- ^ @--one-per-goal@ was on the command line
+  , raMaxDepthGiven :: Bool
+  -- ^ @--max-depth@ was on the command line
+  , raMaxSplitsGiven :: Bool
+  -- ^ @--max-splits@ was on the command line
+  , raSlotsGiven :: Bool
+  -- ^ @--parallel@ was on the command line
+  , raCuriosity :: Maybe DialLevel
+  -- ^ @--curiosity low|medium|high@
+  , raParallelism :: Maybe DialLevel
+  -- ^ @--parallelism low|medium|high@
+  , raIndependence :: Maybe DialLevel
+  -- ^ @--independence low|medium|high@
+  , raStructuredBoard :: Bool
+  -- ^ @--structured-board@: append runtime-stamped @proof_results@ table to graph briefs
   }
   deriving (Eq, Show)
 
@@ -450,6 +472,7 @@ defaultRunArgs = RunArgs Nothing ["claude-code", nativeBackend] 4 7200 1200 40 3
                          True True (fcMax defaultFacts) (fcChars defaultFacts) Nothing False False
                          Nothing True (srTurns defaultStallRule) (fromMaybe 1.5 (srDollars defaultStallRule)) True
                          False True True True Nothing Nothing False
+                         False False False False Nothing Nothing Nothing False
 
 runUsage :: IO a
 runUsage = do
@@ -460,12 +483,15 @@ runUsageText :: String
 runUsageText = unlines
     [ "usage: fisher search FILE [--backends claude-code,fisher,codex] [--parallel N] [--budget 2h]"
     , "                          [--attempt-minutes 20] [--max-turns 40] [--max-attempts 3] [--one-per-goal]"
+    , "                          [--parallelism low|medium|high] [--independence low|medium|high]"
     , "                          [--single BACKEND] [--workflow prove|autoprove] [--native-decide] [--allow AXIOM]..."
     , "                          [--out DIR] [--apply] [--model MODEL]"
     , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50]"
     , "                          [--no-early-stop] [--no-learn] [--record FILE]"
     , "       fisher search FILE --replay FILE [the recorded run's flags, without --apply, --out, --record or --graph]"
     , "       fisher search FILE --graph [--max-depth 3] [--max-splits 2] [--cap-usd 25] [--model MODEL]"
+    , "                          [--curiosity low|medium|high] [--parallelism low|medium|high] [--independence low|medium|high]"
+    , "                          [--structured-board]"
     , "                          [--backends fisher] [--parallel N] [--budget 2h] [--attempt-minutes 20]"
     , "                          [--max-turns 40] [--native-decide] [--allow AXIOM]... [--out DIR] [--apply]"
     , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50]"
@@ -490,12 +516,12 @@ parseRun :: [String] -> RunArgs -> Maybe RunArgs
 parseRun args a = case args of
   [] -> Just a
   "--backends" : v : r -> parseRun r a {raBackends = map T.strip (T.splitOn "," (T.pack v)), raBackendsGiven = True}
-  "--parallel" : v : r | [(n, "")] <- reads v, n > 0 -> parseRun r a {raSlots = n}
+  "--parallel" : v : r | [(n, "")] <- reads v, n > 0 -> parseRun r a {raSlots = n, raSlotsGiven = True}
   "--budget" : v : r | Just d <- duration v -> parseRun r a {raBudget = d}
   "--attempt-minutes" : v : r | Just d <- duration (v <> "m") -> parseRun r a {raAttemptSecs = round d, raAttemptSecsGiven = True}
   "--max-turns" : v : r | [(n, "")] <- reads v -> parseRun r a {raMaxTurns = n}
   "--max-attempts" : v : r | [(n, "")] <- reads v -> parseRun r a {raMaxAttempts = n}
-  "--one-per-goal" : r -> parseRun r a {raParallelPerGoal = False}
+  "--one-per-goal" : r -> parseRun r a {raParallelPerGoal = False, raOnePerGoalGiven = True}
   "--single" : v : r -> parseRun r a {raSingle = Just (T.pack v)}
   "--workflow" : v : r | v `elem` ["prove", "autoprove"] -> parseRun r a {raWorkflow = T.pack v}
   "--native-decide" : r -> parseRun r a {raNative = True}
@@ -503,9 +529,13 @@ parseRun args a = case args of
   "--out" : v : r -> parseRun r a {raOut = Just v}
   "--apply" : r -> parseRun r a {raApply = True}
   "--graph" : r -> parseRun r a {raGraph = True}
-  "--max-depth" : v : r | [(n, "")] <- reads v, n >= 0 -> parseRun r a {raMaxDepth = n, raGraphFlags = True}
-  "--max-splits" : v : r | [(n, "")] <- reads v, n >= 0 -> parseRun r a {raMaxSplits = n, raGraphFlags = True}
+  "--max-depth" : v : r | [(n, "")] <- reads v, n >= 0 -> parseRun r a {raMaxDepth = n, raGraphFlags = True, raMaxDepthGiven = True}
+  "--max-splits" : v : r | [(n, "")] <- reads v, n >= 0 -> parseRun r a {raMaxSplits = n, raGraphFlags = True, raMaxSplitsGiven = True}
   "--cap-usd" : v : r | [(x, "")] <- reads v, x > 0 -> parseRun r a {raCapUsd = x, raGraphFlags = True}
+  "--curiosity" : v : r | Right lvl <- parseDial (T.pack v) -> parseRun r a {raCuriosity = Just lvl}
+  "--parallelism" : v : r | Right lvl <- parseDial (T.pack v) -> parseRun r a {raParallelism = Just lvl}
+  "--independence" : v : r | Right lvl <- parseDial (T.pack v) -> parseRun r a {raIndependence = Just lvl}
+  "--structured-board" : r -> parseRun r a {raStructuredBoard = True}
   "--model" : v : r | not (null v) -> parseRun r a {raModel = Just (T.pack v)}
   "--auto" : r -> parseRun r a {raAuto = True}
   "--no-auto" : r -> parseRun r a {raAuto = False}
@@ -617,13 +647,56 @@ attemptDollars w stats = case wUnread w of
     (Just a, Just b) -> Just (max a b)
     (a, b) -> a <|> b
 
+-- | Effective behavior dials for a run, defaulting omitted dimensions to 'defaultDials'.
+effectiveDials :: RunArgs -> BehaviorDials
+effectiveDials ra =
+  BehaviorDials
+    { bdCuriosity = fromMaybe (bdCuriosity defaultDials) (raCuriosity ra)
+    , bdParallelism = fromMaybe (bdParallelism defaultDials) (raParallelism ra)
+    , bdIndependence = fromMaybe (bdIndependence defaultDials) (raIndependence ra)
+    }
+
+-- | Resolve dial-derived defaults onto 'RunArgs' without overriding explicit flags.
+-- In @--graph@ mode, @deParallelPerGoal@ is ignored (only @gcSlots@ is derived
+-- from @--parallelism@).
+applyDialDefaults :: RunArgs -> RunArgs
+applyDialDefaults ra =
+  let de = resolveDials (effectiveDials ra)
+   in ra
+        { raSlots = if raSlotsGiven ra then raSlots ra else deSlots de
+        , raMaxDepth = if raMaxDepthGiven ra then raMaxDepth ra else deMaxDepth de
+        , raMaxSplits = if raMaxSplitsGiven ra then raMaxSplits ra else deMaxSplits de
+        , raParallelPerGoal =
+            if raGraph ra
+              then raParallelPerGoal ra
+              else if raOnePerGoalGiven ra then raParallelPerGoal ra else deParallelPerGoal de
+        }
+
 -- | The flat search's settings.
 searchConfigFor :: RunArgs -> Cascade -> SearchConfig
-searchConfigFor ra c = SearchConfig
-  { scBackends = raBackends ra, scSlots = raSlots ra, scMaxAttempts = raMaxAttempts ra, scBudget = raBudget ra
-  , scParallelPerGoal = raParallelPerGoal ra, scTiers = cTiers c, scControl = cControl c
-  , scUntiered = filter (not . isNative) (raBackends ra)
-  , scGoalPolicy = Map.empty, scPolicyLogged = True, scAttemptSecs = Just (raAttemptSecs ra) }
+searchConfigFor ra0 c =
+  let ra = applyDialDefaults ra0
+   in SearchConfig
+        { scBackends = raBackends ra, scSlots = raSlots ra, scMaxAttempts = raMaxAttempts ra, scBudget = raBudget ra
+        , scParallelPerGoal = raParallelPerGoal ra, scTiers = cTiers c, scControl = cControl c
+        , scUntiered = filter (not . isNative) (raBackends ra)
+        , scGoalPolicy = Map.empty, scPolicyLogged = True, scAttemptSecs = Just (raAttemptSecs ra) }
+
+-- | The lemma-graph search's settings, applying behavior dial defaults
+-- where no explicit override flag was given.
+graphConfigFor :: RunArgs -> Cascade -> GraphConfig
+graphConfigFor ra0 c =
+  let ra = applyDialDefaults ra0
+   in GraphConfig
+        { gcSlots = raSlots ra
+        , gcMaxDepth = raMaxDepth ra
+        , gcMaxSplits = raMaxSplits ra
+        , gcCapUsd = raCapUsd ra
+        , gcBudget = raBudget ra
+        , gcTiers = cTiers c
+        , gcControl = cControl c
+        , gcStructuredBoard = raStructuredBoard ra
+        }
 
 -- | The automation's settings, or Nothing with @--no-auto@ (today's search).
 autoConfig :: RunArgs -> Maybe AutoConfig
@@ -1042,9 +1115,15 @@ checkGraph ra
       Left ("--replay does not take " <> T.intercalate ", " bad <> ": a replay writes nothing and replays the flat search only")
   | isJust (raRecord ra) && raGraph ra = Left "--record does not take --graph: only the flat search is recorded"
   | not (raGraph ra) =
-      if raGraphFlags ra then Left "--max-depth, --max-splits and --cap-usd need --graph" else Right ra
-  | raSingle ra /= Nothing || not (raParallelPerGoal ra) = Left "--graph does not take --single or --one-per-goal"
-  | otherwise = (\bs -> ra {raBackends = bs}) <$> graphBackends (if raBackendsGiven ra then Just (raBackends ra) else Nothing)
+      if raGraphFlags ra
+        then Left "--max-depth, --max-splits and --cap-usd need --graph"
+        else if raStructuredBoard ra
+          then Left "--structured-board needs --graph"
+          else if isJust (raCuriosity ra)
+            then Left "--curiosity needs --graph"
+            else Right (applyDialDefaults ra)
+  | raSingle ra /= Nothing || raOnePerGoalGiven ra = Left "--graph does not take --single or --one-per-goal"
+  | otherwise = (\bs -> applyDialDefaults ra {raBackends = bs}) <$> graphBackends (if raBackendsGiven ra then Just (raBackends ra) else Nothing)
   where
     replayRefused =
       [f | (f, True) <- [("--apply", raApply ra), ("--graph", raGraph ra), ("--out", isJust (raOut ra)), ("--record", isJust (raRecord ra))]]
@@ -1288,7 +1367,7 @@ runMain ra0 file0 = do
               autoStateJson (offAtStart <|> ("--single runs no automation" <$ raSingle ra)) ran during
                 <> either (const []) (maybe [] (\(_, w) -> ["auto_warmup_s" .= (fromIntegral (round (w * 10) :: Int) / 10 :: Double)])) started
       ( if raGraph ra
-          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) finish mineAfter driftAfter smtOut
+          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) (void . persistGraphTaskSnapshot ra runDir slog) finish mineAfter driftAfter smtOut
           else swarmMain ra file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape )
         `finally` mapM_ (lspClose . aeLsp) (seAuto env1)
     ) `onException` cancelled `finally` closeSearchLog slog
@@ -1549,13 +1628,24 @@ replayMainWith rio ra0 file0 tapePath = do
       Right (Left e) -> failWith e
       Right (Right rep) -> mapM_ say (swarmReportLines rep ("; " <> at))
 
+-- | Project a finished lemma-graph 'GraphReport' into a 'TaskSnapshot',
+-- write @tasks.json@ atomically in @runDir@, and emit a single
+-- @"task_snapshot"@ event to the search run log.
+persistGraphTaskSnapshot :: RunArgs -> FilePath -> SearchLog -> GraphReport -> IO TaskSnapshot
+persistGraphTaskSnapshot ra runDir sl rep = do
+  let snap = projectGraphTasks (effectiveDials ra) (grGraph rep) (grAttempts rep) (grDollars rep)
+  writeTaskSnapshot (runDir </> "tasks.json") snap
+  now <- clockNow
+  searchLogged sl (\rl -> event rl (slParent sl) (now - slStartedAt sl) "task_snapshot" (A.toJSON snap))
+  pure snap
+
 -- | The lemma-graph run: the planner and verifier on the native agent's
 -- provider, the graph and whiteboards saved after every job, its events
 -- beside the attempts'.
 graphMain :: RunArgs -> Cascade -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> SearchEnv -> Maybe T.Text
-          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> (Role -> T.Text -> A.Value -> IO ()) -> Finish -> IO A.Value -> IO [Pair]
+          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> (Role -> T.Text -> A.Value -> IO ()) -> (GraphReport -> IO ()) -> Finish -> IO A.Value -> IO [Pair]
           -> (T.Text -> (T.Text, [Pair])) -> IO ()
-graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent finish mineAfter driftAfter smtOut = do
+graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent persistTasks finish mineAfter driftAfter smtOut = do
   home <- getHomeDirectory
   gh <- getFisherHome
   sys <- newSysIO home gh
@@ -1588,9 +1678,7 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
         , geLogG = logG
         , geSave = saveG
         , geRoleEvent = toRoleEvent }
-      gcfg = GraphConfig
-        { gcSlots = raSlots ra, gcMaxDepth = raMaxDepth ra, gcMaxSplits = raMaxSplits ra, gcCapUsd = raCapUsd ra
-        , gcBudget = raBudget ra, gcTiers = cTiers casc, gcControl = cControl casc }
+      gcfg = graphConfigFor ra casc
   mapM_ (logG . GraphAutoOff 0) offAtStart
   mapM_ (logG . GraphRunEvent) startEvents
   r <- runGraph gcfg genv original
@@ -1598,6 +1686,7 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
   case r of
     Left e -> finish [] [] "failed" Nothing >> hPutStrLn stderr ("(>_<) " <> T.unpack e) >> exitWith (ExitFailure 1)
     Right rep -> do
+      persistTasks rep
       -- the graph's goals are its roots; the goal rows are the flat search's
       let roots = length (gRoots (grGraph rep))
           outcome

@@ -33,6 +33,9 @@ import Fisher.Search.Report (graphEventJson, graphReportJson)
 import Fisher.Search.Scheduler
 import Fisher.Search.Scripted (accept, plan)
 import Fisher.Search.Verify (Outcome (..), goalTypes, verifyAttempt)
+import Fisher.Task.GraphBridge (projectGraphTable)
+import Fisher.Task.Table (TableRow (..), rtRows)
+import Fisher.Task.Types (TaskId (..))
 
 -- | 'keyLean' printing each checked name as Lean does for one with universe
 -- parameters: @\@A.l.{u_1} : type@.
@@ -401,6 +404,44 @@ runGraphSpec = describe "runGraph" $ do
     statusOf o "r1" `shouldBe` NFailed "nothing left to try"
     grStopped (oRep o) `shouldBe` Nothing
     count "stopped dollars" (tags o) `shouldBe` 0
+
+  it "23: gcStructuredBoard=True appends runtime-stamped proof_results table to worker/planner briefs while gcStructuredBoard=False keeps briefs unchanged" $ do
+    gcStructuredBoard defaultGraphConfig `shouldBe` False
+    let runs = [("r1", [bad]), ("l1", [(w "exact done") {rClock = 0.01}]), ("l2", [(w "exact done") {rClock = 0.03}])]
+        replies = [say Planner (plan [("l1", "P"), ("l2", "Q")] "theorem r1 : A" "exact combine l1 l2"), say Verifier accept]
+    oOff <- runG cfg oneRoot runs replies
+    oOn <- runG (cfg {gcStructuredBoard = True}) oneRoot runs replies
+
+    -- gcStructuredBoard=False keeps worker/planner briefs free of structured table and goldens byte-identical
+    map snd (oBriefs oOff) `shouldSatisfy` all (not . T.isInfixOf "# Table: proof_results")
+    [snd (last ms) | (Planner, ms) <- oAsks oOff] `shouldSatisfy` all (not . T.isInfixOf "# Table: proof_results")
+    map (encodeT . graphEventJson) (oEvents oOff) `shouldBe` goldenEvents2
+    encodeT (graphReportJson [] (oRep oOff)) `shouldBe` goldenReport2
+
+    -- gcStructuredBoard=True leaves events and report unchanged while appending proof_results table to worker & planner briefs
+    map (encodeT . graphEventJson) (oEvents oOn) `shouldBe` goldenEvents2
+    encodeT (graphReportJson [] (oRep oOn)) `shouldBe` goldenReport2
+    let briefOfOn g = fromMaybe "" (lookup g (oBriefs oOn))
+    briefOfOn "r1" `shouldSatisfy` T.isInfixOf "# Table: proof_results\n| row_id | goal | kind | status | attempts | dollars | blocked_by | note |"
+    briefOfOn "r1" `shouldSatisfy` T.isInfixOf "| N-1 | r1 | root | open | 0 |"
+    briefOfOn "l1" `shouldSatisfy` T.isInfixOf "# Table: proof_results"
+    briefOfOn "l1" `shouldSatisfy` T.isInfixOf "| N-1 | r1 | root | open | 1 |"
+    briefOfOn "l1" `shouldSatisfy` T.isInfixOf "| N-2 | l1 | lemma | open |"
+    briefOfOn "l2" `shouldSatisfy` T.isInfixOf "# Table: proof_results"
+
+    case [snd (last ms) | (Planner, ms) <- oAsks oOn] of
+      [plannerPrompt] -> do
+        plannerPrompt `shouldSatisfy` T.isInfixOf "# Table: proof_results"
+        plannerPrompt `shouldSatisfy` T.isInfixOf "| N-1 | r1 | root | open | 1 |"
+      other -> expectationFailure ("expected 1 planner prompt, got: " <> show (length other))
+
+    -- Verifier prompts do not receive the worker/planner structured board injection
+    [snd (last ms) | (Verifier, ms) <- oAsks oOn]
+      `shouldBe` [snd (last ms) | (Verifier, ms) <- oAsks oOff]
+
+    -- Projected proof_results rows carry the sealed "graph-runtime" stamp
+    let tbl = projectGraphTable (grGraph (oRep oOn)) (grAttempts (oRep oOn)) (grDollars (oRep oOn))
+    fmap trSource (Map.lookup (TaskId "N-1") (rtRows tbl)) `shouldBe` Just "graph-runtime"
 
 -- * The compute controller in graph mode
 
