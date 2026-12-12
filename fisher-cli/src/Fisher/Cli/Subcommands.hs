@@ -21,13 +21,14 @@ import System.IO (hFlush, stdout)
 import System.Process (callProcess)
 
 import Fisher.Cli.ConfigShow
+import Fisher.Cli.Drift (lookupEnvOrDotenv)
 import Fisher.Cli.Learn
 import Fisher.Cli.Lessons
 import Fisher.Cli.Runs
 import Fisher.Cli.Search (cascadeFor, defaultRunArgs, liveJudge, searchTiersConfig)
 import Fisher.Cli.Sessions
 import Fisher.Config (defaultConfig, loadConfigAt, saveConfigAt)
-import Fisher.EnvVars (getEnvValueAt)
+import Fisher.LLM.Http (tlsTransport)
 import Fisher.Paths (configPathIn, ensureFisherHome, envPathIn)
 import Fisher.Runlog (runlogPath)
 import Fisher.Shell.Data (upstreamReleaseDate, upstreamVersion)
@@ -51,7 +52,8 @@ sessionsCli cmd = do
 runsCli :: RunsCmd -> IO ()
 runsCli cmd = do
   home <- ensureFisherHome
-  runRuns (RunsEnv (runlogPath home) (storePath home) nowSeconds TIO.putStrLn) cmd
+  (cfg, _) <- loadConfigAt home
+  runRuns (RunsEnv (runlogPath home) (storePath home) home cfg nowSeconds TIO.putStrLn tlsTransport (lookupEnvOrDotenv home)) cmd
 
 -- | @fisher learn@ over the Fisher home's run log and policy files, for
 -- the working directory's project unless @--project@ names one.
@@ -60,7 +62,7 @@ learnCli cmd = do
   home <- ensureFisherHome
   (cfg, _) <- loadConfigAt home
   cwd <- getCurrentDirectory
-  runLearn (LearnEnv (runlogPath home) home cwd cfg nowSeconds TIO.putStrLn) cmd
+  runLearn (LearnEnv (runlogPath home) home cwd cfg nowSeconds TIO.putStrLn tlsTransport (lookupEnvOrDotenv home)) cmd
 
 -- | @fisher lessons@ over the Fisher home's run log and lessons files, for
 -- the working directory's project unless @--project@ names one. The judge
@@ -79,19 +81,13 @@ lessonsCli cmd = do
       , lsPut = TIO.putStrLn, lsJudge = judge }
     cmd
 
--- | Process environment first, then the Fisher home's .env (@get_env_value@).
-envValue :: FilePath -> T.Text -> IO (Maybe T.Text)
-envValue home k = lookupEnv (T.unpack k) >>= \case
-  Just v -> pure (Just (T.pack v))
-  Nothing -> getEnvValueAt home k
-
 configShowCli :: IO ()
 configShowCli = do
   home <- ensureFisherHome
   (cfg, _) <- loadConfigAt home
   st <- detectStyle
   exe <- getExecutablePath
-  ls <- showConfigLines (ShowEnv st cfg (configPathIn home) (envPathIn home) (takeDirectory exe) (envValue home))
+  ls <- showConfigLines (ShowEnv st cfg (configPathIn home) (envPathIn home) (takeDirectory exe) (lookupEnvOrDotenv home))
   mapM_ TIO.putStrLn ls
 
 configEditCli :: IO ()

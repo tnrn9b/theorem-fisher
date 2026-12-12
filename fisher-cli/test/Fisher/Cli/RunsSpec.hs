@@ -7,10 +7,12 @@ import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as BL
 import Data.IORef
 import Data.List (isPrefixOf)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import Options.Applicative (ParserResult (..), defaultPrefs, execParserPure, helper, info, renderFailure, (<**>))
 import System.Directory (canonicalizePath, createDirectoryIfMissing, doesFileExist)
 import System.FilePath (isAbsolute)
@@ -20,7 +22,15 @@ import Test.Hspec
 
 import Fisher.Cli.Runs
 import Fisher.Cli.Search (searchRunDir)
+import Fisher.LLM.Errors (LLMError (..))
+import Fisher.LLM.Http (HttpResp (..), Transport (..))
+import Fisher.LLM.Types (HttpReq (..))
+import Fisher.Learn.Bases (buildAndSaveBases)
 import Fisher.Learn.Stats (Cell (..), Knob (..), Level (..), cellAt, loadStats)
+import Fisher.LLM.Embed (BehaviorEncoder (..), EmbedConfig (..), defaultEmbedConfig)
+import Fisher.Py.Value (PyVal (..))
+import Fisher.Role (Role (..), roleName)
+import Fisher.Role.Contract (DriftWeights (..), defaultWeights)
 import Fisher.Runlog
 import Fisher.Search.Lean (Decl (..), declarations)
 import Fisher.Search.Shape (renderShape, shapeOf)
@@ -29,15 +39,43 @@ import Fisher.Store (appendMessage, createSession, createSessionFull, endSession
 fixtureDir :: FilePath
 fixtureDir = "test/fixtures/runs/h"
 
+noOpTransport :: Transport
+noOpTransport =
+  Transport
+    { tRequest = \_ _ -> pure (Left ConnectionError)
+    , tStream = \_ _ _ -> pure (Left ConnectionError)
+    }
+
+mockEmbedTransport :: (Text -> [Double]) -> IO Transport
+mockEmbedTransport vecFor = pure
+  Transport
+    { tRequest = \req _ -> do
+        let inputs = case hrBody req of
+              Just (PDict kvs) -> case lookup "input" kvs of
+                Just (PList xs) -> [s | PStr s <- xs]
+                _ -> []
+              _ -> []
+            items =
+              [ object ["index" .= idx, "embedding" .= vecFor txt]
+              | (idx, txt) <- zip [0 :: Int ..] inputs
+              ]
+            body = BL.toStrict (A.encode (object ["data" .= items]))
+        pure (Right (HttpResp 200 [("content-type", "application/json")] body))
+    , tStream = \_ _ _ -> pure (Left ConnectionError)
+    }
+
 -- | A run of the command over a run log and a store in a temporary
 -- directory: the parsed argv, then its output.
 runIn :: FilePath -> [String] -> IO Text
-runIn tmp argv = do
+runIn = runWithCfg (object []) (pure noOpTransport)
+
+runWithCfg :: Value -> IO Transport -> FilePath -> [String] -> IO Text
+runWithCfg cfg mkTr tmp argv = do
   cmd <- case execParserPure defaultPrefs (info runsParser mempty) argv of
     Success c -> pure c
     _ -> fail ("argv did not parse: " <> show argv)
   out <- newIORef ([] :: [Text])
-  runRuns (RunsEnv (tmp </> "runs.db") (tmp </> "state.db") (pure 1000000) (\t -> modifyIORef out (t :))) cmd
+  runRuns (RunsEnv (tmp </> "runs.db") (tmp </> "state.db") tmp cfg (pure 1000000) (\t -> modifyIORef out (t :)) mkTr (\_ -> pure Nothing)) cmd
   T.unlines . reverse <$> readIORef out
 
 newRun :: Text -> RunKind -> Maybe Text -> Maybe Text -> Double -> NewRun
@@ -285,5 +323,74 @@ spec = do
         forM_ ["list", "show", "export", "import", "import-sessions"] $ \c ->
           T.words (T.pack text) `shouldSatisfy` elem c
       _ -> expectationFailure "--help did not fail with the help text"
+
+  describe "show --drift" $ do
+    it "parses show ID --drift --no-embed" $ do
+      let parseOk argv = case execParserPure defaultPrefs (info runsParser mempty) argv of
+            Success c -> pure c
+            _ -> fail ("did not parse: " <> show argv)
+      parseOk ["show", "s1"] >>= (`shouldBe` RShow "s1" False False)
+      parseOk ["show", "s1", "--drift"] >>= (`shouldBe` RShow "s1" True False)
+      parseOk ["show", "s1", "--drift", "--no-embed"] >>= (`shouldBe` RShow "s1" True True)
+
+    it "prints per-turn drift trajectory, '-' for skipped D_out/D_leak, violations, and cumulative D_i(T)" $
+      withSystemTempDirectory "runs-drift" $ \tmp -> do
+        withLog tmp $ \rl -> do
+          startRun rl (newRun "s-drift" SearchRun Nothing (Just "fisher") 100)
+          event rl "s-drift" 2.0 "role_turn" $
+            object
+              [ "role" .= ("planner" :: Text)
+              , "job" .= ("plan" :: Text)
+              , "goal" .= ("g1" :: Text)
+              , "context" .= ("theorem g1 : True" :: Text)
+              , "history" .= ("" :: Text)
+              , "output" .= ("```blueprint\nSplit\n```\n```lean\nlemma l1 : True := by sorry\ntheorem g1 : True := by exact l1\n```" :: Text)
+              , "accepted" .= True
+              , "problem" .= Null
+              ]
+          event rl "s-drift" 5.0 "finished" (object ["attempt" .= (1 :: Int), "goal" .= ("g1" :: Text), "outcome" .= ("rejected: statement changed" :: Text)])
+          startRun rl (newRun "s-drift-1" SearchAttempt (Just "s-drift") (Just "fisher") 101)
+          event rl "s-drift-1" 0.0 "attempt" (object ["goal" .= ("g1" :: Text), "shape" .= ("prop" :: Text), "backend" .= ("fisher" :: Text)])
+          event rl "s-drift-1" 1.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("NOTE: changed statement" :: Text)])
+          endRun rl "s-drift-1" (RunEnd 105 (Just 1) "failed" (Just 0.1) Nothing Nothing Nothing)
+          endRun rl "s-drift" (RunEnd 110 (Just 1) "failed" (Just 0.1) Nothing Nothing Nothing)
+
+        out <- runIn tmp ["show", "s-drift", "--drift", "--no-embed"]
+        out `shouldSatisfy` T.isInfixOf "geom: skipped (--no-embed)"
+        out `shouldSatisfy` T.isInfixOf "cumulative D_i(T):"
+        out `shouldSatisfy` T.isInfixOf "D_sys(T)="
+        out `shouldSatisfy` T.isInfixOf "planner"
+        out `shouldSatisfy` T.isInfixOf "worker"
+        out `shouldSatisfy` T.isInfixOf "obl_keep_statement_unchanged"
+        let workerRow = head [l | l <- T.lines out, "worker" `elem` take 2 (T.words l)]
+        -- turn, role, E, D_out, D_leak -> D_out and D_leak must be '-' when GeomSkipped
+        T.words workerRow !! 3 `shouldBe` "-"
+        T.words workerRow !! 4 `shouldBe` "-"
+
+    it "prints full geometric D_out/D_leak when bases and embedding transport are configured" $
+      withSystemTempDirectory "runs-drift-full" $ \tmp -> do
+        let seedYaml = TE.encodeUtf8 $ T.unlines $
+              ["version: 1", "roles:"] <> concat
+                [ ["  " <> roleName r <> ":", "    description: \"" <> roleName r <> " role\"", "    demos:", "      - \"" <> roleName r <> " demo 1\""]
+                | r <- [minBound .. maxBound :: Role]
+                ]
+            vecFor txt =
+              let matched = [fromEnum r | r <- [minBound .. maxBound :: Role], roleName r `T.isInfixOf` T.toLower txt]
+                  idx = case matched of (i : _) -> i; [] -> 0
+               in [if i == idx then 1.0 else 0.0 | i <- [0 .. 7]]
+            ec = defaultEmbedConfig {ecUrl = "https://embed.test/v1/embeddings", ecModel = "test/bge"}
+            cfg = object ["fisher" .= object ["drift" .= object ["embedding" .= object ["url" .= ecUrl ec, "model" .= ecModel ec]]]]
+        tr <- mockEmbedTransport vecFor
+        Right _ <- buildAndSaveBases tmp (dwBasisRank defaultWeights) (dwLambda defaultWeights) (HttpEncoder ec tr Nothing (\_ -> pure Nothing)) seedYaml
+        withLog tmp $ \rl -> do
+          startRun rl (newRun "c-drift" ChatRun Nothing (Just "fisher") 100)
+          event rl "c-drift" 1.0 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("worker task completed" :: Text)])
+          endRun rl "c-drift" (RunEnd 102 (Just 0) "closed" Nothing Nothing Nothing Nothing)
+        out <- runWithCfg cfg (pure tr) tmp ["show", "c-drift", "--drift"]
+        out `shouldSatisfy` T.isInfixOf "geom: full"
+        out `shouldSatisfy` T.isInfixOf "cumulative D_i(T):"
+        let workerRow = head [l | l <- T.lines out, "worker" `elem` take 2 (T.words l)]
+        T.words workerRow !! 3 `shouldNotBe` "-"
+        T.words workerRow !! 4 `shouldNotBe` "-"
   where
     pad i = if i < 10 then "0" <> show i else show i
