@@ -27,10 +27,17 @@ spec :: Spec
 spec = do
   describe "Role" $ do
     it "roleName spells the run log's names" $ do
-      map roleName [minBound .. maxBound] `shouldBe` ["worker", "planner", "verifier", "judge"]
+      map roleName [minBound .. maxBound] `shouldBe` ["worker", "planner", "verifier", "judge", "coordinator", "helper", "retriever", "summarizer"]
       map roleName [Worker, Planner, Verifier, Judge] `shouldBe` ["worker", "planner", "verifier", "judge"]
       [roleVal (Proxy :: Proxy 'Worker), roleVal (Proxy :: Proxy 'Planner), roleVal (Proxy :: Proxy 'Verifier), roleVal (Proxy :: Proxy 'Judge)]
         `shouldBe` [Worker, Planner, Verifier, Judge]
+    it "roleName and parseRoleName round-trip all 8 roles" $ do
+      let allRoles = [minBound .. maxBound :: Role]
+      length allRoles `shouldBe` 8
+      map roleName (take 4 allRoles) `shouldBe` ["worker", "planner", "verifier", "judge"]
+      map roleName (drop 4 allRoles) `shouldBe` ["coordinator", "helper", "retriever", "summarizer"]
+      all (\r -> parseRoleName (roleName r) == Just r) allRoles `shouldBe` True
+      parseRoleName "unknown" `shouldBe` Nothing
 
   describe "parts" $ do
     it "parts follows joinBrief" $
@@ -83,3 +90,8 @@ spec = do
       partText (toPrompt (worker "by simp")) `shouldBe` "by simp"
       partText (toPrompt (said' "split on n" :: Said 'Planner)) `shouldBe` "split on n"
       saidText (worker "by simp") `shouldBe` "by simp"
+    it "Promptable works for Coordinator, Helper, Retriever, and Summarizer" $ do
+      partText (toPrompt (said' "x" :: Said 'Coordinator)) `shouldBe` "x"
+      partText (toPrompt (said' "x" :: Said 'Helper)) `shouldBe` "x"
+      partText (toPrompt (said' "x" :: Said 'Retriever)) `shouldBe` "x"
+      partText (toPrompt (said' "x" :: Said 'Summarizer)) `shouldBe` "x"

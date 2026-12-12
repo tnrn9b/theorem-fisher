@@ -9,6 +9,7 @@ module Fisher.Role
   ( -- * Roles
     Role (..)
   , roleName
+  , parseRoleName
   , KnownRole (..)
     -- * What a role said
   , Said
@@ -25,6 +26,8 @@ module Fisher.Role
   , oneLinePart
   , Prompt
   , Promptable (..)
+  , CanTask
+  , CanProposeIdea
     -- * Lesson candidates
   , Candidate
   , candidate
@@ -48,6 +51,23 @@ roleName = \case
   Planner -> "planner"
   Verifier -> "verifier"
   Judge -> "judge"
+  Coordinator -> "coordinator"
+  Helper -> "helper"
+  Retriever -> "retriever"
+  Summarizer -> "summarizer"
+
+-- | Exact inverse of 'roleName'.
+parseRoleName :: Text -> Maybe Role
+parseRoleName = \case
+  "worker" -> Just Worker
+  "planner" -> Just Planner
+  "verifier" -> Just Verifier
+  "judge" -> Just Judge
+  "coordinator" -> Just Coordinator
+  "helper" -> Just Helper
+  "retriever" -> Just Retriever
+  "summarizer" -> Just Summarizer
+  _ -> Nothing
 
 -- | The 'Role' value of a promoted role.
 class KnownRole (r :: Role) where
@@ -57,6 +77,10 @@ instance KnownRole 'Worker where roleVal _ = Worker
 instance KnownRole 'Planner where roleVal _ = Planner
 instance KnownRole 'Verifier where roleVal _ = Verifier
 instance KnownRole 'Judge where roleVal _ = Judge
+instance KnownRole 'Coordinator where roleVal _ = Coordinator
+instance KnownRole 'Helper where roleVal _ = Helper
+instance KnownRole 'Retriever where roleVal _ = Retriever
+instance KnownRole 'Summarizer where roleVal _ = Summarizer
 
 -- | A worker's reply as a backend returned it (the search's attempt
 -- results, which do not come from an agent call).
@@ -83,10 +107,46 @@ class Sealed (r :: Role)
 instance Sealed 'Worker
 instance Sealed 'Planner
 instance Sealed 'Verifier
+instance Sealed 'Coordinator
+instance Sealed 'Helper
+instance Sealed 'Retriever
+instance Sealed 'Summarizer
 
 instance Promptable 'Worker where toPrompt = PromptPart . saidText
 instance Promptable 'Planner where toPrompt = PromptPart . saidText
 instance Promptable 'Verifier where toPrompt = PromptPart . saidText
+instance Promptable 'Coordinator where toPrompt = PromptPart . saidText
+instance Promptable 'Helper where toPrompt = PromptPart . saidText
+instance Promptable 'Retriever where toPrompt = PromptPart . saidText
+instance Promptable 'Summarizer where toPrompt = PromptPart . saidText
+
+-- | The roles that may dispatch or manage sub-tasks. Sealed: its
+-- superclass 'SealedTask' is not exported, so an instance written outside
+-- this module (an orphan @CanTask 'Judge@) does not compile.
+class SealedTask r => CanTask (r :: Role)
+
+-- | The roles that may have a 'CanTask' instance; not exported.
+class SealedTask (r :: Role)
+
+instance SealedTask 'Coordinator
+
+instance CanTask 'Coordinator
+
+-- | The roles that may propose ideas or proof plans. Sealed: its
+-- superclass 'SealedIdea' is not exported, so an instance written outside
+-- this module does not compile.
+class SealedIdea r => CanProposeIdea (r :: Role)
+
+-- | The roles that may have a 'CanProposeIdea' instance; not exported.
+class SealedIdea (r :: Role)
+
+instance SealedIdea 'Coordinator
+instance SealedIdea 'Planner
+instance SealedIdea 'Worker
+
+instance CanProposeIdea 'Coordinator
+instance CanProposeIdea 'Planner
+instance CanProposeIdea 'Worker
 
 -- | Text that may become a lesson.
 newtype Candidate = Candidate Text deriving (Eq, Show)

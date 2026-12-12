@@ -38,7 +38,16 @@ import Data.Text (Text)
 
 -- | Who speaks in a run. The run log spells them with
 -- 'Fisher.Role.roleName'.
-data Role = Worker | Planner | Verifier | Judge deriving (Eq, Ord, Show, Enum, Bounded)
+data Role
+  = Worker
+  | Planner
+  | Verifier
+  | Judge
+  | Coordinator
+  | Helper
+  | Retriever
+  | Summarizer
+  deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | Text a model in role @r@ replied with.
 newtype Said (r :: Role) = Said {saidText :: Text} deriving (Eq, Show)

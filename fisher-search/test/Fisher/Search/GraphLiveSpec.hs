@@ -53,7 +53,7 @@ spec = describe "runGraph on a Lean project" $ do
                   "theorem t (a b : Nat) : a + b + 0 = b + a" "rw [l1, l2]"
               , 0 )
             Verifier -> Right (accept, 0)
-            Worker -> Left (AskFailed "no model")
+            _ -> Left (AskFailed "no model")
       orch <- realOrchestrator run (pure 0) (\_ -> pure ()) (\_ -> pure Nothing)
       let senv = SearchEnv orch (lakeLeanRun 600) (AxiomPolicy standardAxioms False) root "GraphProj.lean"
                    (\_ -> pure ()) Nothing Nothing

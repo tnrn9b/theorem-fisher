@@ -32,6 +32,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Numeric (showFFloat)
 
+import Fisher.Role (roleName)
 import Fisher.Search.Headless (nativeBackend)
 import Fisher.Search.Child
 import Fisher.Search.Controller (Stop (..), stopReasonText)
@@ -258,13 +259,6 @@ round2 x = fromIntegral (round (x * 100) :: Integer) / 100
 
 -- ---------------------------------------------------------- the lemma graph
 
-roleName :: Role -> Text
-roleName = \case
-  Worker -> "worker"
-  Planner -> "planner"
-  Verifier -> "verifier"
-  Judge -> "judge"
-
 nodeStatusName :: NodeStatus -> Text
 nodeStatusName = \case
   NOpen -> "open"
@@ -381,6 +375,7 @@ graphReportJson extra r =
         , "splits_total" .= IM.size (gSplits g)
         , "stopped" .= grStopped r
         , "dollars" .= object ([ K.fromText (roleName k) .= round4 (Map.findWithDefault 0 k dollars) | k <- [Worker, Planner, Verifier] ]
+                               <> [ K.fromText (roleName k) .= round4 v | (k, v) <- Map.toAscList dollars, k `notElem` [Worker, Planner, Verifier], v /= 0 ]
                                <> [ "total" .= round4 (sum (Map.elems dollars)) ])
         , "tree" .= map (treeJson g) (gRoots g)
         , "attempts" .= map (\a -> object (attemptPairs a <> controlAttempt (grControl r) a)) (grAttempts r)

@@ -79,9 +79,11 @@ class Sealed (r :: Role)
 
 instance Sealed 'Planner
 instance Sealed 'Verifier
+instance Sealed 'Helper
 
 instance CanCheck 'Planner
 instance CanCheck 'Verifier
+instance CanCheck 'Helper
 
 -- | A role's context from the run's 'Ask', its checker ('Nothing' for a
 -- role that does not check, the judge's always) and the run's spend and
