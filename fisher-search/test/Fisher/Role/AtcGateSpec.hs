@@ -2,6 +2,7 @@
 
 module Fisher.Role.AtcGateSpec (spec) where
 
+import Control.Exception (throwIO)
 import Data.Aeson (ToJSON (..), Value (..), object, (.=))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
@@ -78,6 +79,13 @@ failingEmbedTransport :: Transport
 failingEmbedTransport =
   Transport
     { tRequest = \_ _ -> pure (Right (HttpResp 500 [] "internal error"))
+    , tStream = \_ _ _ -> pure (Left ConnectionError)
+    }
+
+throwingEmbedTransport :: Transport
+throwingEmbedTransport =
+  Transport
+    { tRequest = \_ _ -> throwIO (userError "embed transport io boom")
     , tStream = \_ _ _ -> pure (Left ConnectionError)
     }
 
@@ -493,6 +501,63 @@ spec = describe "Fisher.Role.AtcGate" $ do
     evsErr <- readIORef eventsErr
     lookupKey "geom_mode" (snd (head evsErr)) `shouldBe` Just (String "embed_error")
     lookupKey "admitted" (snd (head evsErr)) `shouldBe` Just (String "original")
+
+  it "scoreCandidateTurn and atcAskGate catch synchronous embedBatch IOExceptions, degrade to geom_mode=embed_error, and still catch symbolic violations and regenerate" $ do
+    gate <- newRoleDriftGate defaultAtcGateConfig (httpEncoderFor throwingEmbedTransport) (Just basisOps) "full"
+    let initMsgs = [("user", "Verify sketch for goal_foo.")]
+
+    -- scoreCandidateTurn degrades cleanly instead of throwing IOException
+    (tdClean, mZClean) <- scoreCandidateTurn gate Verifier initMsgs verifierValidReply
+    mZClean `shouldSatisfy` isNothing
+    case tdGeom tdClean of
+      GeomSkipped reason -> reason `shouldSatisfy` T.isInfixOf "embed transport io boom"
+      other -> expectationFailure ("expected GeomSkipped on IOException, got " <> show other)
+    tdEnergy tdClean `approxEq` 0.0
+
+    (tdLeak, mZLeak) <- scoreCandidateTurn gate Verifier initMsgs verifierPlannerLeakReply
+    mZLeak `shouldSatisfy` isNothing
+    case tdGeom tdLeak of
+      GeomSkipped reason -> reason `shouldSatisfy` T.isInfixOf "embed transport io boom"
+      other -> expectationFailure ("expected GeomSkipped on IOException, got " <> show other)
+    tdEnergy tdLeak `shouldSatisfy` (> 0.35)
+
+    -- atcAskGate does not abort when embedBatch throws IOException; catches symbolic violation and regenerates
+    replies <- newIORef [Right (verifierPlannerLeakReply, 0.01), Right (verifierValidReply, 0.02)]
+    spent <- newIORef ([] :: [Double])
+    events <- newIORef ([] :: [(Text, Value)])
+    let rawAsk _ = atomicModifyIORef' replies (\case [] -> ([], Left (AskFailed "eof")); (x : xs) -> (xs, x))
+    res <-
+      atcAskGate
+        gate
+        Verifier
+        initMsgs
+        rawAsk
+        (\d -> modifyIORef' spent (<> [d]))
+        (\k v -> modifyIORef' events (<> [(k, v)]))
+    case res of
+      Right (chosen, totalDollars) -> do
+        chosen `shouldBe` verifierValidReply
+        totalDollars `approxEq` 0.03
+      Left err -> expectationFailure ("expected Right after embed IOException regeneration, got " <> show err)
+
+    readIORef spent `shouldReturn` [0.01, 0.02]
+    st <- readAtcGateStats gate
+    agsChecked st `shouldBe` 1
+    agsRegenerated st `shouldBe` 1
+    agsFallbacks st `shouldBe` 0
+    agsRegenDollars st `approxEq` 0.02
+
+    evs <- readIORef events
+    length evs `shouldBe` 1
+    let (evKind, evVal) = head evs
+    evKind `shouldBe` "atc_gate"
+    lookupKey "geom_mode" evVal `shouldBe` Just (String "embed_error")
+    lookupKey "regenerated" evVal `shouldBe` Just (Bool True)
+    lookupKey "admitted" evVal `shouldBe` Just (String "regenerated")
+    lookupKey "d_out" evVal `shouldBe` Just Null
+    lookupKey "d_leak" evVal `shouldBe` Just Null
+    lookupKey "post_d_out" evVal `shouldBe` Just Null
+    lookupKey "post_d_leak" evVal `shouldBe` Just Null
 
 isLeft :: Either a b -> Bool
 isLeft = either (const True) (const False)

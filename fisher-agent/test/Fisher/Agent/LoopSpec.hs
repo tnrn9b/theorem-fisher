@@ -206,6 +206,84 @@ spec = do
       cfgLeakedCallGuard defaultAgentConfig `shouldBe` False
       void (agentCachedPrompt ag)
 
+    it "cfgRepeatBreaker=True runs [read_file(A), write_file(A), read_file(A)] sequentially in a single multi-tool turn and resets mid-batch so the second read_file(A) executes" $ do
+      fileState <- newIORef ("v1" :: Text)
+      let multiToolTurn =
+            chatToolResp
+              [ ("m1", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")
+              , ("m2", "write_file", "{\"path\":\"A.lean\",\"content\":\"v2\"}")
+              , ("m3", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")
+              ]
+          finalResp = chatTextResp "Done."
+          toolFn name args = case name of
+            "write_file" -> do
+              writeIORef fileState "v2"
+              pure ("write_file:" <> dumpsAscii args)
+            "read_file" -> do
+              v <- readIORef fileState
+              pure ("read_file:" <> v)
+            _ -> pure (name <> ":" <> dumpsAscii args)
+      (res, invoked, doneEvs, _, _) <-
+        runHygieneCase
+          (\c -> c {cfgRepeatBreaker = True})
+          (\_ -> pure ())
+          [multiToolTurn, finalResp]
+          toolFn
+      case res of
+        RunDone r -> do
+          get "completed" r `shouldBe` Just (PBool True)
+          get "final_response" r `shouldBe` Just (PStr "Done.")
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      -- All 3 calls executed sequentially in exact order; m3 was NOT intercepted
+      map fst invoked `shouldBe` ["read_file", "write_file", "read_file"]
+      case doneEvs of
+        [("read_file", "m1", Right r1), ("write_file", "m2", Right r2), ("read_file", "m3", Right r3)] -> do
+          r1 `shouldBe` "read_file:v1"
+          T.isPrefixOf "write_file:" r2 `shouldBe` True
+          r3 `shouldBe` "read_file:v2"
+          T.isInfixOf "[Loop Hygiene:" r3 `shouldBe` False
+        other -> expectationFailure ("unexpected cbToolDone events: " <> show other)
+
+    it "cfgRepeatBreaker=True resets repeat breaker state between runConversation calls on the same Agent" $ do
+      let conv1 =
+            [ chatToolResp [("c1", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")]
+            , chatTextResp "Conv 1 done."
+            ]
+          conv2 =
+            [ chatToolResp [("c2", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")]
+            , chatToolResp [("c3", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")]
+            , chatTextResp "Conv 2 done."
+            ]
+      (runs, _) <-
+        runHygieneConversations
+          (\c -> c {cfgRepeatBreaker = True})
+          (\_ -> pure ())
+          [conv1, conv2]
+          (\name args -> pure (name <> ":" <> dumpsAscii args))
+      case runs of
+        [(res1, inv1, evs1, _), (res2, inv2, evs2, _)] -> do
+          case res1 of
+            RunDone r -> get "final_response" r `shouldBe` Just (PStr "Conv 1 done.")
+            other -> expectationFailure ("expected Conv 1 RunDone, got: " <> show other)
+          map fst inv1 `shouldBe` ["read_file"]
+          case evs1 of
+            [("read_file", "c1", Right r1)] -> T.isPrefixOf "read_file:" r1 `shouldBe` True
+            other -> expectationFailure ("unexpected Conv 1 events: " <> show other)
+
+          case res2 of
+            RunDone r -> get "final_response" r `shouldBe` Just (PStr "Conv 2 done.")
+            other -> expectationFailure ("expected Conv 2 RunDone, got: " <> show other)
+          -- c2 MUST actually run (breaker was reset on the second runConversation call),
+          -- while c3 (repeat within conversation 2) is intercepted.
+          map fst inv2 `shouldBe` ["read_file"]
+          case evs2 of
+            [("read_file", "c2", Right r2), ("read_file", "c3", Right r3)] -> do
+              T.isPrefixOf "read_file:" r2 `shouldBe` True
+              T.isInfixOf "[Loop Hygiene:" r2 `shouldBe` False
+              T.isInfixOf "[Loop Hygiene:" r3 `shouldBe` True
+            other -> expectationFailure ("unexpected Conv 2 events: " <> show other)
+        other -> expectationFailure ("expected 2 conversation runs, got " <> show (length other))
+
     it "cfgLeakedCallGuard=True rejects raw leaked tool-call JSON in non-CLM prose (at most twice) and accepts clean final reply, while cfgLeakedCallGuard=False leaves non-CLM unchanged" $ do
       let leaked1 = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"A.lean\"}}"
           leaked2 = "Let me call this:\n{\"tool\": \"read_file\", \"args\": {\"path\": \"A.lean\"}}"
@@ -565,7 +643,19 @@ runHygieneCase ::
   [PyVal] ->
   (Text -> PyVal -> IO Text) ->
   IO (AgentResult, [(Text, PyVal)], [(Text, Text, Either Text Text)], [HttpReq], Agent)
-runHygieneCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fisher-hygiene-loop" $ \tmp0 -> do
+runHygieneCase modCfg setupAgent responses toolFn = do
+  (runs, ag) <- runHygieneConversations modCfg setupAgent [responses] toolFn
+  case runs of
+    [(res, inv, evs, rs)] -> pure (res, inv, evs, rs, ag)
+    _ -> error "runHygieneCase: expected exactly one conversation result"
+
+runHygieneConversations ::
+  (AgentConfig -> AgentConfig) ->
+  (Agent -> IO ()) ->
+  [[PyVal]] ->
+  (Text -> PyVal -> IO Text) ->
+  IO ([(AgentResult, [(Text, PyVal)], [(Text, Text, Either Text Text)], [HttpReq])], Agent)
+runHygieneConversations modCfg setupAgent convBatches toolFn = withSystemTempDirectory "fisher-hygiene-loop" $ \tmp0 -> do
   tmp <- canonicalizePath tmp0
   let home = tmp </> "home"
       fisher = home </> ".fisher"
@@ -574,7 +664,7 @@ runHygieneCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fis
   createDirectoryIfMissing True work
   uuidN <- newIORef (0 :: Int)
   reqs <- newIORef []
-  queue <- newIORef responses
+  queue <- newIORef []
   invoked <- newIORef []
   doneEvs <- newIORef []
   let sys0 = testSys home [("HOME", T.pack home), ("FISHER_TIMEZONE", "UTC")] (\_ -> pure ())
@@ -653,8 +743,14 @@ runHygieneCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fis
             , cfgSessionId = Just "hygiene-test-session" }
   ag <- newAgent cfg env
   setupAgent ag
-  res <- runConversation ag (runInput "Solve the test task.")
-  inv <- readIORef invoked
-  evs <- readIORef doneEvs
-  rs <- readIORef reqs
-  pure (res, inv, evs, rs, ag)
+  runs <- forM convBatches $ \responses -> do
+    writeIORef queue responses
+    writeIORef invoked []
+    writeIORef doneEvs []
+    writeIORef reqs []
+    res <- runConversation ag (runInput "Solve the test task.")
+    inv <- readIORef invoked
+    evs <- readIORef doneEvs
+    rs <- readIORef reqs
+    pure (res, inv, evs, rs)
+  pure (runs, ag)

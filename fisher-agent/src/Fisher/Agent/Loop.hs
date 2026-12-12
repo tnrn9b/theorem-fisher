@@ -58,7 +58,7 @@ import Control.Exception (Exception, SomeException, bracket_, displayException, 
 import Control.Monad (forM, forM_, join, unless, void, when)
 import qualified Data.ByteString as BS
 import Data.IORef
-import Data.List (nub, sort, sortOn, tails)
+import Data.List (foldl', nub, sort, sortOn, tails)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -2386,7 +2386,7 @@ runConversation' ag ri = do
                       else case formatGuidanceRefresh sec body of
                         Nothing -> (seen, acc)
                         Just msg -> (M.insert sec body seen, msg : acc)
-              (seen1, revMsgs) = foldl step (seen0, []) items
+              (seen1, revMsgs) = foldl' step (seen0, []) items
           when (seen1 /= seen0) $ writeIORef (agGuidanceSeen ag) seen1
           pure (reverse revMsgs)
 
@@ -2616,8 +2616,8 @@ runConversation' ag ri = do
               result <- case decision of
                 BreakerIntercept synthRes -> do
                   reportToolDone tc name args taskId (Right synthRes)
-                  t1 <- now ag
-                  when (quiet ag) $
+                  when (quiet ag) $ do
+                    t1 <- now ag
                     say ag ("  " <> cuteToolMessage (envSkin env) name args (t1 - t0) (Just synthRes))
                   pure synthRes
                 BreakerAllow ->

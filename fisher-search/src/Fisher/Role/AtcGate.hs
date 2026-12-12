@@ -33,6 +33,7 @@ module Fisher.Role.AtcGate
   , withDriftGate
   ) where
 
+import Control.Exception (SomeAsyncException, SomeException, displayException, fromException, throwIO, try)
 import Data.Aeson (ToJSON (..), Value (..), object, (.=))
 import qualified Data.Aeson as A
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
@@ -47,9 +48,9 @@ import Numeric (showFFloat)
 import Text.Read (readMaybe)
 
 import Fisher.Config (getPath)
-import Fisher.LLM.Embed (BehaviorEncoder (..), embedBatch, formatBehaviorInput)
+import Fisher.LLM.Embed (BehaviorEncoder, embedBatch, formatBehaviorInput)
 import Fisher.Learn.Drift (TurnInput (..), classifySpeechActs, evalContractPreds)
-import Fisher.Role (Role (..), roleName)
+import Fisher.Role (Role, roleName)
 import Fisher.Role.Agent (AskGate, RoleCtx, withAskGate)
 import Fisher.Role.Contract
   ( ContractPred (..)
@@ -323,7 +324,12 @@ scoreCandidateTurn gate role msgs candidateText = do
     Nothing -> pure (GeomSkipped "no_bases", Nothing)
     Just (opsMap, ops) -> do
       let inp = formatBehaviorInput ctx hist candidateText
-      res <- embedBatch (rdgEncoder gate) [inp]
+      eRes <- try @SomeException (embedBatch (rdgEncoder gate) [inp])
+      res <- case eRes of
+        Left e -> case fromException @SomeAsyncException e of
+          Just _ -> throwIO e
+          Nothing -> pure (Left (T.take 300 (T.pack (displayException e))))
+        Right r -> pure r
       pure $ case res of
         Left err -> (GeomSkipped err, Nothing)
         Right Nothing -> (GeomSkipped "no_encoder", Nothing)
