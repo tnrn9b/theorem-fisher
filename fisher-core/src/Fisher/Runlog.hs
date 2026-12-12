@@ -5,9 +5,9 @@
 --
 -- Every string an event carries under a secret-named key (@api_key@,
 -- @Authorization@, @GLM_API_KEY@, ...) is masked, every string under
--- @args@, @result@, @text@, @error@, @preview@ or @lesson@ (and every string of data
--- that is not an object) is capped and then passes 'redactSensitiveText'
--- before the write, an @args@, @result@ or @text@ value is capped at 65536
+-- @args@, @result@, @text@, @error@, @preview@, @lesson@, @context@,
+-- @history@, @output@ or @problem@ (and every string of data that is not an object)
+-- is capped and then passes 'redactSensitiveText' before the write, an @args@, @result@ or @text@ value is capped at 65536
 -- characters as a whole, and the value of a secret-looking flag in a run's
 -- argv is masked, so no secret and no unbounded blob reaches the file
 -- ('scrubEventData').
@@ -812,7 +812,7 @@ missingTable empty act = do
 -- Scrubbing --------------------------------------------------------------
 
 redactKeys, capKeys :: [Text]
-redactKeys = ["args", "result", "text", "error", "preview", "lesson"]
+redactKeys = ["args", "result", "text", "error", "preview", "lesson", "context", "history", "output", "problem"]
 capKeys = ["args", "result", "text"]
 
 -- | The data of an event as it is written:
@@ -820,8 +820,8 @@ capKeys = ["args", "result", "text"]
 -- * every string under a secret-named key ('secretKey'), at any depth and
 --   whatever the key above it, becomes @***@ (@Bearer ***@ for a bearer
 --   value); numbers and booleans under it are kept;
--- * every string anywhere under an @args@, @result@, @text@, @error@, @lesson@ or
---   @preview@ key, and every string of data that is not an object (a bare
+-- * every string anywhere under an @args@, @result@, @text@, @error@, @lesson@,
+--   @preview@, @context@, @history@, @output@ or @problem@ key, and every string of data that is not an object (a bare
 --   string or array), is redacted ('redactSensitiveText');
 -- * an @args@, @result@ or @text@ value is capped as a whole: a string at
 --   65536 characters ('capChars'), any other value whose JSON text is

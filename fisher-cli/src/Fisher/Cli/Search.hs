@@ -185,6 +185,7 @@ module Fisher.Cli.Search
   , shapeOfKnown
   , searchLogSearchEvent
   , searchLogGraphEvent
+  , searchLogRoleEvent
   , searchLogInterrupted
   , keepChildEnd
   , finishSearchLog
@@ -250,7 +251,7 @@ import Fisher.Paths (fisherDirName, getFisherHome)
 import Fisher.Project (InitOptions (..), defaultInitOptions, initializeProject)
 import Fisher.Py.Value (PyVal (..), get)
 import Fisher.RLM.Types (Model, ModelError (..), Reply (..))
-import Fisher.Role (PromptPart, partText)
+import Fisher.Role (PromptPart, Role, partText)
 import Fisher.Search.Auto (AutoConfig (..), Lsp (..), defaultAutoConfig, gateTactics)
 import Fisher.Search.Check
 import Fisher.Search.Disprove (Disproof (..), SmtEnv (..))
@@ -1276,7 +1277,7 @@ runMain ra0 file0 = do
               autoStateJson (offAtStart <|> ("--single runs no automation" <$ raSingle ra)) ran during
                 <> either (const []) (maybe [] (\(_, w) -> ["auto_warmup_s" .= (fromIntegral (round (w * 10) :: Int) / 10 :: Double)])) started
       ( if raGraph ra
-          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) finish mineAfter smtOut
+          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) finish mineAfter smtOut
           else swarmMain ra file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter smtOut writeTape )
         `finally` mapM_ (lspClose . aeLsp) (seAuto env1)
     ) `onException` cancelled `finally` closeSearchLog slog
@@ -1539,9 +1540,9 @@ replayMainWith rio ra0 file0 tapePath = do
 -- provider, the graph and whiteboards saved after every job, its events
 -- beside the attempts'.
 graphMain :: RunArgs -> Cascade -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> SearchEnv -> Maybe T.Text
-          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> Finish -> IO A.Value
+          -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> (Role -> T.Text -> A.Value -> IO ()) -> Finish -> IO A.Value
           -> (T.Text -> (T.Text, [Pair])) -> IO ()
-graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog finish mineAfter smtOut = do
+graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent finish mineAfter smtOut = do
   home <- getHomeDirectory
   gh <- getFisherHome
   sys <- newSysIO home gh
@@ -1572,7 +1573,8 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
         , geOrch = \run -> realOrchestrator run (oNow orch0) (oLog orch0) priceJob
         , geAsk = \_ msgs -> askResult <$> model Nothing msgs
         , geLogG = logG
-        , geSave = saveG }
+        , geSave = saveG
+        , geRoleEvent = toRoleEvent }
       gcfg = GraphConfig
         { gcSlots = raSlots ra, gcMaxDepth = raMaxDepth ra, gcMaxSplits = raMaxSplits ra, gcCapUsd = raCapUsd ra
         , gcBudget = raBudget ra, gcTiers = cTiers casc, gcControl = cControl casc }
@@ -1931,6 +1933,12 @@ searchLogGraphEvent sl e = do
       stop <- Map.lookup i <$> readIORef (slStops sl)
       endAttemptAt sl ((plainRecord i "" "" o 0 t Nothing) {arStopped = stop})
     _ -> pure ()
+
+-- | A role's event (such as @"role_turn"@), written to the search's run.
+searchLogRoleEvent :: SearchLog -> Role -> T.Text -> A.Value -> IO ()
+searchLogRoleEvent sl _ kind v = do
+  now <- clockNow
+  searchLogged sl (\rl -> event rl (slParent sl) (now - slStartedAt sl) kind v)
 
 -- | On an interrupted search, every attempt started and not ended ends as
 -- cancelled, now.

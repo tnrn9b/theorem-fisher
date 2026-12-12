@@ -428,8 +428,16 @@ judgeOne env st rid aid av = case meJudge env of
             let limit = min (meJudgeTimeout env) left
             -- the judge's role context: no checker; its spend writer does
             -- nothing (the caps and the spend record count the 'Asked'
-            -- dollars, 'charge' below); it logs no events
-            let ctx = roleCtx @'Judge ask Nothing (\_ _ -> pure ()) (\_ _ _ -> pure ())
+            -- dollars, 'charge' below); its event writer logs role events
+            -- (such as @"role_turn"@) on the mined run (parent search or
+            -- standalone run).
+            let roleEv _ kind val =
+                  try @SomeException (event rl rid lastT kind val) >>= \case
+                    Right () -> pure ()
+                    Left e
+                      | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
+                      | otherwise -> meWarn env ("role_turn log: " <> T.take 300 (T.pack (displayException e)))
+                ctx = roleCtx @'Judge ask Nothing (\_ _ -> pure ()) roleEv
             timeout (round (limit * 1000000)) (runRole ctx (judgeAttempt av)) >>= \case
               Nothing -> do
                 charge judgeCostEstimate

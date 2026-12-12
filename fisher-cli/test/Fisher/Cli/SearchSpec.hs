@@ -41,7 +41,7 @@ import Fisher.Smt.Lake (importSmtLine, insertImportSmt)
 import System.Environment (lookupEnv, setEnv, unsetEnv)
 import System.FilePath (takeDirectory, (</>))
 import System.IO.Temp (withSystemTempDirectory)
-import Fisher.Search.GraphRun (AskError (..))
+import Fisher.Search.GraphRun (AskError (..), Role (..))
 import Fisher.Runlog (Capture (..), GoalRow (..), NewRun (..), RunEnd (..), RunKind (..), RunRow (..), getRun, listRuns, runEvents, runGoals, runlogPath, withRunlog)
 import Fisher.Runlog.Stream (StreamEvent (..))
 import Fisher.Search.Report (eventJson, eventLine)
@@ -591,6 +591,23 @@ runlogSpec = describe "the run log" $ do
       searchLogInterrupted sl
       finishSearchLog sl [] [] (RunEnd 1 Nothing "failed" Nothing Nothing Nothing Nothing)
       closeSearchLog sl
+
+  it "searchLogRoleEvent writes redacted role_turn events onto the search run" $
+    withSystemTempDirectory "fisher-search-role-log" $ \tmp -> do
+      let home = tmp </> "home"
+          parent = "search-role-1"
+      sl <- openSearchLog home tag (pure 100) (new home parent SearchRun Nothing)
+      searchLogRoleEvent sl Planner "role_turn"
+        (A.object ["role" A..= ("planner" :: Text), "job" A..= ("plan" :: Text), "output" A..= ("key sk-or-v1-1234567890abcdef1234" :: Text), "accepted" A..= True])
+      closeSearchLog sl
+      evs <- withRunlog (runlogPath home) (\rl -> runEvents rl parent)
+      case [d | (_, _, "role_turn", d) <- evs] of
+        [d] -> case KM.lookup "output" =<< case d of A.Object o -> Just o; _ -> Nothing of
+          Just (A.String out) -> do
+            out `shouldSatisfy` (not . T.isInfixOf "1234567890abcdef")
+            out `shouldSatisfy` T.isInfixOf "sk-or-"
+          other -> expectationFailure ("missing output: " <> show other)
+        other -> expectationFailure ("unexpected role_turn events: " <> show other)
 
 learnSpec :: Spec
 learnSpec = describe "the learned policy" $ do

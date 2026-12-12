@@ -277,6 +277,38 @@ spec = do
         void (mineRun env "s1" False)
         rows <- listLessons (meRunlog env) (Just (meProjectKey env)) []
         map lrAgreements rows `shouldBe` [1]
+    it "emits redacted role_turn event for Judge" $
+      withEnv $ \env0 _ -> do
+        calls <- newIORef 0
+        let secret = "sk-or-v1-1234567890abcdef1234"
+            v = verdictWith ("Pass key " <> secret <> " to `Foo.bar_baz`.") "Check key first. Then go."
+            askSeq _ _ = do
+              n <- atomicModifyIORef' calls (\c -> (c + 1, c + 1))
+              pure (Right (if n == 1 then ("bad json", 0.01) else (v, 0.01)))
+            env = env0 {meJudge = Just askSeq}
+        searchRun env "s1" 10 [residue]
+        r <- mineRun env "s1" False
+        mrJudged r `shouldBe` 1
+        es <- runEvents (meRunlog env) "s1"
+        let roleTurns = [d | (_, _, "role_turn", d) <- es]
+        length roleTurns `shouldBe` 2
+        case roleTurns of
+          [d1, d2] -> do
+            map (field "role") [d1, d2] `shouldBe` [Just (String "judge"), Just (String "judge")]
+            map (field "job") [d1, d2] `shouldBe` [Just (String "judge"), Just (String "judge")]
+            map (field "goal") [d1, d2] `shouldBe` [Just (String "g"), Just (String "g")]
+            map (field "accepted") [d1, d2] `shouldBe` [Just (Bool False), Just (Bool True)]
+            field "output" d1 `shouldBe` Just (String "bad json")
+            case field "problem" d1 of
+              Just (String p) -> p `shouldSatisfy` (not . T.null)
+              other -> expectationFailure ("missing problem string on refused reply: " <> show other)
+            field "problem" d2 `shouldBe` Just Null
+            case field "output" d2 of
+              Just (String out) -> do
+                out `shouldSatisfy` (not . T.isInfixOf "1234567890abcdef")
+                out `shouldSatisfy` T.isInfixOf "sk-or-"
+              other -> expectationFailure ("missing output string: " <> show other)
+          _ -> expectationFailure ("unexpected role_turn events: " <> show roleTurns)
     it "a verdict the sanitiser refuses makes no lesson, but the attempt counts as judged" $
       withEnv $ \env0 _ -> do
         calls <- newIORef 0
