@@ -156,6 +156,7 @@ data AgentConfig = AgentConfig
   , cfgLeakedCallGuard :: Bool
   , cfgSpillStore :: Bool
   , cfgSpillThreshold :: Int
+  , cfgToolCalling :: ToolCallingMode
   }
 
 defaultAgentConfig :: AgentConfig
@@ -168,7 +169,8 @@ defaultAgentConfig =
     , cfgSessionId = Nothing, cfgPlatform = Nothing, cfgPassSessionId = False, cfgSkipContextFiles = False
     , cfgSkipMemory = False, cfgFallback = Nothing, cfgLogPrefix = "", cfgLogPrefixChars = 100
     , cfgRepeatBreaker = False, cfgLeakedCallGuard = False
-    , cfgSpillStore = False, cfgSpillThreshold = 8000 }
+    , cfgSpillStore = False, cfgSpillThreshold = 8000
+    , cfgToolCalling = Monolithic }
 
 data Callbacks = Callbacks
   { cbThinking :: Maybe (Text -> IO ())
@@ -752,7 +754,8 @@ newAgent cfg env = do
         defaultSettings
           { sMode = mode, sBaseUrl = cfgBaseUrl cfg, sApiKey = key, sModel = cfgModel cfg, sProvider = cfgProvider cfg
           , sMaxTokens = cfgMaxTokens cfg, sReasoning = cfgReasoning cfg, sRouting = cfgRouting cfg, sSessionId = sid
-          , sTools = if null tools then Nothing else Just tools }
+          , sTools = if null tools then Nothing else Just tools
+          , sToolCalling = cfgToolCalling cfg }
   Agent cfg env
     <$> newIORef settings <*> newIORef False <*> pure tools <*> pure valid <*> newIORef caching
     <*> newIORef sid <*> pure start <*> pure (logsDir </> T.unpack ("session_" <> sid <> ".json"))

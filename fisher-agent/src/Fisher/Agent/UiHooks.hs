@@ -53,6 +53,8 @@ import Fisher.Agent.Loop (AgentResult (..), Callbacks (..))
 import Fisher.Agent.Session (SessionDB (..))
 import Fisher.Agent.Steps
 import Fisher.LLM.Http
+import Fisher.LLM.TwoStage (isStage1RequestBody)
+import Fisher.LLM.Types (HttpReq (..))
 import Fisher.Py.Value
 import Fisher.Runlog (RunEnd (..), Runlog, closeRunlog, endRun, event)
 import Fisher.Tools.FileOps (FileOps (..), expandPath)
@@ -202,28 +204,32 @@ logStep h task callId tool p = void . try @SomeException $ do
   uiEmit h "step" [("seq", A.toJSON (stSeq st)), ("path", jstr (T.pack path)), ("hash", jstr (stHash st))]
 
 -- | The transport with a @cost@ event for each model call that reports
--- usage.
+-- usage. Stage 1 two-stage routing calls (@next_action@) carry
+-- @"substage": true@ so turn pacing counts one logical turn while dollar
+-- and token totals stay exact.
 uiTransport :: UiHooks -> Transport -> Transport
 uiTransport h tr =
   Transport
     { tRequest = \hr to -> do
         r <- tRequest tr hr to
         case r of
-          Right resp -> report (rBody resp)
+          Right resp -> report (isStage1RequestBody (hrBody hr)) (rBody resp)
           Left _ -> pure ()
         pure r
     , tStream = \hr to k -> do
         acc <- newIORef []
         r <- tStream tr hr to $ \status hs reader ->
           k status hs (reader >>= \c -> modifyIORef acc (c :) >> pure c)
-        BS.concat . reverse <$> readIORef acc >>= report
+        BS.concat . reverse <$> readIORef acc >>= report (isStage1RequestBody (hrBody hr))
         pure r
     }
   where
-    report body = forM_ (usageOfBody body) $ \(dollars, i, o) -> do
+    report substage body = forM_ (usageOfBody body) $ \(dollars, i, o) -> do
       modifyIORef' (uhUsage h) $ \(Usage d calls priced ti to) ->
         Usage (d + fromMaybe 0 dollars) (calls + 1) (priced + maybe 0 (const 1) dollars) (ti + i) (to + o)
-      uiEmit h "cost" [("dollars", maybe A.Null A.toJSON dollars), ("input", A.toJSON i), ("output", A.toJSON o)]
+      let baseFields = [("dollars", maybe A.Null A.toJSON dollars), ("input", A.toJSON i), ("output", A.toJSON o)]
+          costFields = if substage then baseFields <> [("substage", A.Bool True)] else baseFields
+      uiEmit h "cost" costFields
 
 -- | The usage a response body reports (a JSON reply, or a stream's
 -- @data:@ lines): dollars (OpenRouter's @usage.cost@), input and output

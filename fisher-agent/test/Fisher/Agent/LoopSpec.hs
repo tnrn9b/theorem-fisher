@@ -9,14 +9,16 @@
 module Fisher.Agent.LoopSpec (spec, scenarioConfig, runCaseWith, DbFactory, hasInterrupts) where
 
 import Control.Monad (forM, forM_, void, when)
+import qualified Data.Aeson as A
 import qualified Data.ByteString as BS
 import Data.IORef
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromJust, fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Data.Time (LocalTime (..), TimeOfDay (..), fromGregorian)
+import Database.SQLite.Simple (Only (..), close, open, query)
 import Numeric (showHex)
 import System.Directory
 import System.FilePath
@@ -28,18 +30,21 @@ import Fisher.Agent.AuxSpec (testSys)
 import Fisher.Agent.Context.Clm (ClmConfig (..), ClmSetup (..), MirrorIO (..), defaultClmConfig)
 import Fisher.Agent.Display (defaultSkin)
 import Fisher.Agent.Hygiene (leakedToolCallNote)
+import Fisher.Agent.Ledger (openLedger)
 import Fisher.Agent.Loop
 import Fisher.Agent.Metadata
 import Fisher.Agent.Replay
 import Fisher.Agent.Session
 import Fisher.Agent.TestUtil
 import Fisher.Agent.Types (AuxError (..))
+import Fisher.Agent.UiHooks (newUiHooks, uiClose, uiEnd, uiTransport)
 import Fisher.LLM.Auth.PyYaml (loadConfigOrdered)
 import Fisher.LLM.Errors (LLMError (..))
 import Fisher.LLM.Http
 import Fisher.LLM.Sys
 import Fisher.LLM.Types
 import Fisher.Py.Value
+import Fisher.Runlog (Capture (..), NewRun (..), RunKind (..), RunRow (..), closeRunlog, getRun, openRunlog, startRun)
 import Fisher.Tools.Agent (AgentTools (..), newAgentTools)
 import Fisher.Agent.Tools.Memory (memoryToolDef)
 import Fisher.Agent.Tools.Todo (todoToolDef)
@@ -512,6 +517,139 @@ spec = do
       case clmRsMsg of
         [txtClmRs] -> T.isInfixOf "120: lemma clm_needle : True := trivial" txtClmRs `shouldBe` True
         other -> expectationFailure ("expected 1 CLM read_stored message, got: " <> show other)
+
+  describe "Two-stage tool calling wiring" $ do
+    it "defaults cfgToolCalling to Monolithic, omits tool_calling in configToPy on default, and round-trips TwoStage via configFromPy" $ do
+      cfgToolCalling defaultAgentConfig `shouldBe` Monolithic
+      let defPy = configToPy defaultAgentConfig
+      has "tool_calling" defPy `shouldBe` False
+      cfgToolCalling (configFromPy "sk-test" defPy) `shouldBe` Monolithic
+
+      let twoStageCfg = defaultAgentConfig {cfgToolCalling = TwoStage}
+          twoStagePy = configToPy twoStageCfg
+      get "tool_calling" twoStagePy `shouldBe` Just (PStr "two_stage")
+      cfgToolCalling (configFromPy "sk-test" twoStagePy) `shouldBe` TwoStage
+
+      let badPy = set "tool_calling" (PStr "bogus") defPy
+      cfgToolCalling (configFromPy "sk-test" badPy) `shouldBe` Monolithic
+
+    it "runs a full tool-call + final-answer turn through Loop.hs when cfgToolCalling = TwoStage" $ do
+      let stage1Read = chatTextRespWithUsage "{\"next\": \"read_file\"}" 10 5 0.001
+          stage2bArgs = chatTextRespWithUsage "{\"path\": \"A.lean\"}" 20 8 0.002
+          stage1Reply = chatTextRespWithUsage "{\"next\": \"reply\"}" 15 5 0.001
+          stage2aProse = chatTextRespWithUsage "A.lean defines theorem foo." 25 12 0.003
+          schemaNameOf hr =
+            case hrBody hr >>= get "response_format" >>= get "json_schema" >>= get "name" of
+              Just (PStr nm) -> Just nm
+              _ -> Nothing
+      (res, invoked, doneEvs, reqs, ag) <-
+        runHygieneCase
+          (\c -> c {cfgToolCalling = TwoStage})
+          (\_ -> pure ())
+          [stage1Read, stage2bArgs, stage1Reply, stage2aProse]
+          (\name args -> pure (name <> ":" <> dumpsAscii args))
+      case res of
+        RunDone r -> do
+          get "completed" r `shouldBe` Just (PBool True)
+          get "final_response" r `shouldBe` Just (PStr "A.lean defines theorem foo.")
+          get "api_calls" r `shouldBe` Just (PInt 2)
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      invoked `shouldBe` [("read_file", PDict [("path", PStr "A.lean")])]
+      length doneEvs `shouldBe` 1
+      map schemaNameOf reqs
+        `shouldBe` [Just "next_action", Just "tool_args_read_file", Just "next_action", Nothing]
+      (mCost, _, _) <- agentSessionCost ag
+      case mCost of
+        Just totalDollars -> abs (totalDollars - 0.007) `shouldSatisfy` (< 1e-9)
+        Nothing -> expectationFailure "expected summed session cost across two-stage turns"
+
+    it "tags Stage 1 next_action cost ledger rows with substage=true while leaving Stage 2 and monolithic cost rows unchanged" $
+      withSystemTempDirectory "fisher-uihooks-twostage" $ \tmp -> do
+        let dbPath = tmp </> "state.db"
+            stepsPath = tmp </> "steps.jsonl"
+            runsPath = tmp </> "runs.db"
+        lg <- openLedger dbPath "ts-session"
+        rl <- openRunlog runsPath >>= either (fail . T.unpack) pure
+        startRun rl
+          NewRun
+            { nrId = "run-ts-1"
+            , nrKind = ChatRun
+            , nrParent = Nothing
+            , nrProject = Nothing
+            , nrProver = Nothing
+            , nrBackend = Just "native"
+            , nrModel = Just "local/qwen3:8b"
+            , nrTier = Nothing
+            , nrWorkflow = Nothing
+            , nrArgv = []
+            , nrStartedAt = 100
+            , nrRawDir = Nothing
+            , nrCapture = Full
+            }
+        hooks <- newUiHooks (Just lg) stepsPath (\_ p -> pure (T.unpack p)) (Just (rl, "run-ts-1", 100))
+        let mkResp dollars inp outp =
+              HttpResp 200 [] $
+                TE.encodeUtf8 $
+                  dumpsAscii $
+                    PDict
+                      [ ( "usage"
+                        , PDict
+                            [ ("cost", PFloat dollars)
+                            , ("prompt_tokens", PInt inp)
+                            , ("completion_tokens", PInt outp) ] ) ]
+        respsRef <- newIORef [mkResp 0.01 100 10, mkResp 0.02 200 20, mkResp 0.03 300 30]
+        let baseTr =
+              Transport
+                { tRequest = \_ _ ->
+                    atomicModifyIORef' respsRef (\case (x : xs) -> (xs, Right x); [] -> ([], Left ConnectionError))
+                , tStream = \_ _ _ -> pure (Left ConnectionError)
+                }
+            tr = uiTransport hooks baseTr
+            stage1Body =
+              PDict
+                [ ("model", PStr "local/qwen3:8b")
+                , ( "response_format"
+                  , PDict
+                      [ ("type", PStr "json_schema")
+                      , ("json_schema", PDict [("name", PStr "next_action"), ("strict", PBool True), ("schema", PDict [])]) ] ) ]
+            stage2bBody =
+              PDict
+                [ ("model", PStr "local/qwen3:8b")
+                , ( "response_format"
+                  , PDict
+                      [ ("type", PStr "json_schema")
+                      , ("json_schema", PDict [("name", PStr "tool_args_read_file"), ("strict", PBool False), ("schema", PDict [])]) ] ) ]
+            monolithicBody = PDict [("model", PStr "local/qwen3:8b")]
+            mkReq body = HttpReq "POST" "http://127.0.0.1:8080/v1/chat/completions" [] (Just body) False
+        _ <- tRequest tr (mkReq stage1Body) chatTimeouts
+        _ <- tRequest tr (mkReq stage2bBody) chatTimeouts
+        _ <- tRequest tr (mkReq monolithicBody) chatTimeouts
+        uiEnd hooks "completed"
+        uiClose hooks
+
+        c <- open dbPath
+        rows <- query c "SELECT kind, data FROM ui_events WHERE session_id = ? AND kind = 'cost' ORDER BY seq" (Only ("ts-session" :: Text)) :: IO [(Text, Text)]
+        close c
+        let decoded = [fromJust (A.decodeStrict (TE.encodeUtf8 d)) | (_, d) <- rows]
+        decoded
+          `shouldBe`
+            [ A.object [("dollars", A.toJSON (0.01 :: Double)), ("input", A.toJSON (100 :: Int)), ("output", A.toJSON (10 :: Int)), ("substage", A.Bool True)]
+            , A.object [("dollars", A.toJSON (0.02 :: Double)), ("input", A.toJSON (200 :: Int)), ("output", A.toJSON (20 :: Int))]
+            , A.object [("dollars", A.toJSON (0.03 :: Double)), ("input", A.toJSON (300 :: Int)), ("output", A.toJSON (30 :: Int))]
+            ]
+
+        -- Runlog totals still include Stage 1 dollars and tokens
+        rl2 <- openRunlog runsPath >>= either (fail . T.unpack) pure
+        mRun <- getRun rl2 "run-ts-1"
+        closeRunlog rl2
+        case mRun of
+          Just rr -> do
+            case rrCostUsd rr of
+              Just d -> abs (d - 0.06) `shouldSatisfy` (< 1e-9)
+              Nothing -> expectationFailure "expected rrCostUsd to be Just 0.06"
+            rrInputTokens rr `shouldBe` Just 600
+            rrOutputTokens rr `shouldBe` Just 60
+          Nothing -> expectationFailure "expected run-ts-1 in runs.db"
   where
     memoryDb _ = do
       (db, mdb) <- memorySessionDB
@@ -744,6 +882,24 @@ chatTextResp content =
               [ ("index", PInt 0)
               , ("finish_reason", PStr "stop")
               , ("message", PDict [("role", PStr "assistant"), ("content", PStr content)]) ] ] ) ]
+
+chatTextRespWithUsage :: Text -> Integer -> Integer -> Double -> PyVal
+chatTextRespWithUsage content promptToks completionToks costUsd =
+  PDict
+    [ ("id", PStr "chatcmpl-test")
+    , ("object", PStr "chat.completion")
+    , ( "choices"
+      , PList
+          [ PDict
+              [ ("index", PInt 0)
+              , ("finish_reason", PStr "stop")
+              , ("message", PDict [("role", PStr "assistant"), ("content", PStr content)]) ] ] )
+    , ( "usage"
+      , PDict
+          [ ("prompt_tokens", PInt promptToks)
+          , ("completion_tokens", PInt completionToks)
+          , ("total_tokens", PInt (promptToks + completionToks))
+          , ("cost", PFloat costUsd) ] ) ]
 
 chatToolResp :: [(Text, Text, Text)] -> PyVal
 chatToolResp calls =

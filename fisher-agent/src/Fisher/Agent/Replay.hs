@@ -390,6 +390,7 @@ configToPy c =
       <> [("leaked_call_guard", PBool True) | cfgLeakedCallGuard c]
       <> [("spill_store", PBool True) | cfgSpillStore c]
       <> [("spill_threshold", PInt (fromIntegral (cfgSpillThreshold c))) | cfgSpillThreshold c /= 8000]
+      <> [("tool_calling", PStr (toolCallingModeName (cfgToolCalling c))) | cfgToolCalling c /= Monolithic]
 
 -- | The settings back, with the key the caller supplies (the log keeps
 -- only a masked one).
@@ -415,7 +416,8 @@ configFromPy key v =
     , cfgLogPrefix = t "log_prefix", cfgLogPrefixChars = fromIntegral (i "log_prefix_chars")
     , cfgRepeatBreaker = b "repeat_breaker", cfgLeakedCallGuard = b "leaked_call_guard"
     , cfgSpillStore = b "spill_store"
-    , cfgSpillThreshold = case get "spill_threshold" v of Just (PInt n) -> fromIntegral n; _ -> 8000 }
+    , cfgSpillThreshold = case get "spill_threshold" v of Just (PInt n) -> fromIntegral n; _ -> 8000
+    , cfgToolCalling = fromMaybe Monolithic (mt "tool_calling" >>= parseToolCallingMode) }
   where
     t k = maybe "" pyStrOf (get k v)
     mt k = case get k v of Just (PStr s) -> Just s; _ -> Nothing
