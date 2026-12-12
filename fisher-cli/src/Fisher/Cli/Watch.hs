@@ -39,7 +39,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.IORef
 import Data.List (foldl')
-import Data.Maybe (isJust, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -52,6 +52,8 @@ import System.Directory (canonicalizePath, makeAbsolute)
 import System.Timeout (timeout)
 
 import Fisher.LLM.Auth.Sha256 (sha256Hex)
+import Fisher.Learn.Drift (scoreLiveWorkerTurn)
+import Fisher.Learn.Mistakes (ToolCall (..))
 import Fisher.Search.Controller
 import Fisher.Search.Headless (nativeBackend)
 
@@ -107,11 +109,15 @@ data St = St
   , sLast :: Maybe Text
   , sTurns :: Int
   -- ^ the stream's turns counted so far
+  , sStreamLines :: Int
+  -- ^ the stream's parsed lines processed so far
   , sHash :: Maybe Text
   -- ^ the target's sha256 at the last poll of a stream
   , sUnread :: Maybe Text
   , sNoSession :: Int
   -- ^ polls that found no session for the tag
+  , sToolCalls :: [ToolCall]
+  -- ^ bounded recent worker tool calls for live RDE scoring (cleared on change)
   }
 
 watchChildWith :: WatchOpts -> StallRule -> Bool -> Source -> IO a -> IO (Either Watched (a, Watched))
@@ -119,7 +125,7 @@ watchChildWith opts rule early src0 child = do
   src <- case src0 of
     FromLedger db tag t -> FromLedger db tag <$> canonical t
     FromStream p b t -> FromStream p b <$> canonical t
-  st0 <- baseline src (St src emptyProgress 0 Nothing 0 False Nothing 0 Nothing Nothing 0)
+  st0 <- baseline src (St src emptyProgress 0 Nothing 0 False Nothing 0 0 Nothing Nothing 0 [])
   ref <- newIORef st0
   withAsync child $ \a ->
     let done s = \case
@@ -127,7 +133,7 @@ watchChildWith opts rule early src0 child = do
           Right x -> pure (Right (x, watched s))
         loop = do
           r <- timeout (max 1 (round (woInterval opts * 1000000))) (waitCatch a)
-          poll opts ref
+          poll opts rule ref
           s <- readIORef ref
           case r of
             Just res -> done s res
@@ -151,21 +157,75 @@ canonical p = do
 watched :: St -> Watched
 watched s = Watched Nothing (if sPriced s then Just (pgTotal (sProgress s)) else Nothing) (sLast s) (sUnread s)
 
--- | A stream's starting point: its turns so far and the target's hash.
+-- | A stream's starting point: its turns and line count so far, and the target's hash.
 baseline :: Source -> St -> IO St
 baseline src s = case src of
   FromLedger {} -> pure s
   FromStream path backend target -> do
     ls <- readLines path
     h <- hashFile target
-    pure s {sTurns = turnCount (streamSignals backend ls), sHash = h}
+    pure s {sTurns = turnCount (streamSignals backend ls), sStreamLines = length ls, sHash = h}
 
 turnCount :: [Signal] -> Int
 turnCount sigs = length [() | Turn <- sigs]
 
-poll :: WatchOpts -> IORef St -> IO ()
-poll opts ref = do
+isSpent :: Signal -> Bool
+isSpent = \case
+  Spent _ -> True
+  _ -> False
+
+maxRecentToolCalls :: Int
+maxRecentToolCalls = 32
+
+keepRecent :: [a] -> [a]
+keepRecent xs = drop (max 0 (length xs - maxRecentToolCalls)) xs
+
+stepLedgerRow :: FilePath -> (Progress, [ToolCall], Bool) -> (Int, Text, Value) -> (Progress, [ToolCall], Bool)
+stepLedgerRow target (p0, tcs0, spent0) row@(seqNo, kind, v) =
+  let sigs = ledgerSignals target [row]
+      p1 = foldl' feed p0 sigs
+      spent1 = spent0 || any isSpent sigs
+      tcs1 = if Changed `elem` sigs then [] else tcs0
+   in case kind of
+        "tool_start"
+          | Just nm <- str "name" v, not (T.null nm) ->
+              let tc = ToolCall seqNo nm (Just (fromMaybe Null (at "args" v))) Nothing
+                  tcs2 = keepRecent (tcs1 <> [tc])
+                  e = scoreLiveWorkerTurn "" tcs2
+               in (feed p1 (Drift e), tcs2, spent1)
+        "message"
+          | str "role" v == Just "assistant", Just txt <- str "text" v ->
+              let e = scoreLiveWorkerTurn txt tcs1
+               in (feed p1 (Drift e), tcs1, spent1)
+        _ -> (p1, tcs1, spent1)
+
+stepStreamLine :: Text -> (Progress, [ToolCall]) -> (Int, Value) -> (Progress, [ToolCall])
+stepStreamLine backend (p0, tcs0) (lineNo, v) =
+  let newCalls = streamToolCalls lineNo v
+      mTxt = streamLineText backend v
+      tcs1 = if null newCalls then tcs0 else keepRecent (tcs0 <> newCalls)
+   in if null newCalls && mTxt == Nothing
+        then (p0, tcs0)
+        else
+          let e = scoreLiveWorkerTurn (fromMaybe "" mTxt) tcs1
+           in (feed p0 (Drift e), tcs1)
+
+streamToolCalls :: Int -> Value -> [ToolCall]
+streamToolCalls lineNo v
+  | str "type" v == Just "assistant"
+  , Just (Array cs) <- at "message" v >>= at "content" =
+      [ ToolCall (lineNo * 1000 + idx) nm (Just (fromMaybe Null (at "input" c <|> at "args" c))) Nothing
+      | (idx, c) <- zip [0 :: Int ..] (V.toList cs)
+      , str "type" c == Just "tool_use"
+      , Just nm <- [str "name" c]
+      , not (T.null nm)
+      ]
+  | otherwise = []
+
+poll :: WatchOpts -> StallRule -> IORef St -> IO ()
+poll opts rule ref = do
   s <- readIORef ref
+  let liveDrift = isJust (srMaxRde rule)
   case sSource s of
     FromLedger db tag target -> do
       r <- try (readLedger db tag (woSince opts) (sSession s) (sSeq s))
@@ -176,7 +236,10 @@ poll opts ref = do
                 s' <- baseline fallback s {sSource = fallback}
                 -- with no session ever read, no turn was counted: the
                 -- stream's count from its start
-                writeIORef ref s' {sUnread = Just why, sTurns = if isJust (sSession s) then sTurns s' else 0}
+                writeIORef ref s'
+                  { sUnread = Just why
+                  , sTurns = if isJust (sSession s) then sTurns s' else 0
+                  , sStreamLines = if isJust (sSession s) then sStreamLines s' else 0 }
             | otherwise = writeIORef ref s {sFails = sFails s + 1, sNoSession = sNoSession s + 1}
       case r of
         Left e | isJust (fromException e :: Maybe SomeAsyncException) -> throwIO e
@@ -188,25 +251,41 @@ poll opts ref = do
           | otherwise -> writeIORef ref s {sFails = 0, sNoSession = sNoSession s + 1}
         Right (sid, rows0) -> do
           rows <- mapM canonicalStep rows0
-          let sigs = ledgerSignals target rows
+          let (prog', tcs', anySpent) =
+                if liveDrift
+                  then foldl' (stepLedgerRow target) (sProgress s, sToolCalls s, False) rows
+                  else
+                    let sigs = ledgerSignals target rows
+                     in (foldl' feed (sProgress s) sigs, sToolCalls s, any isSpent sigs)
           writeIORef ref s
-            { sProgress = foldl' feed (sProgress s) sigs
+            { sProgress = prog'
             , sSeq = maximum (sSeq s : [n | (n, _, _) <- rows])
             , sSession = sid
             , sFails = 0
-            , sPriced = sPriced s || not (null [() | Spent _ <- sigs])
-            , sLast = lastAssistant rows <|> sLast s }
+            , sPriced = sPriced s || anySpent
+            , sLast = lastAssistant rows <|> sLast s
+            , sToolCalls = tcs' }
     FromStream path backend target -> do
       ls <- readLines path
       h <- hashFile target
       let total = turnCount (streamSignals backend ls)
           new = max 0 (total - sTurns s)
-          sigs = replicate new Turn <> [Changed | h /= sHash s]
+          newLines = drop (sStreamLines s) ls
+          explicitDrifts = [Drift e | Drift e <- streamSignals backend newLines]
+          changed = h /= sHash s
+          p0 = foldl' feed (sProgress s) (replicate new Turn <> explicitDrifts)
+          (p1, tcs1) =
+            if liveDrift
+              then foldl' (stepStreamLine backend) (p0, sToolCalls s) (zip [sStreamLines s + 1 ..] newLines)
+              else (p0, sToolCalls s)
+          (p2, tcs2) = if changed then (feed p1 Changed, []) else (p1, tcs1)
       writeIORef ref s
-        { sProgress = foldl' feed (sProgress s) sigs
+        { sProgress = p2
         , sTurns = max total (sTurns s)
+        , sStreamLines = max (length ls) (sStreamLines s)
         , sHash = h
-        , sLast = streamLast backend ls <|> sLast s }
+        , sLast = streamLast backend ls <|> sLast s
+        , sToolCalls = tcs2 }
 
 -- | A @step@ row with its path canonical.
 canonicalStep :: (Int, Text, Value) -> IO (Int, Text, Value)
@@ -289,35 +368,44 @@ ledgerRun c tag since = do
 
 -- ---------------------------------------------------------------- streams
 
--- | Turns in a stream's lines (no file hashing here): claude-code, one per
--- distinct @message.id@ among @assistant@ lines; codex, one per
--- @item.completed@ whose item is an @agent_message@ or @reasoning@; the
--- native agent's stream, one per @assistant@ line.
+-- | Turns and drift signals in a stream's lines (no file hashing here):
+-- claude-code, one per distinct @message.id@ among @assistant@ lines; codex,
+-- one per @item.completed@ whose item is an @agent_message@ or @reasoning@;
+-- the native agent's stream, one per @assistant@ line plus 'Drift' from
+-- @"drift"@ / @"atc_gate"@ lines.
 streamSignals :: Text -> [Value] -> [Signal]
 streamSignals backend ls = case backend of
   "claude-code" -> go Set.empty [v | v <- ls, str "type" v == Just "assistant"]
   "codex" -> [Turn | v <- ls, str "type" v == Just "item.completed", (at "item" v >>= str "type") `elem` [Just "agent_message", Just "reasoning"]]
-  _ -> [Turn | v <- ls, str "type" v == Just "assistant"]
+  _ -> concatMap nativeSignal ls
   where
+    nativeSignal v = case str "type" v of
+      Just "assistant" -> [Turn]
+      Just k | k `elem` ["drift", "atc_gate"] -> [Drift e | Just e <- [extractDriftEnergy v]]
+      _ -> []
     go _ [] = []
     go seen (v : vs) = case at "message" v >>= str "id" of
       Just i | Set.member i seen -> go seen vs
              | otherwise -> Turn : go (Set.insert i seen) vs
       Nothing -> Turn : go seen vs
 
+-- | Extract assistant text from a single stream line, if present.
+streamLineText :: Text -> Value -> Maybe Text
+streamLineText backend v
+  | backend == "codex" = case at "item" v of
+      Just it | str "type" v == Just "item.completed", str "type" it == Just "agent_message" -> nonEmpty =<< str "text" it
+      _ -> Nothing
+  | str "type" v == Just "assistant" = case at "message" v >>= at "content" of
+      Just (Array cs) -> nonEmpty (T.intercalate "\n" [t | c <- V.toList cs, str "type" c == Just "text", Just t <- [str "text" c]])
+      Just (String t) -> nonEmpty t
+      _ -> Nothing
+  | otherwise = Nothing
+  where
+    nonEmpty t = if T.null (T.strip t) then Nothing else Just t
+
 -- | The last assistant text in a stream.
 streamLast :: Text -> [Value] -> Maybe Text
-streamLast backend ls = listToMaybe (reverse (mapMaybe text ls))
-  where
-    text v
-      | backend == "codex" = case at "item" v of
-          Just it | str "type" v == Just "item.completed", str "type" it == Just "agent_message" -> nonEmpty =<< str "text" it
-          _ -> Nothing
-      | str "type" v == Just "assistant" = case at "message" v >>= at "content" of
-          Just (Array cs) -> nonEmpty (T.intercalate "\n" [t | c <- V.toList cs, str "type" c == Just "text", Just t <- [str "text" c]])
-          _ -> Nothing
-      | otherwise = Nothing
-    nonEmpty t = if T.null (T.strip t) then Nothing else Just t
+streamLast backend ls = listToMaybe (reverse (mapMaybe (streamLineText backend) ls))
 
 -- | A finished attempt's model failure (not asked of a stopped one), from
 -- its stream's final @result@ line when it ended in an error: its @error@,

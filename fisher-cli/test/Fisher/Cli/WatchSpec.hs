@@ -92,15 +92,22 @@ spec = do
             , "{\"type\":\"item.started\",\"item\":{\"type\":\"agent_message\"}}"
             , "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"hm\"}}" ]
       streamSignals "codex" ls `shouldBe` [Turn, Turn]
-    it "native: each model call (a cost row) is a turn" $
+    it "native: each model call (a cost row) is a turn, and drift/atc_gate lines emit Drift" $ do
       streamSignals "fisher" (linesOf ["{\"type\":\"assistant\",\"message\":{}}", "{\"type\":\"assistant\",\"message\":{}}", "{\"type\":\"result\"}"])
         `shouldBe` [Turn, Turn]
+      streamSignals "fisher" (linesOf
+        [ "{\"type\":\"drift\",\"rde\":0.62}"
+        , "{\"type\":\"atc_gate\",\"post_E\":null,\"pre_E\":0.8}"
+        , "{\"type\":\"atc_gate\",\"post_E\":0.25,\"pre_E\":0.9}"
+        , "{\"type\":\"drift\",\"rde\":null}"
+        ])
+        `shouldBe` [Drift 0.62, Drift 0.8, Drift 0.25]
 
   describe "watchChild on the ledger" $ do
     it "stops a child that talks six turns without a step, within 12 s" $ withLedger $ \dir db c -> do
       let target = dir </> "ws" </> "F.lean"
       mapM_ (const (assistant c)) [1 :: Int .. 6]
-      r <- timeout (12 * 1000000) (watchChild (StallRule 3 Nothing) True (FromLedger db "t1" target) (threadDelay (60 * 1000000)))
+      r <- timeout (12 * 1000000) (watchChild (StallRule 3 Nothing Nothing) True (FromLedger db "t1" target) (threadDelay (60 * 1000000)))
       case r of
         Nothing -> expectationFailure "no verdict within 12 s"
         Just res -> fmap (\s -> (stReason s, stTurns s)) (stopOf res) `shouldBe` Just (StallTurns, 6)
@@ -117,22 +124,22 @@ spec = do
             twoThenStep
             threadDelay 2000000
             pure (7 :: Int)
-      r <- watchChild (StallRule 3 Nothing) True (FromLedger db "t1" target) child
+      r <- watchChild (StallRule 3 Nothing Nothing) True (FromLedger db "t1" target) child
       either (const Nothing) (Just . fst) r `shouldBe` Just 7
     it "a step on another file is no change" $ withLedger $ \dir db c -> do
       let target = dir </> "ws" </> "F.lean"
       assistant c >> assistant c >> stepOn c (dir </> "ws" </> "Other.lean") >> mapM_ (const (assistant c)) [1 :: Int .. 4]
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing) True (FromLedger db "t1" target) (threadDelay (20 * 1000000))
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing Nothing) True (FromLedger db "t1" target) (threadDelay (20 * 1000000))
       fmap stTurns (stopOf r) `shouldBe` Just 6
     it "with early stop off it never stops, and still prices the attempt" $ withLedger $ \dir db c -> do
       let target = dir </> "ws" </> "F.lean"
       mapM_ (const (assistant c)) [1 :: Int .. 5]
       costRow c (Just 0.5)
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing) False (FromLedger db "t1" target) (threadDelay 1000000)
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing Nothing) False (FromLedger db "t1" target) (threadDelay 1000000)
       fmap (wDollars . snd) (either (const Nothing) Just r) `shouldBe` Just (Just 0.5)
     it "wDollars sums the cost rows; a cost without dollars adds nothing" $ withLedger $ \dir db c -> do
       costRow c (Just 0.25) >> assistant c >> costRow c Nothing >> costRow c (Just 0.5)
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 8 (Just 1.5)) True (FromLedger db "t1" (dir </> "F.lean")) (threadDelay 1000000)
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 8 (Just 1.5) Nothing) True (FromLedger db "t1" (dir </> "F.lean")) (threadDelay 1000000)
       case r of
         Right (_, w) -> do
           wDollars w `shouldBe` Just 0.75
@@ -140,12 +147,12 @@ spec = do
         Left w -> expectationFailure ("stopped: " <> show (wStop w))
     it "no cost rows with a number is no dollars" $ withLedger $ \dir db c -> do
       costRow c Nothing >> assistant c
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 8 Nothing) True (FromLedger db "t1" (dir </> "F.lean")) (threadDelay 600000)
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 8 Nothing Nothing) True (FromLedger db "t1" (dir </> "F.lean")) (threadDelay 600000)
       fmap (wDollars . snd) (either (const Nothing) Just r) `shouldBe` Just Nothing
     it "a tag not in ui_runs yet is no rows, not an error, for the first three polls" $ withLedger $ \dir db _ -> do
       unread <- newIORef (0 :: Int)
       r <- watchChildWith defaultWatchOpts {woInterval = 0.2, woUnread = \_ -> modifyIORef' unread (+ 1)}
-             (StallRule 3 Nothing) True (FromLedger db "not-yet" (dir </> "F.lean")) (threadDelay 500000)
+             (StallRule 3 Nothing Nothing) True (FromLedger db "not-yet" (dir </> "F.lean")) (threadDelay 500000)
       either (const Nothing) (Just . wUnread . snd) r `shouldBe` Just Nothing
       readIORef unread `shouldReturn` 0
     it "a session that never appears: the sixth poll goes to the stream, whose turns stop the child" $ withLedger $ \dir db _ -> do
@@ -157,7 +164,7 @@ spec = do
       t0 <- getCurrentTime
       r <- timeout (10 * 1000000) $
              watchChildWith defaultWatchOpts {woInterval = 0.2, woUnread = \t -> modifyIORef' unread (t :), woStream = Just stream}
-               (StallRule 3 Nothing) True (FromLedger db "never" (dir </> "F.lean")) child
+               (StallRule 3 Nothing Nothing) True (FromLedger db "never" (dir </> "F.lean")) child
       t1 <- getCurrentTime
       fmap (fmap stTurns . stopOf) r `shouldBe` Just (Just 6)
       ws <- readIORef unread
@@ -171,13 +178,13 @@ spec = do
       mapM_ (const (assistant c)) [1 :: Int, 2, 3]
       costRow c (Just 0.5)
       now <- realToFrac <$> getPOSIXTime
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.2, woSince = now} (StallRule 3 Nothing) True (FromLedger db "t1" (dir </> "F.lean")) (threadDelay 500000)
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.2, woSince = now} (StallRule 3 Nothing Nothing) True (FromLedger db "t1" (dir </> "F.lean")) (threadDelay 500000)
       fmap (wDollars . snd) (either (const Nothing) Just r) `shouldBe` Just Nothing
     it "a ui_runs row started at or after the attempt's start is read" $ withLedger $ \dir db c -> do
       now <- realToFrac <$> getPOSIXTime
       execute c "INSERT INTO ui_runs (tag, session_id, pid, started) VALUES (?, ?, ?, ?)" ("t2" :: Text, "s1" :: Text, 3 :: Int, now + 0.01 :: Double)
       mapM_ (const (assistant c)) [1 :: Int .. 6]
-      r <- timeout (5 * 1000000) (watchChildWith defaultWatchOpts {woInterval = 0.2, woSince = now} (StallRule 3 Nothing) True (FromLedger db "t2" (dir </> "F.lean")) (threadDelay (20 * 1000000)))
+      r <- timeout (5 * 1000000) (watchChildWith defaultWatchOpts {woInterval = 0.2, woSince = now} (StallRule 3 Nothing Nothing) True (FromLedger db "t2" (dir </> "F.lean")) (threadDelay (20 * 1000000)))
       fmap (fmap stTurns . stopOf) r `shouldBe` Just (Just 6)
     it "a database locked by a write transaction during one poll: no stop, no crash" $ withLedger $ \dir db c -> do
       let target = dir </> "ws" </> "F.lean"
@@ -210,7 +217,7 @@ spec = do
         close rc
         pure n)
       either (const True) (const False) probe `shouldBe` True
-      r <- watchChild (StallRule 3 Nothing) True (FromLedger db "t1" target) (threadDelay 10000000)
+      r <- watchChild (StallRule 3 Nothing Nothing) True (FromLedger db "t1" target) (threadDelay 10000000)
       takeMVar locked `shouldReturn` Nothing
       takeMVar released
       case r of
@@ -227,7 +234,7 @@ spec = do
             BS.appendFile stream (BC.unlines (replicate 6 "{\"type\":\"assistant\",\"message\":{\"content\":[]}}"))
             threadDelay (20 * 1000000)
       r <- watchChildWith defaultWatchOpts {woInterval = 0.2, woUnread = \t -> modifyIORef' unread (t :), woStream = Just stream}
-             (StallRule 3 Nothing) True (FromLedger db "t1" (dir </> "F.lean")) child
+             (StallRule 3 Nothing Nothing) True (FromLedger db "t1" (dir </> "F.lean")) child
       length <$> readIORef unread `shouldReturn` 1
       fmap stTurns (stopOf r) `shouldBe` Just 6
 
@@ -237,7 +244,7 @@ spec = do
       createDirectoryLink (dir </> "real") (dir </> "link")
       let twoThenStep p = assistant c >> assistant c >> stepOn c p
           child p = twoThenStep p >> twoThenStep p >> threadDelay 1000000 >> twoThenStep p >> threadDelay 600000
-          watch target p = watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing) True (FromLedger db "t1" target) (child p)
+          watch target p = watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing Nothing) True (FromLedger db "t1" target) (child p)
       -- the agent records the link, the target is the real path
       r1 <- watch (dir </> "real" </> "F.lean") (dir </> "link" </> "F.lean")
       either (const False) (const True) r1 `shouldBe` True
@@ -259,9 +266,46 @@ spec = do
         _ <- query_ c "SELECT COUNT(*) FROM ui_runs" :: IO [Only Int]
         pure ()
       takeMVar locked
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing) True (FromLedger db "t1" (dir </> "F.lean"))
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.3} (StallRule 3 Nothing Nothing) True (FromLedger db "t1" (dir </> "F.lean"))
              (threadDelay 600000 >> pure (5 :: Int))
       either (const Nothing) (Just . fst) r `shouldBe` Just 5
+
+    it "stops with StallDrift on explicit atc_gate row with null post_E and pre_E >= srMaxRde" $ withLedger $ \dir db c -> do
+      let target = dir </> "ws" </> "F.lean"
+      emitRow c "atc_gate" (object ["post_E" .= A.Null, "pre_E" .= (0.8 :: Double)])
+      r <- timeout (5 * 1000000) (watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 8 Nothing (Just 0.5)) True (FromLedger db "t1" target) (threadDelay (20 * 1000000)))
+      fmap (fmap stReason . stopOf) r `shouldBe` Just (Just StallDrift)
+
+    it "stops with StallDrift on live scoreLiveWorkerTurn (3x repeated identical tool_start calls, no explicit drift row)" $ withLedger $ \dir db c -> do
+      let target = dir </> "ws" </> "F.lean"
+          dupCall = emitRow c "tool_start" (object ["name" .= ("read_file" :: Text), "args" .= object ["path" .= ("F.lean" :: Text)]])
+      dupCall >> dupCall >> dupCall
+      r <- timeout (5 * 1000000) (watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 8 Nothing (Just 0.5)) True (FromLedger db "t1" target) (threadDelay (20 * 1000000)))
+      fmap (fmap stReason . stopOf) r `shouldBe` Just (Just StallDrift)
+
+    it "clears live tool-call drift history when target receives a step" $ withLedger $ \dir db c -> do
+      let target = dir </> "ws" </> "F.lean"
+          dupCall = emitRow c "tool_start" (object ["name" .= ("read_file" :: Text), "args" .= object ["path" .= ("F.lean" :: Text)]])
+      dupCall >> dupCall >> stepOn c target >> dupCall
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 8 Nothing (Just 0.5)) True (FromLedger db "t1" target) (threadDelay 600000 >> pure (9 :: Int))
+      either (const Nothing) (Just . fst) r `shouldBe` Just 9
+
+    it "ignores drift rows and repeated calls when srMaxRde is Nothing; substage cost rows price wDollars without counting turns" $ withLedger $ \dir db c -> do
+      let target = dir </> "ws" </> "F.lean"
+          dupCall = emitRow c "tool_start" (object ["name" .= ("read_file" :: Text), "args" .= object ["path" .= ("F.lean" :: Text)]])
+      -- Explicit drift + 3x repeated calls should not stop when srMaxRde = Nothing.
+      emitRow c "atc_gate" (object ["post_E" .= A.Null, "pre_E" .= (0.95 :: Double)])
+      dupCall >> dupCall >> dupCall
+      -- Four substage cost rows + one regular cost row: only 1 logical turn (below 2*2=4), total spend = 0.75.
+      forM_ [1 :: Int .. 4] $ \_ ->
+        emitRow c "cost" (object ["dollars" .= (0.125 :: Double), "input" .= (10 :: Int), "output" .= (5 :: Int), "substage" .= True])
+      costRow c (Just 0.25)
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 2 Nothing Nothing) True (FromLedger db "t1" target) (threadDelay 600000 >> pure (11 :: Int))
+      case r of
+        Right (v, w) -> do
+          v `shouldBe` 11
+          wDollars w `shouldBe` Just 0.75
+        Left w -> expectationFailure ("unexpected stop: " <> show (wStop w))
 
   describe "ledgerDollars" $ do
     it "sums the tag's cost rows; no session, an older session or no number is none" $ withLedger $ \_ db c -> do
@@ -282,7 +326,7 @@ spec = do
       -- a large stream, so most of each poll is spent reading it
       BS.writeFile stream (BS.replicate (8 * 1024 * 1024) 120)
       childGone <- newEmptyMVar
-      a <- async (watchChildWith defaultWatchOpts {woInterval = 0.01} (StallRule 1000000 Nothing) True (FromStream stream "claude-code" target)
+      a <- async (watchChildWith defaultWatchOpts {woInterval = 0.01} (StallRule 1000000 Nothing Nothing) True (FromStream stream "claude-code" target)
                     (threadDelay (60 * 1000000) `finally` putMVar childGone ()))
       threadDelay 500000
       t0 <- getCurrentTime
@@ -300,7 +344,7 @@ spec = do
               BS.appendFile stream ("{\"type\":\"assistant\",\"message\":{\"id\":\"" <> i <> "\",\"content\":[{\"type\":\"text\",\"text\":\"look " <> i <> "\"}]}}\n")
               threadDelay 100000
             threadDelay (20 * 1000000)
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 3 Nothing) True (FromStream stream "claude-code" target) child
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 3 Nothing Nothing) True (FromStream stream "claude-code" target) child
       fmap stTurns (stopOf r) `shouldBe` Just 6
       either wLast (const Nothing) r `shouldBe` Just "look m6"
     it "claude-code: an edit to the target between polls resets the turns" $ withSystemTempDirectory "watch" $ \dir -> do
@@ -316,8 +360,31 @@ spec = do
             msg "m3" >> msg "m4"
             threadDelay 500000
             pure ()
-      r <- watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 3 Nothing) True (FromStream stream "claude-code" target) child
+      r <- watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 3 Nothing Nothing) True (FromStream stream "claude-code" target) child
       either (const False) (const True) r `shouldBe` True
+
+    it "native stream: stops with StallDrift on explicit drift event >= srMaxRde" $ withSystemTempDirectory "watch" $ \dir -> do
+      let stream = dir </> "stream.jsonl"
+          target = dir </> "F.lean"
+      BS.writeFile target "theorem t : True := sorry\n"
+      BS.writeFile stream ""
+      let child = do
+            BS.appendFile stream "{\"type\":\"drift\",\"rde\":0.72}\n"
+            threadDelay (20 * 1000000)
+      r <- timeout (5 * 1000000) (watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 8 Nothing (Just 0.5)) True (FromStream stream "fisher" target) child)
+      fmap (fmap stReason . stopOf) r `shouldBe` Just (Just StallDrift)
+
+    it "native stream: stops with StallDrift on live 3x repeated tool_use blocks" $ withSystemTempDirectory "watch" $ \dir -> do
+      let stream = dir </> "stream.jsonl"
+          target = dir </> "F.lean"
+      BS.writeFile target "theorem t : True := sorry\n"
+      BS.writeFile stream ""
+      let toolLine = "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"read_file\",\"input\":{\"path\":\"F.lean\"}}]}}\n"
+          child = do
+            BS.appendFile stream (toolLine <> toolLine <> toolLine)
+            threadDelay (20 * 1000000)
+      r <- timeout (5 * 1000000) (watchChildWith defaultWatchOpts {woInterval = 0.2} (StallRule 8 Nothing (Just 0.5)) True (FromStream stream "fisher" target) child)
+      fmap (fmap stReason . stopOf) r `shouldBe` Just (Just StallDrift)
 
   describe "failureOf" $ do
     let files dir out err = BS.writeFile (dir </> "stream.jsonl") out >> BS.writeFile (dir </> "stderr.txt") err

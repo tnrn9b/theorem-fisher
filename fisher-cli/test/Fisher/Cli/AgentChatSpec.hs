@@ -19,7 +19,7 @@ import Fisher.Cli.AgentChat
 import Fisher.LLM.Errors (LLMError (..))
 import Fisher.LLM.Http (HttpResp (..), Runtime (..), Transport (..))
 import Fisher.LLM.Sys (HttpFail (..), Sys (..))
-import Fisher.LLM.Types (HttpReq (..))
+import Fisher.LLM.Types (HttpReq (..), ToolCallingMode (..))
 import Fisher.Py.Value (PyVal (..), dumpsAscii, get, loads, pyStrOf)
 
 cfgWith :: PyVal -> PyVal
@@ -355,3 +355,144 @@ spec = describe "Fisher.Cli.AgentChat" $ do
           toolContents = [pyStrOf c | m <- thirdMsgs, get "role" m == Just (PStr "tool"), Just c <- [get "content" m]]
       any (T.isInfixOf "stored:call_big_1") toolContents `shouldBe` True
       any (T.isInfixOf "TARGET_LEMMA_PROOF") toolContents `shouldBe` True
+
+  it "parseQueryArgs parses --tool-calling and resolveToolCalling honors exact 6-level precedence" $ do
+    -- Default ChatOptions keeps coToolCalling = Nothing.
+    coToolCalling defaultChatOptions `shouldBe` Nothing
+
+    -- parseQueryArgs accepts monolithic / two_stage (and variants), rejects invalid values.
+    fmap (coToolCalling . qaOpts) (parseQueryArgs ["-q", "hello"]) `shouldBe` Right Nothing
+    fmap (coToolCalling . qaOpts) (parseQueryArgs ["--tool-calling", "two_stage", "-q", "hello"]) `shouldBe` Right (Just TwoStage)
+    fmap (coToolCalling . qaOpts) (parseQueryArgs ["--tool-calling", "monolithic", "-q", "hello"]) `shouldBe` Right (Just Monolithic)
+    fmap (coToolCalling . qaOpts) (parseQueryArgs ["--tool-calling", "two_stage", "--tool-calling", "monolithic"]) `shouldBe` Right (Just Monolithic)
+    case parseQueryArgs ["--tool-calling", "bogus", "-q", "hello"] of
+      Left err -> err `shouldSatisfy` T.isInfixOf "--tool-calling"
+      Right _ -> expectationFailure "expected parseQueryArgs to reject invalid --tool-calling mode"
+
+    -- Full config with every layer populated for precedence testing.
+    let fullCfg =
+          PDict
+            [ ( "fisher"
+              , PDict
+                  [ ("tool_calling", PStr "two_stage")
+                  , ( "tool_calling_models"
+                    , PDict
+                        [ ("ollama/qwen3:8b", PStr "two_stage")
+                        , ("anthropic/claude-sonnet-4", PStr "monolithic")
+                        ]
+                    )
+                  ]
+              )
+            , ("model", PDict [("tool_calling", PStr "monolithic")])
+            , ( "custom_providers"
+              , PList
+                  [ PDict [("name", PStr "Local Ollama"), ("base_url", PStr "http://localhost:11434/v1"), ("tool_calling", PStr "two_stage")]
+                  , PDict [("name", PStr "Vllm Box"), ("base_url", PStr "http://localhost:8000/v1"), ("tool_calling", PStr "monolithic")]
+                  ]
+              )
+            ]
+
+    -- Level 6: default Monolithic when nothing configured.
+    resolveToolCalling Nothing Nothing "any/model" "openrouter" (PDict []) `shouldBe` Monolithic
+
+    -- Level 5: model.tool_calling > fisher.tool_calling.
+    let cfgFisherOnly = PDict [("fisher", PDict [("tool_calling", PStr "two_stage")])]
+        cfgModelAndFisher =
+          PDict
+            [ ("model", PDict [("tool_calling", PStr "monolithic")])
+            , ("fisher", PDict [("tool_calling", PStr "two_stage")])
+            ]
+    resolveToolCalling Nothing Nothing "any/model" "openrouter" cfgFisherOnly `shouldBe` TwoStage
+    resolveToolCalling Nothing Nothing "any/model" "openrouter" cfgModelAndFisher `shouldBe` Monolithic
+
+    -- Level 4: matching custom_providers entry via "custom_provider:<name>" overrides model.tool_calling / fisher.tool_calling.
+    resolveToolCalling Nothing Nothing "unlisted/model" "custom_provider:Local Ollama" fullCfg `shouldBe` TwoStage
+    resolveToolCalling Nothing Nothing "unlisted/model" "custom_provider:local-ollama" fullCfg `shouldBe` TwoStage
+    resolveToolCalling Nothing Nothing "unlisted/model" "custom_provider:Vllm Box" fullCfg `shouldBe` Monolithic
+    -- Non-custom runtimeSource falls through to level 5 (model.tool_calling = monolithic).
+    resolveToolCalling Nothing Nothing "unlisted/model" "openrouter" fullCfg `shouldBe` Monolithic
+
+    -- Level 3: fisher.tool_calling_models.<resolvedModel> exact key match overrides custom_providers and level 5.
+    resolveToolCalling Nothing Nothing "ollama/qwen3:8b" "custom_provider:Vllm Box" fullCfg `shouldBe` TwoStage
+    resolveToolCalling Nothing Nothing "anthropic/claude-sonnet-4" "custom_provider:Local Ollama" fullCfg `shouldBe` Monolithic
+
+    -- Level 2: FISHER_TOOL_CALLING env var overrides fisher.tool_calling_models.
+    resolveToolCalling Nothing (Just "two_stage") "anthropic/claude-sonnet-4" "openrouter" fullCfg `shouldBe` TwoStage
+    resolveToolCalling Nothing (Just "monolithic") "ollama/qwen3:8b" "custom_provider:Local Ollama" fullCfg `shouldBe` Monolithic
+    -- Unrecognized/blank env var falls through to level 3.
+    resolveToolCalling Nothing (Just "invalid") "ollama/qwen3:8b" "openrouter" fullCfg `shouldBe` TwoStage
+
+    -- Level 1: explicit CLI flag overrides env var and everything below.
+    resolveToolCalling (Just Monolithic) (Just "two_stage") "ollama/qwen3:8b" "custom_provider:Local Ollama" fullCfg `shouldBe` Monolithic
+    resolveToolCalling (Just TwoStage) (Just "monolithic") "anthropic/claude-sonnet-4" "openrouter" fullCfg `shouldBe` TwoStage
+
+  it "wires --tool-calling two_stage through buildAgent into AgentConfig so ChatCompletions emits Stage 1 next_action schema" $
+    withSystemTempDirectory "fisher-twostage-cli" $ \tmp -> do
+      let home = tmp </> "home"
+          fisher = home </> ".fisher"
+          work = tmp </> "work"
+      createDirectoryIfMissing True fisher
+      createDirectoryIfMissing True work
+      let mkToolDef name desc =
+            PDict
+              [ ("type", PStr "function")
+              , ( "function"
+                , PDict
+                    [ ("name", PStr name)
+                    , ("description", PStr desc)
+                    , ("parameters", PDict [("type", PStr "object"), ("properties", PDict []), ("required", PList [])])
+                    ]
+                )
+              ]
+          wrapResp content =
+            PDict
+              [ ("id", PStr "r1")
+              , ("choices", PList [PDict [("index", PInt 0), ("message", PDict [("role", PStr "assistant"), ("content", PStr content)]), ("finish_reason", PStr "stop")]])
+              , ("usage", PDict [("prompt_tokens", PInt 10), ("completion_tokens", PInt 5), ("total_tokens", PInt 15)])
+              ]
+      outBuf <- newIORef ([] :: [Text])
+      reqs <- newIORef ([] :: [HttpReq])
+      -- Stage 1 routes to "reply", Stage 2a emits the answer.
+      queue <- newIORef [wrapResp "{\"next\": \"reply\"}", wrapResp "Two-stage reply works."]
+      env <- newIORef (M.fromList [("HOME", T.pack home), ("OPENROUTER_API_KEY", "sk-or-test-1234567890"), ("FISHER_FORCE_PLAIN_OUTPUT", "1")])
+      let sys =
+            Sys
+              { sysNow = pure 1790000000, sysMonotonic = pure 1000, sysSleep = \_ -> pure ()
+              , sysGetEnv = \k -> M.lookup k <$> readIORef env
+              , sysSetEnv = \k v -> modifyIORef env (M.insert k v)
+              , sysHttp = \_ -> pure (Left (HttpFail "ConnectError" "no network"))
+              , sysOpenBrowser = \_ -> pure False, sysRun = \_ -> pure (Left "no"), sysRunInteractive = \_ -> pure (Left "no")
+              , sysWhich = \_ -> pure Nothing, sysPlatform = "linux", sysUuidHex = pure "00000000000000000000000000000003"
+              , sysTimeZoneAt = \_ -> pure utc, sysHome = home, sysFisherHome = fisher
+              , sysOut = \t -> modifyIORef outBuf (<> [t]), sysInput = \_ -> pure Nothing, sysGetPass = \_ -> pure Nothing
+              , sysStdinTty = pure False, sysStdoutTty = pure False, sysPid = 4242 }
+          respond hr = do
+            if hrMethod hr == "GET"
+              then pure (Right (HttpResp 200 [] "{\"data\": []}"))
+              else do
+                modifyIORef reqs (<> [hr])
+                q <- readIORef queue
+                case q of
+                  [] -> pure (Right (HttpResp 500 [] "{\"error\": {\"message\": \"empty\"}}"))
+                  (r : rest) -> writeIORef queue rest >> pure (Right (HttpResp 200 [] (TE.encodeUtf8 (dumpsAscii r))))
+          deps =
+            ChatDeps
+              { cdTransport = pure (Transport (\hr _ -> respond hr) (\_ _ _ -> pure (Left ConnectionError)))
+              , cdTools = Just ([mkToolDef "read_file" "Read a file"], id)
+              , cdNowLocal = pure (LocalTime (fromGregorian 2026 12 12) (TimeOfDay 12 0 0))
+              , cdRuntime = Runtime (pure 1790000000) (\_ -> pure ()) (pure 0)
+              , cdChoice = \_ -> pure 0
+              , cdAnimate = pure False
+              , cdCwd = pure work
+              , cdWhich = \_ -> pure Nothing
+              , cdBannerInfo = pure ("<WORK>", Nothing, True) }
+      code <- chatMain deps sys ["-p", "say hi", "--tool-calling", "two_stage"]
+      code `shouldBe` 0
+      postReqs <- readIORef reqs
+      length postReqs `shouldBe` 2
+      -- First request must be Stage 1 with response_format.json_schema.name == "next_action" and temperature == 0.
+      let req1Body = hrBody (head postReqs)
+      (req1Body >>= get "response_format" >>= get "json_schema" >>= get "name") `shouldBe` Just (PStr "next_action")
+      (req1Body >>= get "temperature") `shouldBe` Just (PFloat 0.0)
+      out <- T.concat <$> readIORef outBuf
+      out `shouldSatisfy` T.isInfixOf "Two-stage reply works."

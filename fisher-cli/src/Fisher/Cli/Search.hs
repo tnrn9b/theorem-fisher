@@ -138,6 +138,8 @@ module Fisher.Cli.Search
   , cascadeFor
   , resolveRoleModel
   , searchTiersConfig
+  , searchStallRdeConfig
+  , parseStopReason
   , modelCommand
   , attemptTag
   , newRunId
@@ -153,9 +155,11 @@ module Fisher.Cli.Search
   , resolveSearchSpillStore
   , loopHygieneEnv
   , workerEfficiencyEnv
+  , toolCallingEnv
   , attemptEnv
   , attemptEnvWithHygiene
   , attemptEnvForWorker
+  , attemptEnvForWorkerWith
   , isNative
     -- * The learned policy
   , learnEnabled
@@ -235,6 +239,7 @@ import Data.Aeson.Types (Pair)
 import Data.IORef
 import Data.List (isPrefixOf, nub)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Scientific (toRealFloat)
 import System.Environment (getArgs)
 import qualified Data.Text.IO as TIO
 import Data.Time (defaultTimeLocale, formatTime, getZonedTime)
@@ -267,6 +272,7 @@ import Fisher.LLM.Http (Transport, tlsTransport)
 import Fisher.LLM.Normalize (Usage (..))
 import Fisher.LLM.Sys (Sys (..))
 import Fisher.LLM.SysIO (newSysIO)
+import Fisher.LLM.Types (ToolCallingMode (..), parseToolCallingMode, toolCallingModeName)
 import Fisher.Config (getPath, loadConfigAt, nativeProviderName)
 import Fisher.Paths (fisherDirName, getFisherHome)
 import Fisher.Project (InitOptions (..), defaultInitOptions, initializeProject)
@@ -504,6 +510,10 @@ data RunArgs = RunArgs
   -- ^ strategy-independent spill store & persistent process logs (default ON for native search workers; @--no-spill-store@ turns it off)
   , raSpillStoreGiven :: Bool
   -- ^ @--spill-store@ or @--no-spill-store@ was on the command line
+  , raStallRde :: Maybe Double
+  -- ^ @--stall-rde FLOAT@: RDE threshold for drift-guided stall escalation
+  , raToolCalling :: Maybe ToolCallingMode
+  -- ^ @--tool-calling monolithic|two_stage@: force tool-calling mode for native workers
   }
   deriving (Eq, Show)
 
@@ -514,7 +524,7 @@ defaultRunArgs = RunArgs Nothing ["claude-code", nativeBackend] 4 7200 1200 40 3
                          Nothing True (srTurns defaultStallRule) (fromMaybe 1.5 (srDollars defaultStallRule)) True
                          False True True True Nothing Nothing False
                          False False False False Nothing Nothing Nothing False
-                         Map.empty Nothing True False False False True False
+                         Map.empty Nothing True False False False True False Nothing Nothing
 
 runUsage :: IO a
 runUsage = do
@@ -528,7 +538,7 @@ runUsageText = unlines
     , "                          [--parallelism low|medium|high] [--independence low|medium|high]"
     , "                          [--single BACKEND] [--workflow prove|autoprove] [--native-decide] [--allow AXIOM]..."
     , "                          [--out DIR] [--apply] [--model MODEL]"
-    , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50]"
+    , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50] [--stall-rde FLOAT]"
     , "                          [--no-early-stop] [--no-learn] [--record FILE]"
     , "       fisher search FILE --replay FILE [the recorded run's flags, without --apply, --out, --record or --graph]"
     , "       fisher search FILE --graph [--max-depth 3] [--max-splits 2] [--cap-usd 25] [--model MODEL]"
@@ -536,7 +546,7 @@ runUsageText = unlines
     , "                          [--structured-board]"
     , "                          [--backends fisher] [--parallel N] [--budget 2h] [--attempt-minutes 20]"
     , "                          [--max-turns 40] [--native-decide] [--allow AXIOM]... [--out DIR] [--apply]"
-    , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50]"
+    , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50] [--stall-rde FLOAT]"
     , "                          [--no-early-stop]"
     , "       both take [--auto | --no-auto] [--no-repair] [--no-disprove] [--auto-tactics A,B,...] [--auto-seconds 60]"
     , "                 [--repair-seconds 120] [--auto-warmup-seconds 600]"
@@ -546,6 +556,7 @@ runUsageText = unlines
     , "                 [--verifier-model MODEL] [--retriever-model MODEL] [--summarizer-model MODEL] [--judge-model MODEL]"
     , "                 [--atc-gate off|auto|TAU] [--loop-hygiene | --no-loop-hygiene]"
     , "                 [--deferred-tools | --no-deferred-tools] [--spill-store | --no-spill-store]"
+    , "                 [--tool-calling monolithic|two_stage]"
     , "       fisher search FILE --print-facts [--facts N] [--facts-chars N] [--no-library] [--library-dir DIR]"
     , "       fisher search check --root ROOT --file FILE --goal NAME --agent AGENT_FILE [--native] [--allow AXIOM]..." ]
 
@@ -604,6 +615,7 @@ parseRun args a = case args of
   "--no-cascade" : r -> parseRun r a {raCascade = False}
   "--stall-turns" : v : r | [(n, "")] <- reads v, n > 0 -> parseRun r a {raStallTurns = n}
   "--stall-dollars" : v : r | [(x, "")] <- reads v, x > 0 -> parseRun r a {raStallDollars = x}
+  "--stall-rde" : v : r | [(x, "")] <- reads v, x > 0, not (isNaN x), not (isInfinite x) -> parseRun r a {raStallRde = Just x}
   "--no-early-stop" : r -> parseRun r a {raEarlyStop = False}
   "--no-learn" : r -> parseRun r a {raLearn = False}
   "--no-lessons" : r -> parseRun r a {raLessons = False}
@@ -625,6 +637,7 @@ parseRun args a = case args of
   "--no-deferred-tools" : r -> parseRun r a {raDeferredTools = False, raDeferredToolsGiven = True}
   "--spill-store" : r -> parseRun r a {raSpillStore = True, raSpillStoreGiven = True}
   "--no-spill-store" : r -> parseRun r a {raSpillStore = False, raSpillStoreGiven = True}
+  "--tool-calling" : v : r | Just mode <- parseToolCallingMode (T.pack v) -> parseRun r a {raToolCalling = Just mode}
   f : r | not ("--" `isPrefixOf` f), raFile a == Nothing -> parseRun r a {raFile = Just f}
   _ -> Nothing
   where
@@ -706,6 +719,23 @@ searchTiersConfig :: A.Value -> [T.Text]
 searchTiersConfig cfg = case getPath ["fisher", "search", "tiers"] cfg of
   Just (A.Array xs) -> [T.strip t | A.String t <- toList xs, not (T.null (T.strip t))]
   _ -> []
+
+-- | @fisher.search.stall_rde@ in the config: a positive finite number
+-- enabling RDE-guided stall escalation unconditionally (independent of
+-- @native_provider@).
+searchStallRdeConfig :: A.Value -> Maybe Double
+searchStallRdeConfig cfg = case getPath ["fisher", "search", "stall_rde"] cfg of
+  Just (A.Number n) ->
+    let x = toRealFloat n
+     in if x > 0 && not (isNaN x) && not (isInfinite x) then Just x else Nothing
+  _ -> Nothing
+
+-- | Parse a logged stop-reason string back into 'StopReason'.
+parseStopReason :: T.Text -> StopReason
+parseStopReason = \case
+  "dollars" -> StallDollars
+  "drift" -> StallDrift
+  _ -> StallTurns
 
 -- | The workflow command for a stream backend's attempt, with its tier's
 -- model when it has one.
@@ -1306,9 +1336,10 @@ runMain ra0 file0 = do
       hygieneOn = resolveSearchLoopHygiene ra (liConfig li0)
       spillOn = resolveSearchSpillStore ra (liConfig li0)
       deferredOn = resolveSearchDeferredTools ra (liConfig li0)
+      stallRde = raStallRde ra <|> searchStallRdeConfig (liConfig li0)
       mainState = fromMaybe (mFisherHome m </> "autoformalize") (Map.lookup "FISHER_AUTOFORMALIZE_MANAGED_STATE_DIR" (liBaseEnv li0))
   -- stage the workflow assets once, where every attempt copies them from
-  prep <- planFor li0 baseWs Nothing hygieneOn spillOn deferredOn (fromMaybe (case raBackends ra of { b : _ -> b; [] -> "claude-code" }) (raSingle ra)) (raWorkflow ra) rel Nothing
+  prep <- planFor li0 baseWs Nothing hygieneOn spillOn deferredOn (raToolCalling ra) (fromMaybe (case raBackends ra of { b : _ -> b; [] -> "claude-code" }) (raSingle ra)) (raWorkflow ra) rel Nothing
   case prep of
     Left e -> hPutStrLn stderr ("(>_<) " <> T.unpack e) >> exitWith (ExitFailure 1)
     Right _ -> pure ()
@@ -1405,7 +1436,7 @@ runMain ra0 file0 = do
                     bytes <- if there then BS.readFile path else pure ""
                     forM_ (streamTimes (csWall <$> stats) (streamEvents (asBackend spec) bytes)) $ \(t, k, d) -> event rl tag t k d
                   pure res
-            planned <- planFor li0 ws (Just state) hygieneOn spillOn deferredOn (asBackend spec) (raWorkflow ra) rel (if native then Nothing else asModel spec)
+            planned <- planFor li0 ws (Just state) hygieneOn spillOn deferredOn (raToolCalling ra) (asBackend spec) (raWorkflow ra) rel (if native then Nothing else asModel spec)
             case planned of
               Left e -> unstarted (plainResult Nothing Nothing ("plan failed: " <> e))
               Right (argv0, cwd', env) -> case (if native then maybe Right setModel (asModel spec <|> cModel casc) argv0 else Right argv0) of
@@ -1417,7 +1448,7 @@ runMain ra0 file0 = do
                   Right hargv -> do
                     logged <- begin hargv
                     let runEnv =
-                          (if native then workerEfficiencyEnv hygieneOn spillOn deferredOn else id)
+                          (if native then toolCallingEnv (raToolCalling ra) . workerEfficiencyEnv hygieneOn spillOn deferredOn else id)
                             (lessonsEnv lessonsOn ((if logged then attemptRunEnv tag parentId else id) (ledgerEnv (watching && native) tag env)))
                         child = runChild (map T.unpack hargv) cwd' (Map.toList runEnv) secs dir
                         readOut = do
@@ -1435,7 +1466,7 @@ runMain ra0 file0 = do
                         t0 <- getPOSIXTime
                         when native $ modifyIORef' ledgerOf (Map.insert (asId spec) (tag, realToFrac t0))
                         let streamPath = dir </> "stream.jsonl"
-                            rule = StallRule (raStallTurns ra) (if native then Just (raStallDollars ra) else Nothing)
+                            rule = StallRule (raStallTurns ra) (if native then Just (raStallDollars ra) else Nothing) stallRde
                             src = if native then FromLedger (mFisherHome m </> "state.db") tag target else FromStream streamPath (asBackend spec) target
                             opts = defaultWatchOpts
                               { woUnread = \why -> do
@@ -2138,6 +2169,15 @@ workerEfficiencyEnv hygieneOn spillOn deferredOn =
     . Map.insert "FISHER_SPILL_STORE" (if spillOn then "1" else "0")
     . loopHygieneEnv hygieneOn
 
+-- | Conditionally set @FISHER_TOOL_CALLING=<mode>@ for native workers ONLY
+-- when explicitly overridden via @--tool-calling@. When 'Nothing', leave
+-- @FISHER_TOOL_CALLING@ untouched so per-tier @fisher.tool_calling_models@ /
+-- @custom_providers@ controls each tier worker independently.
+toolCallingEnv :: Maybe ToolCallingMode -> Env -> Env
+toolCallingEnv = \case
+  Just mode -> Map.insert "FISHER_TOOL_CALLING" (T.unpack (toolCallingModeName mode))
+  Nothing -> id
+
 -- | 'attemptEnv' with @FISHER_LOOP_HYGIENE=1|0@ injected for native worker
 -- subprocesses.
 attemptEnvWithHygiene :: Bool -> T.Text -> Maybe FilePath -> Env -> Env
@@ -2147,20 +2187,26 @@ attemptEnvWithHygiene hygieneOn backend state =
 -- | 'attemptEnv' with native worker efficiency flags (@FISHER_LOOP_HYGIENE@,
 -- @FISHER_SPILL_STORE@, @FISHER_DEFERRED_TOOLS@) injected for native workers.
 attemptEnvForWorker :: Bool -> Bool -> Bool -> T.Text -> Maybe FilePath -> Env -> Env
-attemptEnvForWorker hygieneOn spillOn deferredOn backend state =
-  (if isNative backend then workerEfficiencyEnv hygieneOn spillOn deferredOn else id)
+attemptEnvForWorker hygieneOn spillOn deferredOn =
+  attemptEnvForWorkerWith hygieneOn spillOn deferredOn Nothing
+
+-- | 'attemptEnvForWorker' plus optional @FISHER_TOOL_CALLING@ injection for
+-- native workers.
+attemptEnvForWorkerWith :: Bool -> Bool -> Bool -> Maybe ToolCallingMode -> T.Text -> Maybe FilePath -> Env -> Env
+attemptEnvForWorkerWith hygieneOn spillOn deferredOn mToolCalling backend state =
+  (if isNative backend then toolCallingEnv mToolCalling . workerEfficiencyEnv hygieneOn spillOn deferredOn else id)
     . attemptEnv backend state
 
 -- | The headless child for one backend in one workspace: plan the workflow
 -- there as `fisher launch` would, with the managed state in @state@,
 -- native worker efficiency propagation (@FISHER_LOOP_HYGIENE@,
--- @FISHER_SPILL_STORE@, @FISHER_DEFERRED_TOOLS@), and
+-- @FISHER_SPILL_STORE@, @FISHER_DEFERRED_TOOLS@, and optional @FISHER_TOOL_CALLING@), and
 -- the model, when one is given, as the command's @--model@.
-planFor :: LaunchInputs -> FilePath -> Maybe FilePath -> Bool -> Bool -> Bool -> T.Text -> T.Text -> FilePath -> Maybe T.Text -> IO (Either T.Text ([T.Text], FilePath, Env))
-planFor li0 ws state hygieneOn spillOn deferredOn backend workflow rel model = do
+planFor :: LaunchInputs -> FilePath -> Maybe FilePath -> Bool -> Bool -> Bool -> Maybe ToolCallingMode -> T.Text -> T.Text -> FilePath -> Maybe T.Text -> IO (Either T.Text ([T.Text], FilePath, Env))
+planFor li0 ws state hygieneOn spillOn deferredOn mToolCalling backend workflow rel model = do
   hasProject <- doesDirectoryExist (ws </> fisherDirName)
   unless hasProject (void (initializeProject ws defaultInitOptions {initName = Just "search"}))
-  let li = li0 {liBaseEnv = attemptEnvForWorker hygieneOn spillOn deferredOn backend state (liBaseEnv li0), liActiveCwd = Just ws}
+  let li = li0 {liBaseEnv = attemptEnvForWorkerWith hygieneOn spillOn deferredOn mToolCalling backend state (liBaseEnv li0), liActiveCwd = Just ws}
   r <- resolveWorkflowRequest li (modelCommand model (workflowCommand workflow rel))
   pure $ case r of
     Left e -> Left (errorMessage e)
@@ -2278,7 +2324,7 @@ searchLogSearchEvent sl e = do
   searchLogEvent sl (eventJson e)
   case e of
     AttemptStopped _ i _ why turns d ->
-      atomicModifyIORef' (slStops sl) (\x -> (Map.insert i (Stop (if why == "dollars" then StallDollars else StallTurns) turns d) x, ()))
+      atomicModifyIORef' (slStops sl) (\x -> (Map.insert i (Stop (parseStopReason why) turns d) x, ()))
     GoalClosed _ g _ -> settle g
     GoalWaiting _ g _ -> settle g
     GoalDisproved _ g "false" _ _ _ -> settle g
@@ -2303,7 +2349,7 @@ searchLogGraphEvent sl e = do
   searchLogEvent sl (graphEventJson e)
   case e of
     NodeStopped _ i _ why turns d ->
-      atomicModifyIORef' (slStops sl) (\x -> (Map.insert i (Stop (if why == "dollars" then StallDollars else StallTurns) turns d) x, ()))
+      atomicModifyIORef' (slStops sl) (\x -> (Map.insert i (Stop (parseStopReason why) turns d) x, ()))
     AttemptEnded t i _ o -> do
       stop <- Map.lookup i <$> readIORef (slStops sl)
       endAttemptAt sl ((plainRecord i "" "" o 0 t Nothing) {arStopped = stop})

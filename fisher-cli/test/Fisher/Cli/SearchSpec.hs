@@ -28,6 +28,8 @@ import Fisher.Cli.Search
 import Fisher.Cli.Watch (Watched (..))
 import Fisher.LLM.Errors (LLMError (..))
 import Fisher.LLM.Http (Transport (..))
+import Fisher.LLM.Types (ToolCallingMode (..))
+import Fisher.Search.Controller (StopReason (..))
 import Fisher.Search.Child (ChildStats (..))
 import Fisher.LLM.Normalize (Usage (..))
 import Fisher.Py.Value (obj, str)
@@ -1981,3 +1983,61 @@ phase2Spec = describe "Phase 2: per-role models, --atc-gate, and worker loop hyg
     p2Graph <- searchGateAndRolePairs (ok ["F.lean", "--graph"]) Nothing
     A.encode (reportJson (baseFlat <> p2Flat) rep) `shouldBe` A.encode (reportJson baseFlat rep)
     A.encode (graphReportJson (baseGraph <> p2Graph) grep) `shouldBe` A.encode (graphReportJson baseGraph grep)
+
+  it "parses --stall-rde and --tool-calling, reads fisher.search.stall_rde unconditionally, injects FISHER_TOOL_CALLING conditionally, and maps drift stop reason" $ do
+    -- Default RunArgs keeps both Nothing.
+    raStallRde defaultRunArgs `shouldBe` Nothing
+    raToolCalling defaultRunArgs `shouldBe` Nothing
+
+    -- CLI parsing.
+    let raBoth = ok ["F.lean", "--stall-rde", "0.55", "--tool-calling", "two_stage"]
+        raMono = ok ["F.lean", "--tool-calling", "monolithic"]
+    raStallRde raBoth `shouldBe` Just 0.55
+    raToolCalling raBoth `shouldBe` Just TwoStage
+    raToolCalling raMono `shouldBe` Just Monolithic
+
+    -- Invalid flag values are rejected.
+    run ["F.lean", "--stall-rde", "0"] `shouldBe` Nothing
+    run ["F.lean", "--stall-rde", "-0.2"] `shouldBe` Nothing
+    run ["F.lean", "--stall-rde", "NaN"] `shouldBe` Nothing
+    run ["F.lean", "--stall-rde", "Infinity"] `shouldBe` Nothing
+    run ["F.lean", "--stall-rde", "abc"] `shouldBe` Nothing
+    run ["F.lean", "--tool-calling", "bogus"] `shouldBe` Nothing
+
+    -- Usage text documents both flags.
+    runUsageText `shouldSatisfy` isInfixOf "--stall-rde"
+    runUsageText `shouldSatisfy` isInfixOf "--tool-calling"
+
+    -- searchStallRdeConfig reads fisher.search.stall_rde unconditionally (even when native_provider /= "custom").
+    let cfgOpenRouterRde = A.object
+          [ "model" A..= A.object ["provider" A..= ("openrouter" :: Text)]
+          , "fisher" A..= A.object ["search" A..= A.object ["stall_rde" A..= (0.55 :: Double)]]
+          ]
+        cfgZero = A.object ["fisher" A..= A.object ["search" A..= A.object ["stall_rde" A..= (0 :: Int)]]]
+        cfgNeg = A.object ["fisher" A..= A.object ["search" A..= A.object ["stall_rde" A..= (-0.3 :: Double)]]]
+        cfgStr = A.object ["fisher" A..= A.object ["search" A..= A.object ["stall_rde" A..= ("0.55" :: Text)]]]
+    searchStallRdeConfig (A.object []) `shouldBe` Nothing
+    searchStallRdeConfig cfgOpenRouterRde `shouldBe` Just 0.55
+    searchStallRdeConfig cfgZero `shouldBe` Nothing
+    searchStallRdeConfig cfgNeg `shouldBe` Nothing
+    searchStallRdeConfig cfgStr `shouldBe` Nothing
+
+    -- Conditional FISHER_TOOL_CALLING injection:
+    -- * Just TwoStage -> sets FISHER_TOOL_CALLING=two_stage for native workers
+    -- * Nothing -> leaves FISHER_TOOL_CALLING unset so per-tier fisher.tool_calling_models applies
+    -- * Non-native backend -> never injects FISHER_TOOL_CALLING
+    let baseEnv = Map.fromList [("PATH", "/bin")]
+        envTwoStage = attemptEnvForWorkerWith True True False (Just TwoStage) "fisher" (Just "/m") baseEnv
+        envMono = attemptEnvForWorkerWith True True False (Just Monolithic) "fisher" (Just "/m") baseEnv
+        envUnset = attemptEnvForWorkerWith True True False Nothing "fisher" (Just "/m") baseEnv
+        envClaude = attemptEnvForWorkerWith True True False (Just TwoStage) "claude-code" Nothing baseEnv
+    Map.lookup "FISHER_TOOL_CALLING" envTwoStage `shouldBe` Just "two_stage"
+    Map.lookup "FISHER_TOOL_CALLING" envMono `shouldBe` Just "monolithic"
+    Map.lookup "FISHER_TOOL_CALLING" envUnset `shouldBe` Nothing
+    Map.lookup "FISHER_TOOL_CALLING" envClaude `shouldBe` Nothing
+
+    -- Stop-reason replay parsing maps "drift" -> StallDrift, "dollars" -> StallDollars, else StallTurns.
+    parseStopReason "drift" `shouldBe` StallDrift
+    parseStopReason "dollars" `shouldBe` StallDollars
+    parseStopReason "turns" `shouldBe` StallTurns
+    parseStopReason "other" `shouldBe` StallTurns

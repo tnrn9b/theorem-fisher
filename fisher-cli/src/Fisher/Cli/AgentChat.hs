@@ -13,6 +13,7 @@ module Fisher.Cli.AgentChat
   , resolveLoopHygiene
   , resolveDeferredTools
   , resolveSpillStore
+  , resolveToolCalling
   , ChatSession
   , newChatSession
   , chatTurn
@@ -28,6 +29,7 @@ module Fisher.Cli.AgentChat
   , exitSummaryLines
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (SomeException, bracket, displayException, fromException, throwIO, try)
 import Control.Monad (forM, forM_, unless, when)
 import qualified Data.Aeson as A
@@ -36,7 +38,7 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import Data.IORef
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8Lenient, encodeUtf8)
@@ -69,7 +71,7 @@ import Fisher.LLM.Auth.Env (loadDotenvIntoSys)
 import Fisher.LLM.Auth.Error (cliName, formatRuntimeProviderError)
 import Fisher.LLM.Auth.PyYaml (loadConfigOrdered)
 import Fisher.LLM.Auth.Registry (AuthType (..), ProviderConfig (..), providerRegistry)
-import Fisher.LLM.Auth.Resolve (RuntimeRequest (..), getAuthStatus, resolveRuntimeProvider)
+import Fisher.LLM.Auth.Resolve (RuntimeRequest (..), getAuthStatus, normalizeCustomProviderName, resolveRuntimeProvider)
 import Fisher.LLM.Http (Runtime (..), Transport, systemRuntime, tlsTransport)
 import Fisher.LLM.Sys
 import Fisher.LLM.Types
@@ -176,10 +178,13 @@ data ChatOptions = ChatOptions
   , coSpillStore :: Maybe Bool
   -- ^ Fisher only: @--spill-store@ / @--no-spill-store@, over
   -- @FISHER_SPILL_STORE@ and @fisher.spill_store@
+  , coToolCalling :: Maybe ToolCallingMode
+  -- ^ Fisher only: @--tool-calling monolithic|two_stage@, over
+  -- @FISHER_TOOL_CALLING@, per-model map, @custom_providers@, and config defaults
   }
 
 defaultChatOptions :: ChatOptions
-defaultChatOptions = ChatOptions Nothing Nothing Nothing False False Nothing False Nothing Nothing Nothing False Nothing Nothing Nothing Nothing Nothing
+defaultChatOptions = ChatOptions Nothing Nothing Nothing False False Nothing False Nothing Nothing Nothing False Nothing Nothing Nothing Nothing Nothing Nothing
 
 resolveBoolFlag :: [Text] -> Maybe Bool -> Maybe Text -> PyVal -> Bool
 resolveBoolFlag path mCli mEnv cfg = case mCli of
@@ -223,6 +228,42 @@ resolveDeferredTools = resolveBoolFlag ["fisher", "tools", "deferred"]
 -- > default @False@ (preserves upstream @fisher chat@ parity).
 resolveSpillStore :: Maybe Bool -> Maybe Text -> PyVal -> Bool
 resolveSpillStore = resolveBoolFlag ["fisher", "spill_store"]
+
+-- | Resolve tool-calling mode for @fisher chat@ with exact 6-level precedence:
+-- 1. explicit CLI flag (@--tool-calling@)
+-- 2. @FISHER_TOOL_CALLING@ env var
+-- 3. @fisher.tool_calling_models.<resolvedModel>@ exact key match in @config.yaml@
+-- 4. matching named @custom_providers@ entry when @runtimeSource@ has prefix @"custom_provider:"@
+-- 5. @model.tool_calling@ or @fisher.tool_calling@ in @config.yaml@
+-- 6. default 'Monolithic'.
+resolveToolCalling :: Maybe ToolCallingMode -> Maybe Text -> Text -> Text -> PyVal -> ToolCallingMode
+resolveToolCalling mCli mEnv resolvedModel runtimeSource cfg =
+  fromMaybe Monolithic $
+    mCli
+      <|> (mEnv >>= parseToolCallingMode)
+      <|> modelMapMode
+      <|> customProviderMode
+      <|> (textAt ["model", "tool_calling"] cfg >>= parseToolCallingMode)
+      <|> (textAt ["fisher", "tool_calling"] cfg >>= parseToolCallingMode)
+  where
+    modelMapMode
+      | T.null resolvedModel = Nothing
+      | otherwise = textAt ["fisher", "tool_calling_models", resolvedModel] cfg >>= parseToolCallingMode
+    customProviderMode = do
+      rawName <- T.stripPrefix "custom_provider:" runtimeSource
+      let target = normalizeCustomProviderName rawName
+      if T.null target
+        then Nothing
+        else case get "custom_providers" cfg of
+          Just (PList entries) ->
+            listToMaybe
+              [ mode
+              | e@(PDict _) <- entries
+              , Just (PStr name) <- [get "name" e]
+              , normalizeCustomProviderName name == target
+              , Just mode <- [textAt ["tool_calling"] e >>= parseToolCallingMode]
+              ]
+          _ -> Nothing
 
 -- | The servers of a @--mcp-config@ file: Claude Code's shape
 -- (@{"mcpServers": {...}}@) or a bare mapping of servers.
@@ -562,9 +603,11 @@ buildAgent cs store = do
   hygieneEnv <- sysGetEnv sys0 "FISHER_LOOP_HYGIENE"
   deferredEnv <- sysGetEnv sys0 "FISHER_DEFERRED_TOOLS"
   spillEnv <- sysGetEnv sys0 "FISHER_SPILL_STORE"
+  toolCallingEnv <- sysGetEnv sys0 "FISHER_TOOL_CALLING"
   let loopHygiene = resolveLoopHygiene (coLoopHygiene opts) hygieneEnv (csConfig cs)
       deferredOn = resolveDeferredTools (coDeferredTools opts) deferredEnv (csConfig cs)
       spillOn = resolveSpillStore (coSpillStore opts) spillEnv (csConfig cs)
+      toolCallingMode = resolveToolCalling (coToolCalling opts) toolCallingEnv model (field' "source") (csConfig cs)
       cfg =
         defaultAgentConfig
           { cfgModel = model, cfgApiKey = field' "api_key", cfgBaseUrl = field' "base_url", cfgBaseUrlGiven = True
@@ -576,7 +619,8 @@ buildAgent cs store = do
           , cfgSessionId = Just sid, cfgPlatform = Just "cli", cfgPassSessionId = coPassSessionId opts
           , cfgFallback = if field' "provider" == "custom" then Nothing else fallback
           , cfgRepeatBreaker = loopHygiene, cfgLeakedCallGuard = loopHygiene
-          , cfgSpillStore = spillOn }
+          , cfgSpillStore = spillOn
+          , cfgToolCalling = toolCallingMode }
       sys = recordUuids lg sys0
       reg = atRegistry at
       deps = csDeps cs
@@ -1050,6 +1094,9 @@ parseQueryArgs = go (QueryArgs Nothing False defaultChatOptions Nothing False)
       ("--no-deferred-tools" : r) -> go acc {qaOpts = (qaOpts acc) {coDeferredTools = Just False}} r
       ("--spill-store" : r) -> go acc {qaOpts = (qaOpts acc) {coSpillStore = Just True}} r
       ("--no-spill-store" : r) -> go acc {qaOpts = (qaOpts acc) {coSpillStore = Just False}} r
+      ("--tool-calling" : v : r) -> case parseToolCallingMode v of
+        Just m -> go acc {qaOpts = (qaOpts acc) {coToolCalling = Just m}} r
+        Nothing -> Left ("argument --tool-calling: invalid choice: '" <> v <> "' (choose from 'monolithic', 'two_stage')")
       (f : r) | f `elem` ["--yolo", "--checkpoints", "-w", "--worktree"] -> go acc r
       (x : _) -> Left ("unrecognized arguments: " <> x)
 
@@ -1059,7 +1106,7 @@ chatMain deps sys0 args = do
   loadDotenvIntoSys sys0
   case parseQueryArgs args of
     Left e -> do
-      outLn sys0 "usage: fisher chat [-q QUERY] [-m MODEL] [-t TOOLSETS] [--provider PROVIDER] [-v] [-Q] [--resume SESSION_ID] [--continue [SESSION_NAME]] [--pass-session-id] [--context {compress,clm,rlm}] [--loop-hygiene | --no-loop-hygiene] [--deferred-tools | --no-deferred-tools] [--spill-store | --no-spill-store]"
+      outLn sys0 "usage: fisher chat [-q QUERY] [-m MODEL] [-t TOOLSETS] [--provider PROVIDER] [-v] [-Q] [--resume SESSION_ID] [--continue [SESSION_NAME]] [--pass-session-id] [--context {compress,clm,rlm}] [--loop-hygiene | --no-loop-hygiene] [--deferred-tools | --no-deferred-tools] [--spill-store | --no-spill-store] [--tool-calling {monolithic,two_stage}]"
       outLn sys0 ("fisher chat: error: " <> e)
       pure 2
     Right qa -> do
