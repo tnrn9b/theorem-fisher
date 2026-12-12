@@ -11,9 +11,12 @@ author:         Tom Reynolds
 maintainer:     Tom Reynolds
 license:        BSD-3-Clause
 build-type:     Simple
+extra-source-files:
+    data/role-demos.yaml
 
 library
   exposed-modules:
+      Fisher.Learn.Bases
       Fisher.Learn.Drift
       Fisher.Learn.Judge
       Fisher.Learn.Lessons
@@ -71,6 +74,7 @@ library
     , bytestring
     , containers
     , directory
+    , file-embed
     , filelock
     , filepath
     , fisher-core
@@ -81,12 +85,14 @@ library
     , time
     , unix
     , vector
+    , yaml
   default-language: GHC2021
 
 test-suite fisher-search-test
   type: exitcode-stdio-1.0
   main-is: Spec.hs
   other-modules:
+      Fisher.Learn.BasesSpec
       Fisher.Learn.DriftSpec
       Fisher.Learn.JudgeSpec
       Fisher.Learn.LessonsSpec
@@ -162,6 +168,7 @@ test-suite fisher-search-test
     , bytestring
     , containers
     , directory
+    , file-embed
     , filelock
     , filepath
     , fisher-core
@@ -175,4 +182,5 @@ test-suite fisher-search-test
     , time
     , unix
     , vector
+    , yaml
   default-language: GHC2021
