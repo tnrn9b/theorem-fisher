@@ -367,7 +367,7 @@ recordUuids lg sys = sys {sysUuidHex = sysUuidHex sys >>= \h -> logEvent lg "uui
 
 configToPy :: AgentConfig -> PyVal
 configToPy c =
-  PDict
+  PDict $
     [ ("model", PStr (cfgModel c)), ("api_key", PStr (mask (cfgApiKey c))), ("base_url", PStr (cfgBaseUrl c))
     , ("base_url_given", PBool (cfgBaseUrlGiven c)), ("provider", PStr (cfgProvider c)), ("api_mode", PStr (apiModeName (cfgApiMode c)))
     , ("max_iterations", PInt (fromIntegral (cfgMaxIterations c))), ("tool_delay", PFloat (cfgToolDelay c))
@@ -386,6 +386,8 @@ configToPy c =
     , ("skip_memory", PBool (cfgSkipMemory c))
     , ("fallback", maybe PNull (\(p, m) -> PList [PStr p, PStr m]) (cfgFallback c))
     , ("log_prefix", PStr (cfgLogPrefix c)), ("log_prefix_chars", PInt (fromIntegral (cfgLogPrefixChars c))) ]
+      <> [("repeat_breaker", PBool True) | cfgRepeatBreaker c]
+      <> [("leaked_call_guard", PBool True) | cfgLeakedCallGuard c]
 
 -- | The settings back, with the key the caller supplies (the log keeps
 -- only a masked one).
@@ -408,7 +410,8 @@ configFromPy key v =
     , cfgSessionId = mt "session_id", cfgPlatform = mt "platform", cfgPassSessionId = b "pass_session_id"
     , cfgSkipContextFiles = b "skip_context_files", cfgSkipMemory = b "skip_memory"
     , cfgFallback = case get "fallback" v of Just (PList [PStr p, PStr m']) -> Just (p, m'); _ -> Nothing
-    , cfgLogPrefix = t "log_prefix", cfgLogPrefixChars = fromIntegral (i "log_prefix_chars") }
+    , cfgLogPrefix = t "log_prefix", cfgLogPrefixChars = fromIntegral (i "log_prefix_chars")
+    , cfgRepeatBreaker = b "repeat_breaker", cfgLeakedCallGuard = b "leaked_call_guard" }
   where
     t k = maybe "" pyStrOf (get k v)
     mt k = case get k v of Just (PStr s) -> Just s; _ -> Nothing

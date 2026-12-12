@@ -39,6 +39,7 @@ module Fisher.Agent.Loop
   , withUnportedToolsets
     -- * Context strategy (docs/clm.md)
   , setContextStrategy
+  , setGuidanceSource
   , ContextSetup (..)
   , agentClmState
   , ContextRun (..)
@@ -80,6 +81,20 @@ import Fisher.Agent.Context.Rlm (Offload (..), RlmState (..), StoredTurn (..), c
 import qualified Fisher.Agent.Context.Rlm as Rlm
 import Fisher.Agent.Context.RlmModels (liveModels)
 import Fisher.Agent.Display
+import Fisher.Agent.Hygiene
+  ( BreakerDecision (..)
+  , RepeatBreaker (..)
+  , canonicalCallKey
+  , checkRepeatBreaker
+  , emptyRepeatBreaker
+  , formatGuidanceRefresh
+  , hasLeakedToolCall
+  , hasTextCall
+  , isMutatingTool
+  , isToolResultSuccess
+  , leakedToolCallNote
+  , recordRepeatOutcome
+  )
 import Fisher.Agent.Metadata
 import Fisher.Agent.Prompt
 import Fisher.Agent.Session
@@ -136,6 +151,8 @@ data AgentConfig = AgentConfig
   -- ^ provider, model
   , cfgLogPrefix :: Text
   , cfgLogPrefixChars :: Int
+  , cfgRepeatBreaker :: Bool
+  , cfgLeakedCallGuard :: Bool
   }
 
 defaultAgentConfig :: AgentConfig
@@ -146,7 +163,8 @@ defaultAgentConfig =
     , cfgEnabledToolsets = Nothing, cfgDisabledToolsets = Nothing, cfgVerbose = False, cfgQuiet = False
     , cfgEphemeral = Nothing, cfgPrefill = [], cfgReasoning = Nothing, cfgMaxTokens = Nothing, cfgRouting = noRouting
     , cfgSessionId = Nothing, cfgPlatform = Nothing, cfgPassSessionId = False, cfgSkipContextFiles = False
-    , cfgSkipMemory = False, cfgFallback = Nothing, cfgLogPrefix = "", cfgLogPrefixChars = 100 }
+    , cfgSkipMemory = False, cfgFallback = Nothing, cfgLogPrefix = "", cfgLogPrefixChars = 100
+    , cfgRepeatBreaker = False, cfgLeakedCallGuard = False }
 
 data Callbacks = Callbacks
   { cbThinking :: Maybe (Text -> IO ())
@@ -264,23 +282,13 @@ data Agent = Agent
   -- ^ Fisher only: provider refusals in a row
   , agTextCalls :: IORef Int
   -- ^ Fisher only: replies under CLM sent back for a call written as text
+  , agRepeatBreaker :: IORef RepeatBreaker
+  -- ^ Fisher only: opt-in repeat-call circuit breaker state
+  , agGuidanceSource :: IORef (IO [(Text, Text)])
+  -- ^ Fisher only: opt-in source of @(section, body)@ guidance deltas
+  , agGuidanceSeen :: IORef (M.Map Text Text)
+  -- ^ Fisher only: last emitted normalized body per guidance section
   }
-
--- | Fisher only: whether a reply has a line that is a call in the
--- context file's notation, @[call NAME ARGUMENTS]@ (docs/clm.md section
--- 4), which the model sometimes writes instead of calling.
-hasTextCall :: Text -> Bool
-hasTextCall t = any isCall (T.lines t)
-  where
-    isCall l0 =
-      let l = T.strip l0
-       in case T.stripPrefix "[call " l of
-            Just rest ->
-              let (name, args) = T.break (== ' ') rest
-               in not (T.null name) && T.all (\c -> c == '_' || c == '-' || c == '.' || isAsciiAlphaNum c) name
-                    && "]" `T.isSuffixOf` args && T.length args > 2
-            Nothing -> False
-    isAsciiAlphaNum c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 
 textCallNote :: Text
 textCallNote =
@@ -409,6 +417,12 @@ setContextStrategy ag c = do
       since <- newIORef (rcOffloadGap (rlConfig setup))
       writeIORef (agContext ag) (RlmRunning (RlmRun setup st since))
   syncRecallTool ag
+
+-- | Attach an opt-in source of @(section, body)@ guidance deltas polled at
+-- each tool boundary and injected as compact @\<guidance_refresh\>@ user turns
+-- without mutating the cached system prompt.
+setGuidanceSource :: Agent -> IO [(Text, Text)] -> IO ()
+setGuidanceSource ag src = writeIORef (agGuidanceSource ag) src
 
 -- | The context strategy in force in a running agent.
 data ContextRun = CompressRun | ClmRunning ClmRun | RlmRunning RlmRun
@@ -708,6 +722,9 @@ newAgent cfg env = do
     <*> newIORef (SessionCost 0 0 0 0 0)
     <*> newIORef 0
     <*> newIORef 0
+    <*> newIORef emptyRepeatBreaker
+    <*> newIORef (pure [])
+    <*> newIORef M.empty
   where
     readD s = case reads s :: [(Double, String)] of
       [(d, "")] -> Just d
@@ -1318,6 +1335,7 @@ runConversation' ag ri = do
   writeIORef (agLastContentWithTools ag) Nothing
   writeIORef (agTurnsSinceMemory ag) 0
   writeIORef (agBudget ag) (0, cfgMaxIterations cfg)
+  writeIORef (agRepeatBreaker ag) emptyRepeatBreaker
   -- _hydrate_todo_store: the latest todo result in the history (what it
   -- raises, run_conversation raises)
   hasItems <- todoHasItems (agTodo ag)
@@ -2297,14 +2315,23 @@ runConversation' ag ri = do
                       ms' = msgs <> [set "finish_reason" finishReason msg0]
                   clm <- (clmOf <$> readIORef (agContext ag))
                   k <- readIORef (agTextCalls ag)
-                  -- Fisher only: under CLM a call written as text in the
-                  -- context file's notation runs nothing; send it back
+                  -- Fisher only: under CLM (or when cfgLeakedCallGuard is on),
+                  -- a tool call written as text/JSON runs nothing; send it back
                   -- (twice at most) instead of ending the run on it
-                  if isJust clm && k < 2 && hasTextCall final1
+                  let guardOn = cfgLeakedCallGuard (agCfg ag)
+                      clmTextCall = isJust clm && hasTextCall final1
+                      leaked =
+                        k < 2
+                          && ( if guardOn
+                                 then hasLeakedToolCall (agValid ag) final1
+                                 else clmTextCall
+                             )
+                      note = if clmTextCall then textCallNote else leakedToolCallNote
+                  if leaked
                     then do
                       writeIORef (agTextCalls ag) (k + 1)
                       say ag (pfx ag <> "⚠️  The reply has a call written as text; sending it back (" <> int (k + 1) <> "/2)")
-                      let ms2 = ms' <> [PDict [("role", PStr "user"), ("content", PStr textCallNote)]]
+                      let ms2 = ms' <> [PDict [("role", PStr "user"), ("content", PStr note)]]
                       saveSessionLog ag ms2
                       pure (outer lp {lpMessages = ms2} taskId historyLen)
                     else do
@@ -2336,11 +2363,32 @@ runConversation' ag ri = do
 
     -- | @_execute_tool_calls@
     -- | Fisher only: what was sent to the session since the last tool
-    -- boundary, as user messages.
+    -- boundary (inbox + opt-in deduplicated guidance deltas), as user messages.
     inboxTurns :: IO [PyVal]
     inboxTurns = do
       ts <- envInbox (agEnv ag)
-      pure [PDict [("role", PStr "user"), ("content", PStr t)] | t <- ts]
+      gs <- guidanceTurns
+      pure [PDict [("role", PStr "user"), ("content", PStr t)] | t <- ts <> gs]
+
+    guidanceTurns :: IO [Text]
+    guidanceTurns = do
+      src <- readIORef (agGuidanceSource ag)
+      items <- src
+      if null items
+        then pure []
+        else do
+          seen0 <- readIORef (agGuidanceSeen ag)
+          let step (seen, acc) (rawSec, rawBody) =
+                let sec = T.strip rawSec
+                    body = T.strip rawBody
+                 in if T.null sec || T.null body || M.lookup sec seen == Just body
+                      then (seen, acc)
+                      else case formatGuidanceRefresh sec body of
+                        Nothing -> (seen, acc)
+                        Just msg -> (M.insert sec body seen, msg : acc)
+              (seen1, revMsgs) = foldl step (seen0, []) items
+          when (seen1 /= seen0) $ writeIORef (agGuidanceSeen ag) seen1
+          pure (reverse revMsgs)
 
     executeToolCalls :: [PyVal] -> [PyVal] -> Text -> Int -> IO [PyVal]
     executeToolCalls calls msgs taskId apiCount = do
@@ -2353,9 +2401,27 @@ runConversation' ag ri = do
       -- reads or writes run in order (upstream runs them in parallel and
       -- loses edits)
       cwd <- envCwd (agEnv ag)
-      if length calls <= 1 || any ((== "clarify") . tcName) calls || touches || sameFileWrite cwd calls
+      breakerSeq <-
+        if cfgRepeatBreaker (agCfg ag) && length calls > 1
+          then do
+            rb <- readIORef (agRepeatBreaker ag)
+            pure (breakerNeedsSequential rb [(tcName tc, parseArgs (tcArgs tc)) | tc <- calls])
+          else pure False
+      if length calls <= 1 || any ((== "clarify") . tcName) calls || touches || sameFileWrite cwd calls || breakerSeq
         then sequential calls msgs taskId apiCount
         else concurrent calls msgs taskId apiCount
+
+    breakerNeedsSequential :: RepeatBreaker -> [(Text, PyVal)] -> Bool
+    breakerNeedsSequential rb parsed =
+      any (isMutatingTool . fst) parsed
+        || hasBatchDup S.empty keys'
+        || any (\k -> rbLastKey rb == Just k) keys'
+      where
+        keys' = [canonicalCallKey (rbStripKeys rb) nm args | (nm, args) <- parsed]
+        hasBatchDup _ [] = False
+        hasBatchDup seen (k : ks)
+          | S.member k seen = True
+          | otherwise = hasBatchDup (S.insert k seen) ks
 
     sameFileWrite cwd calls = batchWritesSameFile cwd [(tcName tc, parseArgs (tcArgs tc)) | tc <- calls]
 
@@ -2371,11 +2437,14 @@ runConversation' ag ri = do
     -- 'envLocalTool': a replay runs recall again, its model calls answered
     -- from the recorded transport, and computes read_stored again from the
     -- store (spec 4).
+    reportToolDone tc name args taskId res =
+      forM_ (cbToolDone (envCallbacks (agEnv ag))) $ \f ->
+        void (try @SomeException (f taskId (pyStrOf (tcId tc)) name args res))
+
     -- | 'invoke', reporting the call's end to 'cbToolDone'.
     invokeReported tc name args taskId = do
       r <- try @SomeException (invoke name args taskId)
-      forM_ (cbToolDone (envCallbacks (agEnv ag))) $ \f ->
-        void (try @SomeException (f taskId (pyStrOf (tcId tc)) name args (either (Left . T.pack . displayException) Right r)))
+      reportToolDone tc name args taskId (either (Left . T.pack . displayException) Right r)
       either throwIO pure r
 
     invoke name args taskId = do
@@ -2513,6 +2582,13 @@ runConversation' ag ri = do
           pure (init msgs <> [set "content" (PStr newContent) l])
         _ -> pure msgs
 
+    recordIfEnabled :: Text -> PyVal -> Either SomeException Text -> IO ()
+    recordIfEnabled nm a r = when (cfgRepeatBreaker (agCfg ag)) $ do
+      let ok = case r of
+            Right x -> isToolResultSuccess x
+            Left _ -> False
+      modifyIORef' (agRepeatBreaker ag) (\rb -> recordRepeatOutcome rb nm a ok)
+
     sequential calls msgs0 taskId apiCount = go 1 calls msgs0
       where
         total = length calls
@@ -2533,37 +2609,51 @@ runConversation' ag ri = do
               unlessQuiet ag $ mapM_ (say ag) (callLine i name args)
               progress tc name args
               t0 <- now ag
-              result <-
-                if quiet ag && isJust (localTool name args)
-                  then do
-                    -- no spinner for the loop's own tools: the line after
-                    r <- try @SomeException (invokeReported tc name args taskId)
-                    t1 <- now ag
-                    let (res, forMsg) = case r of
-                          Right x -> (x, Just x)
-                          Left e -> ("Error executing tool '" <> name <> "': " <> T.pack (displayException e), Nothing)
-                    say ag ("  " <> cuteToolMessage (envSkin env) name args (t1 - t0) forMsg)
-                    pure res
-                else if quiet ag
-                  then do
-                    fi <- envChoice env (length kawaiiWaiting)
-                    let p0 = fromMaybe name (buildToolPreview name args)
-                        p = if T.length p0 > 30 then T.take 27 p0 <> "..." else p0
-                    sp <- startSpinner (SpinnerOut (sysOut (envSys env)) (envAnimate env)) (envSkin env) ((kawaiiWaiting !! fi) <> " " <> emojiFor name <> " " <> p) "dots"
-                    r <- try @SomeException (invokeReported tc name args taskId)
-                    t1 <- now ag
-                    let (res, forMsg) = case r of
-                          Right x -> (x, Just x)
-                          Left e -> ("Error executing tool '" <> name <> "': " <> T.pack (displayException e), Nothing)
-                    stopSpinner sp (Just (cuteToolMessage (envSkin env) name args (t1 - t0) forMsg))
-                    rethrowStop r
-                    pure res
-                  else do
-                    r <- try @SomeException (invokeReported tc name args taskId)
-                    rethrowStop r
-                    pure $ case r of
-                      Right x -> x
-                      Left e -> "Error executing tool '" <> name <> "': " <> T.pack (displayException e)
+              decision <-
+                if cfgRepeatBreaker (agCfg ag)
+                  then checkRepeatBreaker <$> readIORef (agRepeatBreaker ag) <*> pure name <*> pure args
+                  else pure BreakerAllow
+              result <- case decision of
+                BreakerIntercept synthRes -> do
+                  reportToolDone tc name args taskId (Right synthRes)
+                  t1 <- now ag
+                  when (quiet ag) $
+                    say ag ("  " <> cuteToolMessage (envSkin env) name args (t1 - t0) (Just synthRes))
+                  pure synthRes
+                BreakerAllow ->
+                  if quiet ag && isJust (localTool name args)
+                    then do
+                      -- no spinner for the loop's own tools: the line after
+                      r <- try @SomeException (invokeReported tc name args taskId)
+                      t1 <- now ag
+                      recordIfEnabled name args r
+                      let (res, forMsg) = case r of
+                            Right x -> (x, Just x)
+                            Left e -> ("Error executing tool '" <> name <> "': " <> T.pack (displayException e), Nothing)
+                      say ag ("  " <> cuteToolMessage (envSkin env) name args (t1 - t0) forMsg)
+                      pure res
+                  else if quiet ag
+                    then do
+                      fi <- envChoice env (length kawaiiWaiting)
+                      let p0 = fromMaybe name (buildToolPreview name args)
+                          p = if T.length p0 > 30 then T.take 27 p0 <> "..." else p0
+                      sp <- startSpinner (SpinnerOut (sysOut (envSys env)) (envAnimate env)) (envSkin env) ((kawaiiWaiting !! fi) <> " " <> emojiFor name <> " " <> p) "dots"
+                      r <- try @SomeException (invokeReported tc name args taskId)
+                      t1 <- now ag
+                      let (res, forMsg) = case r of
+                            Right x -> (x, Just x)
+                            Left e -> ("Error executing tool '" <> name <> "': " <> T.pack (displayException e), Nothing)
+                      stopSpinner sp (Just (cuteToolMessage (envSkin env) name args (t1 - t0) forMsg))
+                      rethrowStop r
+                      recordIfEnabled name args r
+                      pure res
+                    else do
+                      r <- try @SomeException (invokeReported tc name args taskId)
+                      rethrowStop r
+                      recordIfEnabled name args r
+                      pure $ case r of
+                        Right x -> x
+                        Left e -> "Error executing tool '" <> name <> "': " <> T.pack (displayException e)
               t1 <- now ag
               let msgs1 = msgs <> [PDict [("role", PStr "tool"), ("content", PStr (truncateResult result)), ("tool_call_id", tcId tc)]]
               unlessQuiet ag $ mapM_ (say ag) (doneLines i (t1 - t0) result)
@@ -2610,6 +2700,12 @@ runConversation' ag ri = do
           forM_ sp $ \s' ->
             stopSpinner s' (Just ("⚡ " <> int (length results0) <> "/" <> int total <> " tools completed in " <> fmtF 1 (sum (map (snd . fst) results0)) <> "s total"))
           mapM_ (rethrowStop . snd) results0
+          when (cfgRepeatBreaker (agCfg ag)) $
+            forM_ (zip parsed results0) $ \((_, nm, args), ((res, _), rawRes)) ->
+              let ok = case rawRes of
+                    Right _ -> isToolResultSuccess res
+                    Left _ -> False
+               in modifyIORef' (agRepeatBreaker ag) (\rb -> recordRepeatOutcome rb nm args ok)
           let results = map fst results0
           out <- forM (zip3 [1 :: Int ..] parsed results) $ \(i, (tc, nm, args), (res, dur)) -> do
             if quiet ag

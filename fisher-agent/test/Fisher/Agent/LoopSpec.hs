@@ -8,7 +8,7 @@
 -- result, the session database rows and the session log.
 module Fisher.Agent.LoopSpec (spec, scenarioConfig, runCaseWith, DbFactory, hasInterrupts) where
 
-import Control.Monad (forM, forM_, when)
+import Control.Monad (forM, forM_, void, when)
 import qualified Data.ByteString as BS
 import Data.IORef
 import Data.List (sortOn)
@@ -26,11 +26,13 @@ import Test.Hspec
 import Fisher.Agent.Aux
 import Fisher.Agent.AuxSpec (testSys)
 import Fisher.Agent.Display (defaultSkin)
+import Fisher.Agent.Hygiene (leakedToolCallNote)
 import Fisher.Agent.Loop
 import Fisher.Agent.Metadata
 import Fisher.Agent.Replay
 import Fisher.Agent.Session
 import Fisher.Agent.TestUtil
+import Fisher.Agent.Types (AuxError (..))
 import Fisher.LLM.Auth.PyYaml (loadConfigOrdered)
 import Fisher.LLM.Errors (LLMError (..))
 import Fisher.LLM.Http
@@ -137,6 +139,166 @@ spec = do
   b4 <- runIO (loadCases "test/golden/b4/loop.json")
   describe "AIAgent.run_conversation: todo and memory" $
     forM_ b4 $ \c -> it (T.unpack (txt "name" c)) $ runCaseWith memoryDb Nothing c
+  describe "Opt-in worker loop hygiene" $ do
+    it "cfgRepeatBreaker=True intercepts identical repeat calls across turns and within a multi-call batch, and resets after an intervening write_file" $ do
+      let batchRepeatResp =
+            chatToolResp
+              [ ("c1", "read_file", "{\"path\":\"A.lean\",\"offset\":1,\"status\":\"first\"}")
+              , ("c2", "read_file", "{\"offset\":1,\"path\":\"A.lean\",\"status\":\"second\"}") ]
+          acrossTurnRepeatResp =
+            chatToolResp [("c3", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")]
+          writeResp =
+            chatToolResp [("c4", "write_file", "{\"path\":\"A.lean\",\"content\":\"updated\"}")]
+          readAfterWriteResp =
+            chatToolResp [("c5", "read_file", "{\"path\":\"A.lean\",\"offset\":1}")]
+          distinctBatchResp =
+            chatToolResp
+              [ ("c6", "read_file", "{\"path\":\"B.lean\"}")
+              , ("c7", "read_file", "{\"path\":\"C.lean\"}") ]
+          repeatLastOfConcurrentResp =
+            chatToolResp [("c8", "read_file", "{\"path\":\"C.lean\"}")]
+          finalResp = chatTextResp "Done."
+      (res1, invoked1, doneEvs1, reqs1, ag) <-
+        runHygieneCase
+          (\c -> c {cfgRepeatBreaker = True})
+          (\_ -> pure ())
+          [batchRepeatResp, acrossTurnRepeatResp, writeResp, readAfterWriteResp, finalResp]
+          (\name args -> pure (name <> ":" <> dumpsAscii args))
+      case res1 of
+        RunDone r -> do
+          get "completed" r `shouldBe` Just (PBool True)
+          get "final_response" r `shouldBe` Just (PStr "Done.")
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      -- c1 (read A), c4 (write A), c5 (read A) actually ran; c2 and c3 were intercepted
+      map fst invoked1 `shouldBe` ["read_file", "write_file", "read_file"]
+      -- cbToolDone fired for all 5 calls, with synthetic Loop Hygiene results for c2 and c3
+      length doneEvs1 `shouldBe` 5
+      case doneEvs1 of
+        [(_, "c1", Right r1), (_, "c2", Right r2), (_, "c3", Right r3), (_, "c4", Right r4), (_, "c5", Right r5)] -> do
+          T.isPrefixOf "read_file:" r1 `shouldBe` True
+          T.isInfixOf "[Loop Hygiene:" r2 `shouldBe` True
+          T.isInfixOf "[Loop Hygiene:" r3 `shouldBe` True
+          T.isPrefixOf "write_file:" r4 `shouldBe` True
+          T.isPrefixOf "read_file:" r5 `shouldBe` True
+        other -> expectationFailure ("unexpected cbToolDone events: " <> show other)
+      -- Request 2 sees the synthetic Loop Hygiene message for c2
+      let req2Msgs = reqMessages (reqs1 !! 1)
+          c2Content = [c | m <- req2Msgs, get "tool_call_id" m == Just (PStr "c2"), Just (PStr c) <- [get "content" m]]
+      length c2Content `shouldBe` 1
+      T.isInfixOf "[Loop Hygiene:" (head c2Content) `shouldBe` True
+      -- Also check concurrent distinct batch updates breaker in batch order and reset across conversations
+      (res2, invoked2, doneEvs2, _, _) <-
+        runHygieneCase
+          (\c -> c {cfgRepeatBreaker = True})
+          (\_ -> pure ())
+          [distinctBatchResp, repeatLastOfConcurrentResp, finalResp]
+          (\name args -> pure (name <> ":" <> dumpsAscii args))
+      case res2 of
+        RunDone r -> get "final_response" r `shouldBe` Just (PStr "Done.")
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      length invoked2 `shouldBe` 2
+      length doneEvs2 `shouldBe` 3
+      case doneEvs2 !! 2 of
+        (_, "c8", Right r8) -> T.isInfixOf "[Loop Hygiene:" r8 `shouldBe` True
+        other -> expectationFailure ("expected intercepted c8, got: " <> show other)
+      -- Silence unused ag binding cleanly while confirming defaultAgentConfig defaults are False
+      cfgRepeatBreaker defaultAgentConfig `shouldBe` False
+      cfgLeakedCallGuard defaultAgentConfig `shouldBe` False
+      void (agentCachedPrompt ag)
+
+    it "cfgLeakedCallGuard=True rejects raw leaked tool-call JSON in non-CLM prose (at most twice) and accepts clean final reply, while cfgLeakedCallGuard=False leaves non-CLM unchanged" $ do
+      let leaked1 = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"A.lean\"}}"
+          leaked2 = "Let me call this:\n{\"tool\": \"read_file\", \"args\": {\"path\": \"A.lean\"}}"
+          leaked3 = "{\"name\": \"read_file\", \"arguments\": {\"path\": \"B.lean\"}}"
+      -- Case 1: cfgLeakedCallGuard=True rejects twice and accepts clean 3rd reply
+      (resClean, _, _, reqsClean, _) <-
+        runHygieneCase
+          (\c -> c {cfgLeakedCallGuard = True})
+          (\_ -> pure ())
+          [chatTextResp leaked1, chatTextResp leaked2, chatTextResp "Final clean answer."]
+          (\_ _ -> pure "ok")
+      case resClean of
+        RunDone r -> do
+          get "final_response" r `shouldBe` Just (PStr "Final clean answer.")
+          get "api_calls" r `shouldBe` Just (PInt 3)
+          get "completed" r `shouldBe` Just (PBool True)
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      let req3UserMsgs = [c | m <- reqMessages (reqsClean !! 2), get "role" m == Just (PStr "user"), Just (PStr c) <- [get "content" m]]
+      length (filter (== leakedToolCallNote) req3UserMsgs) `shouldBe` 2
+
+      -- Case 2: cfgLeakedCallGuard=True caps rejections at 2 (accepts 3rd leaked reply)
+      (resCap, _, _, _, _) <-
+        runHygieneCase
+          (\c -> c {cfgLeakedCallGuard = True})
+          (\_ -> pure ())
+          [chatTextResp leaked1, chatTextResp leaked2, chatTextResp leaked3]
+          (\_ _ -> pure "ok")
+      case resCap of
+        RunDone r -> do
+          get "final_response" r `shouldBe` Just (PStr leaked3)
+          get "api_calls" r `shouldBe` Just (PInt 3)
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+
+      -- Case 3: cfgLeakedCallGuard=False leaves non-CLM unchanged
+      (resOff, _, _, _, _) <-
+        runHygieneCase
+          (\c -> c {cfgLeakedCallGuard = False})
+          (\_ -> pure ())
+          [chatTextResp leaked1]
+          (\_ _ -> pure "ok")
+      case resOff of
+        RunDone r -> do
+          get "final_response" r `shouldBe` Just (PStr leaked1)
+          get "api_calls" r `shouldBe` Just (PInt 1)
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+
+    it "setGuidanceSource injects compact <guidance_refresh> deltas at tool boundaries and deduplicates unchanged sections without mutating cached system prompt" $ do
+      stepRef <- newIORef (0 :: Int)
+      guidanceRef <- newIORef ([("policy", "Check goals first.")] :: [(Text, Text)])
+      let call1 = chatToolResp [("g1", "read_file", "{\"path\":\"A.lean\"}")]
+          call2 = chatToolResp [("g2", "read_file", "{\"path\":\"B.lean\"}")]
+          call3 = chatToolResp [("g3", "read_file", "{\"path\":\"C.lean\"}")]
+          finalResp = chatTextResp "All set."
+          toolHandler _ _ = do
+            k <- atomicModifyIORef' stepRef (\n -> (n + 1, n + 1))
+            case k of
+              1 -> writeIORef guidanceRef [("policy", "Check goals first.")]
+              2 -> writeIORef guidanceRef [("policy", "  Check goals first.  "), ("empty", "   ")]
+              3 -> writeIORef guidanceRef [("policy", "Updated policy."), ("task", "Focus on lemma 2.")]
+              _ -> pure ()
+            pure "ok"
+      (res, _, _, reqs, ag) <-
+        runHygieneCase
+          id
+          (\a -> setGuidanceSource a (readIORef guidanceRef))
+          [call1, call2, call3, finalResp]
+          toolHandler
+      case res of
+        RunDone r -> get "final_response" r `shouldBe` Just (PStr "All set.")
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      length reqs `shouldBe` 4
+      let sysPrompts = [sysMsg | req <- reqs, let sysMsg = [c | m <- reqMessages req, get "role" m == Just (PStr "system"), Just (PStr c) <- [get "content" m]]]
+      -- System prompt is identical across all 4 requests and matches agentCachedPrompt
+      case sysPrompts of
+        ([p1] : rest) -> do
+          forM_ rest $ \ps -> ps `shouldBe` [p1]
+          cached <- agentCachedPrompt ag
+          cached `shouldBe` Just p1
+        other -> expectationFailure ("expected single system message per request, got: " <> show other)
+      let userTexts req = [c | m <- reqMessages req, get "role" m == Just (PStr "user"), Just (PStr c) <- [get "content" m]]
+          refreshes req = filter ("<guidance_refresh " `T.isPrefixOf`) (userTexts req)
+      -- Request 1: none yet (before first tool boundary)
+      refreshes (reqs !! 0) `shouldBe` []
+      -- Request 2: initial policy delta injected
+      refreshes (reqs !! 1) `shouldBe` ["<guidance_refresh section=\"policy\">\nCheck goals first.\n</guidance_refresh>"]
+      -- Request 3: unchanged policy + empty section deduplicated/skipped (no new refresh!)
+      refreshes (reqs !! 2) `shouldBe` ["<guidance_refresh section=\"policy\">\nCheck goals first.\n</guidance_refresh>"]
+      -- Request 4: updated policy + new task section injected
+      refreshes (reqs !! 3)
+        `shouldBe`
+          [ "<guidance_refresh section=\"policy\">\nCheck goals first.\n</guidance_refresh>"
+          , "<guidance_refresh section=\"policy\">\nUpdated policy.\n</guidance_refresh>"
+          , "<guidance_refresh section=\"task\">\nFocus on lemma 2.\n</guidance_refresh>" ]
   where
     memoryDb _ = do
       (db, mdb) <- memorySessionDB
@@ -357,3 +519,142 @@ runCaseWith mkDb rec c = withSystemTempDirectory "fisher-loop" $ \tmp0 -> do
     asL = \case
       PList xs -> xs
       _ -> []
+
+chatTextResp :: Text -> PyVal
+chatTextResp content =
+  PDict
+    [ ("id", PStr "chatcmpl-test")
+    , ("object", PStr "chat.completion")
+    , ( "choices"
+      , PList
+          [ PDict
+              [ ("index", PInt 0)
+              , ("finish_reason", PStr "stop")
+              , ("message", PDict [("role", PStr "assistant"), ("content", PStr content)]) ] ] ) ]
+
+chatToolResp :: [(Text, Text, Text)] -> PyVal
+chatToolResp calls =
+  PDict
+    [ ("id", PStr "chatcmpl-test")
+    , ("object", PStr "chat.completion")
+    , ( "choices"
+      , PList
+          [ PDict
+              [ ("index", PInt 0)
+              , ("finish_reason", PStr "tool_calls")
+              , ( "message"
+                , PDict
+                    [ ("role", PStr "assistant")
+                    , ("content", PNull)
+                    , ( "tool_calls"
+                      , PList
+                          [ PDict
+                              [ ("id", PStr cid)
+                              , ("type", PStr "function")
+                              , ("function", PDict [("name", PStr nm), ("arguments", PStr argsJson)]) ]
+                          | (cid, nm, argsJson) <- calls ] ) ] ) ] ] ) ]
+
+reqMessages :: HttpReq -> [PyVal]
+reqMessages hr = case hrBody hr >>= get "messages" of
+  Just (PList ms) -> ms
+  _ -> []
+
+runHygieneCase ::
+  (AgentConfig -> AgentConfig) ->
+  (Agent -> IO ()) ->
+  [PyVal] ->
+  (Text -> PyVal -> IO Text) ->
+  IO (AgentResult, [(Text, PyVal)], [(Text, Text, Either Text Text)], [HttpReq], Agent)
+runHygieneCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fisher-hygiene-loop" $ \tmp0 -> do
+  tmp <- canonicalizePath tmp0
+  let home = tmp </> "home"
+      fisher = home </> ".fisher"
+      work = tmp </> "work"
+  createDirectoryIfMissing True fisher
+  createDirectoryIfMissing True work
+  uuidN <- newIORef (0 :: Int)
+  reqs <- newIORef []
+  queue <- newIORef responses
+  invoked <- newIORef []
+  doneEvs <- newIORef []
+  let sys0 = testSys home [("HOME", T.pack home), ("FISHER_TIMEZONE", "UTC")] (\_ -> pure ())
+      sys = sys0 {sysNow = pure clock0, sysSleep = \_ -> pure (), sysUuidHex = atomicModifyIORef' uuidN (\n -> (n + 1, uuidAt (n + 1)))}
+      rt = Runtime (pure clock0) (\_ -> pure ()) (pure 0)
+      respond hr =
+        if hrMethod hr == "GET"
+          then pure (Right (HttpResp 200 [] "{\"data\":[]}"))
+          else do
+            modifyIORef reqs (<> [hr])
+            q <- readIORef queue
+            case q of
+              [] -> pure (Right (HttpResp 500 [] "{\"error\":{\"message\":\"no canned response\"}}"))
+              (r : rest) -> do
+                writeIORef queue rest
+                pure (Right (HttpResp 200 [] (TE.encodeUtf8 (dumpsAscii r))))
+      tr = Transport (\hr _ -> respond hr) (\_ _ _ -> pure (Left ConnectionError))
+      mkDef nm =
+        PDict
+          [ ("type", PStr "function")
+          , ( "function"
+            , PDict
+                [ ("name", PStr nm)
+                , ("description", PStr ("test " <> nm))
+                , ("parameters", PDict [("type", PStr "object"), ("properties", PDict [])]) ] ) ]
+      runner =
+        ToolRunner
+          { trDefinitions = [mkDef "read_file", mkDef "write_file"]
+          , trPrinted = []
+          , trCall = \nm args _ _ -> do
+              modifyIORef invoked (<> [(nm, args)])
+              toolFn nm args
+          , trEmoji = const Nothing
+          , trReadFilesSummary = \_ -> pure []
+          , trCleanup = \_ -> pure ()
+          , trSetInterrupt = \_ -> pure ()
+          , trRequirements = pure [] }
+  cache <- newModelCache
+  let env =
+        AgentEnv
+          { envSys = sys
+          , envRuntime = rt
+          , envTransport = tr
+          , envLlm = Env (sysUuidHex sys) (\_ _ -> pure "")
+          , envNowLocal = pure fixedTime
+          , envPromptNow = pure fixedTime
+          , envCwd = pure work
+          , envChoice = \_ -> pure 0
+          , envAnimate = False
+          , envDb = Nothing
+          , envTools = runner
+          , envAux = \_ -> pure (Left (AuxNoProvider ""))
+          , envAuxEnv = Nothing
+          , envMeta = MetaEnv tr (pure clock0) fisher cache (\_ -> pure ())
+          , envSkin = defaultSkin
+          , envConfig = PDict []
+          , envCallbacks =
+              noCallbacks
+                { cbToolDone = Just (\_ cid nm _ res -> modifyIORef doneEvs (<> [(nm, cid, res)])) }
+          , envWarn = \_ -> pure ()
+          , envPromptHook = pure
+          , envWriteFiles = False
+          , envLocalTool = \_ _ act -> act
+          , envInbox = pure [] }
+      cfg =
+        modCfg
+          defaultAgentConfig
+            { cfgModel = "test/model"
+            , cfgApiKey = "sk-test-1234567890"
+            , cfgBaseUrl = "http://127.0.0.1:8080/v1"
+            , cfgProvider = "custom"
+            , cfgToolDelay = 0
+            , cfgQuiet = True
+            , cfgSkipContextFiles = True
+            , cfgSkipMemory = True
+            , cfgSessionId = Just "hygiene-test-session" }
+  ag <- newAgent cfg env
+  setupAgent ag
+  res <- runConversation ag (runInput "Solve the test task.")
+  inv <- readIORef invoked
+  evs <- readIORef doneEvs
+  rs <- readIORef reqs
+  pure (res, inv, evs, rs, ag)
