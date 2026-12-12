@@ -169,6 +169,7 @@ test-suite fisher-cli-test
       Fisher.BannerSpec
       Fisher.ChatStreamSpec
       Fisher.Cli.AddSmtSpec
+      Fisher.Cli.AgentChatSpec
       Fisher.Cli.CheckLiveSpec
       Fisher.Cli.ClaudeLoginSpec
       Fisher.Cli.CreateSpec

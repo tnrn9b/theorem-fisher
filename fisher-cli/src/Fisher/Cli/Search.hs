@@ -136,6 +136,7 @@ module Fisher.Cli.Search
   , indexCacheFor
   , Cascade (..)
   , cascadeFor
+  , resolveRoleModel
   , searchTiersConfig
   , modelCommand
   , attemptTag
@@ -147,13 +148,18 @@ module Fisher.Cli.Search
   , graphConfigFor
   , effectiveDials
   , persistGraphTaskSnapshot
+  , resolveSearchLoopHygiene
+  , loopHygieneEnv
   , attemptEnv
+  , attemptEnvWithHygiene
   , isNative
     -- * The learned policy
   , learnEnabled
   , lessonsEnabled
   , mineSearch
+  , mineSearchWithGate
   , liveJudge
+  , liveJudgeModel
   , reportAfterLessons
   , lessonsEnv
   , searchRunId
@@ -168,9 +174,12 @@ module Fisher.Cli.Search
   , learnPolicy
   , learnApplied
   , portfolioTactics
-    -- * Role drift
+    -- * Role drift & online ATC gating
   , driftEnabled
   , searchDriftPairs
+  , atcGateGeomMode
+  , withOptionalAtcGate
+  , searchGateAndRolePairs
     -- * The smt arm
   , SmtSetup (..)
   , smtAvailable
@@ -221,7 +230,7 @@ import Data.Aeson.Encode.Pretty (encodePretty)
 import Data.Aeson.Types (Pair)
 import Data.IORef
 import Data.List (isPrefixOf, nub)
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import System.Environment (getArgs)
 import qualified Data.Text.IO as TIO
 import Data.Time (defaultTimeLocale, formatTime, getZonedTime)
@@ -259,7 +268,19 @@ import Fisher.Paths (fisherDirName, getFisherHome)
 import Fisher.Project (InitOptions (..), defaultInitOptions, initializeProject)
 import Fisher.Py.Value (PyVal (..), get)
 import Fisher.RLM.Types (Model, ModelError (..), Reply (..))
-import Fisher.Role (PromptPart, Role, partText)
+import Fisher.Role (PromptPart, Role (..), partText)
+import Fisher.Role.Agent (AskGate)
+import Fisher.Role.AtcGate
+  ( AtcGateConfig (..)
+  , AtcGateMode (..)
+  , RoleDriftGate
+  , atcAskGate
+  , atcGateReportJson
+  , defaultAtcGateConfig
+  , newRoleDriftGate
+  , parseAtcGateMode
+  , resolveAtcGateTau
+  )
 import Fisher.Role.Contract (defaultWeights)
 import Fisher.Search.Auto (AutoConfig (..), Lsp (..), defaultAutoConfig, gateTactics)
 import Fisher.Search.Check
@@ -272,7 +293,7 @@ import Fisher.Search.Child (ChildStats (..), runChild, streamStats)
 import Fisher.Agent.UiHooks (runlogGuard, runlogWarn)
 import Fisher.Learn.Drift (loadSearchEpisode, scoreEpisodeWith, summarizeEpisodes)
 import Fisher.Learn.Policy (Defaults (..), GoalPolicy (..), Policy (..), computePolicy, exploreNow, policyDiff, policyFor, policyPath, readPolicy, writePolicy)
-import Fisher.Learn.Mine (judgeCostEstimate, mineReportJson, mineRun)
+import Fisher.Learn.Mine (judgeCostEstimate, mineReportJson, mineRunWithGate)
 import Fisher.Search.GraphJobs (Ask)
 import Fisher.Learn.Stats (Level (..), Stats (..), loadStats, shapeAttempts)
 import Fisher.Runlog (Capture (..), GoalRow (..), NewRun (..), RunEnd (..), RunKind (..), RunRow (..), Runlog, closeRunlog, endRun, event, getRun, openRunlog, projectKeyOf, recordPolicyChange, runlogPath, startRun, upsertGoal)
@@ -281,7 +302,7 @@ import Fisher.Search.Shape (renderShape, shapeOf)
 import Fisher.Search.Stream (StreamEvent (..), streamEvents)
 import Fisher.Search.Controller (StallRule (..), Stop (..), StopReason (..), defaultStallRule, stopReasonText)
 import Fisher.Search.Graph (Graph (..), Node (..), NodeId)
-import Fisher.Search.GraphRun (AskError (..), GraphConfig (..), GraphEnv (..), GraphEvent (..), GraphReport (..), Job (..), Kind (..), plannerModel, runGraph)
+import Fisher.Search.GraphRun (AskError (..), GraphConfig (..), GraphEnv (..), GraphEvent (..), GraphReport (..), Job (..), Kind (..), plannerModel, runGraphWithGate)
 import Fisher.Search.Headless
 import Fisher.Search.Lean (Decl (..), declarations, openGoals)
 import Fisher.Search.Orchestrate (AttemptOrchestrator, Orchestrator (..), attemptKey, realOrchestrator)
@@ -463,6 +484,14 @@ data RunArgs = RunArgs
   -- ^ @--independence low|medium|high@
   , raStructuredBoard :: Bool
   -- ^ @--structured-board@: append runtime-stamped @proof_results@ table to graph briefs
+  , raRoleModels :: Map.Map Role T.Text
+  -- ^ @--<role>-model MODEL@ overrides keyed by 'Role'
+  , raAtcGate :: Maybe AtcGateMode
+  -- ^ @--atc-gate off|auto|TAU@
+  , raLoopHygiene :: Bool
+  -- ^ worker loop hygiene (default ON for native search workers; @--no-loop-hygiene@ turns it off)
+  , raLoopHygieneGiven :: Bool
+  -- ^ @--loop-hygiene@ or @--no-loop-hygiene@ was on the command line
   }
   deriving (Eq, Show)
 
@@ -473,6 +502,7 @@ defaultRunArgs = RunArgs Nothing ["claude-code", nativeBackend] 4 7200 1200 40 3
                          Nothing True (srTurns defaultStallRule) (fromMaybe 1.5 (srDollars defaultStallRule)) True
                          False True True True Nothing Nothing False
                          False False False False Nothing Nothing Nothing False
+                         Map.empty Nothing True False
 
 runUsage :: IO a
 runUsage = do
@@ -500,6 +530,9 @@ runUsageText = unlines
     , "                 [--repair-seconds 120] [--auto-warmup-seconds 600]"
     , "                 [--no-retrieval] [--no-library] [--facts N] [--facts-chars N] [--library-dir DIR]"
     , "                 [--library-read-only] [--no-lessons] [--drift]"
+    , "                 [--coordinator-model MODEL] [--planner-model MODEL] [--worker-model MODEL] [--helper-model MODEL]"
+    , "                 [--verifier-model MODEL] [--retriever-model MODEL] [--summarizer-model MODEL] [--judge-model MODEL]"
+    , "                 [--atc-gate off|auto|TAU] [--loop-hygiene | --no-loop-hygiene]"
     , "       fisher search FILE --print-facts [--facts N] [--facts-chars N] [--no-library] [--library-dir DIR]"
     , "       fisher search check --root ROOT --file FILE --goal NAME --agent AGENT_FILE [--native] [--allow AXIOM]..." ]
 
@@ -564,8 +597,25 @@ parseRun args a = case args of
   "--record" : v : r | not (null v) -> parseRun r a {raRecord = Just v}
   "--replay" : v : r | not (null v) -> parseRun r a {raReplay = Just v}
   "--drift" : r -> parseRun r a {raDrift = True}
+  "--coordinator-model" : v : r -> setRoleModel Coordinator v r
+  "--planner-model" : v : r -> setRoleModel Planner v r
+  "--worker-model" : v : r -> setRoleModel Worker v r
+  "--helper-model" : v : r -> setRoleModel Helper v r
+  "--verifier-model" : v : r -> setRoleModel Verifier v r
+  "--retriever-model" : v : r -> setRoleModel Retriever v r
+  "--summarizer-model" : v : r -> setRoleModel Summarizer v r
+  "--judge-model" : v : r -> setRoleModel Judge v r
+  "--atc-gate" : v : r | Right mode <- parseAtcGateMode (T.pack v) -> parseRun r a {raAtcGate = Just mode}
+  "--loop-hygiene" : r -> parseRun r a {raLoopHygiene = True, raLoopHygieneGiven = True}
+  "--no-loop-hygiene" : r -> parseRun r a {raLoopHygiene = False, raLoopHygieneGiven = True}
   f : r | not ("--" `isPrefixOf` f), raFile a == Nothing -> parseRun r a {raFile = Just f}
   _ -> Nothing
+  where
+    setRoleModel role v rest =
+      let t = T.strip (T.pack v)
+       in if T.null t
+            then Nothing
+            else parseRun rest a {raRoleModels = Map.insert role t (raRoleModels a)}
 
 -- | The run's models and whether the compute controller is on: the tiers
 -- (the flag, else the config's), the single model the backends get when no
@@ -586,11 +636,35 @@ data Cascade = Cascade
 
 cascadeFor :: RunArgs -> [T.Text] -> Cascade
 cascadeFor ra configTiers
+  | Just wm <- Map.lookup Worker (raRoleModels ra), isNothing (raTiers ra) =
+      Cascade [] (Just wm) False False
   | raCascade ra && (length tiers >= 2 || (length tiers == 1 && raEarlyStop ra)) = Cascade tiers (raModel ra) True (raEarlyStop ra)
   | otherwise = Cascade [] (lastTier <|> raModel ra) False False
   where
     tiers = fromMaybe configTiers (raTiers ra)
     lastTier = if null tiers then Nothing else Just (last tiers)
+
+-- | Resolve the model name for a 'Role':
+-- 1. Explicit @--<role>-model@ override in @roleModels@.
+-- 2. For 'Worker': first tier if @tiers@ is non-empty, else @raModel@, else @configuredModel@.
+-- 3. For all other roles: 'plannerModel' of @(tiers, raModel)@, else @configuredModel@.
+resolveRoleModel :: Map.Map Role T.Text -> [T.Text] -> Maybe T.Text -> T.Text -> Role -> T.Text
+resolveRoleModel roleModels tiers mModel fallback role =
+  case Map.lookup role roleModels of
+    Just m -> m
+    Nothing -> case role of
+      Worker -> case tiers of
+        (t : _) -> t
+        [] -> fromMaybe fallback mModel
+      _ -> fromMaybe fallback (plannerModel tiers mModel)
+
+-- | Whether worker loop hygiene is active for native @fisher search@ workers:
+-- explicit @--loop-hygiene@ / @--no-loop-hygiene@ takes precedence; otherwise
+-- enabled unless @fisher.loop_hygiene: false@ in @config.yaml@.
+resolveSearchLoopHygiene :: RunArgs -> A.Value -> Bool
+resolveSearchLoopHygiene ra cfg
+  | raLoopHygieneGiven ra = raLoopHygiene ra
+  | otherwise = getPath ["fisher", "loop_hygiene"] cfg /= Just (A.Bool False)
 
 -- | @fisher.search.tiers@ in the config: a list of model names (blank
 -- ones dropped); anything else is no tiers.
@@ -1114,6 +1188,8 @@ checkGraph ra
   | isJust (raReplay ra), bad@(_ : _) <- replayRefused =
       Left ("--replay does not take " <> T.intercalate ", " bad <> ": a replay writes nothing and replays the flat search only")
   | isJust (raRecord ra) && raGraph ra = Left "--record does not take --graph: only the flat search is recorded"
+  | isJust (raTiers ra) && Map.member Worker (raRoleModels ra) =
+      Left "--worker-model cannot be combined with --tiers"
   | not (raGraph ra) =
       if raGraphFlags ra
         then Left "--max-depth, --max-splits and --cap-usd need --graph"
@@ -1121,7 +1197,9 @@ checkGraph ra
           then Left "--structured-board needs --graph"
           else if isJust (raCuriosity ra)
             then Left "--curiosity needs --graph"
-            else Right (applyDialDefaults ra)
+            else if Map.member Planner (raRoleModels ra) || Map.member Verifier (raRoleModels ra)
+              then Left "--planner-model and --verifier-model need --graph"
+              else Right (applyDialDefaults ra)
   | raSingle ra /= Nothing || raOnePerGoalGiven ra = Left "--graph does not take --single or --one-per-goal"
   | otherwise = (\bs -> applyDialDefaults ra {raBackends = bs}) <$> graphBackends (if raBackendsGiven ra then Just (raBackends ra) else Nothing)
   where
@@ -1188,10 +1266,13 @@ runMain ra0 file0 = do
   searchLessons <- promptLessonsFor liOff root
   let li0 = liOff {liLessons = searchLessons}
       m = liMachine li0
-      casc = cascadeFor ra (searchTiersConfig (liConfig li0))
+      configTiers = searchTiersConfig (liConfig li0)
+      effectiveTiers = fromMaybe configTiers (raTiers ra)
+      casc = cascadeFor ra configTiers
+      hygieneOn = resolveSearchLoopHygiene ra (liConfig li0)
       mainState = fromMaybe (mFisherHome m </> "autoformalize") (Map.lookup "FISHER_AUTOFORMALIZE_MANAGED_STATE_DIR" (liBaseEnv li0))
   -- stage the workflow assets once, where every attempt copies them from
-  prep <- planFor li0 baseWs Nothing (fromMaybe (case raBackends ra of { b : _ -> b; [] -> "claude-code" }) (raSingle ra)) (raWorkflow ra) rel Nothing
+  prep <- planFor li0 baseWs Nothing hygieneOn (fromMaybe (case raBackends ra of { b : _ -> b; [] -> "claude-code" }) (raSingle ra)) (raWorkflow ra) rel Nothing
   case prep of
     Left e -> hPutStrLn stderr ("(>_<) " <> T.unpack e) >> exitWith (ExitFailure 1)
     Right _ -> pure ()
@@ -1244,8 +1325,6 @@ runMain ra0 file0 = do
           finish attempts goals outcome cost = do
             t1 <- clockNow
             finishSearchLog slog attempts goals (RunEnd t1 Nothing outcome cost Nothing Nothing Nothing)
-          -- after finish: the lessons pass over the run, its report's object
-          mineAfter = mineSearch ra casc (liConfig li0) (mFisherHome m) root slog lessonsOn
           driftAfter = searchDriftPairs ra (liConfig li0) (mFisherHome m) tlsTransport (lookupEnvOrDotenv (mFisherHome m)) slog
           runAttempt spec = do
             n <- atomicModifyIORef' counter (\c -> (c + 1, c + 1))
@@ -1290,7 +1369,7 @@ runMain ra0 file0 = do
                     bytes <- if there then BS.readFile path else pure ""
                     forM_ (streamTimes (csWall <$> stats) (streamEvents (asBackend spec) bytes)) $ \(t, k, d) -> event rl tag t k d
                   pure res
-            planned <- planFor li0 ws (Just state) (asBackend spec) (raWorkflow ra) rel (if native then Nothing else asModel spec)
+            planned <- planFor li0 ws (Just state) hygieneOn (asBackend spec) (raWorkflow ra) rel (if native then Nothing else asModel spec)
             case planned of
               Left e -> unstarted (plainResult Nothing Nothing ("plan failed: " <> e))
               Right (argv0, cwd', env) -> case (if native then maybe Right setModel (asModel spec <|> cModel casc) argv0 else Right argv0) of
@@ -1301,7 +1380,9 @@ runMain ra0 file0 = do
                   Left e -> unstarted (plainResult Nothing Nothing e)
                   Right hargv -> do
                     logged <- begin hargv
-                    let runEnv = lessonsEnv lessonsOn ((if logged then attemptRunEnv tag parentId else id) (ledgerEnv (watching && native) tag env))
+                    let runEnv =
+                          (if native then loopHygieneEnv hygieneOn else id)
+                            (lessonsEnv lessonsOn ((if logged then attemptRunEnv tag parentId else id) (ledgerEnv (watching && native) tag env)))
                         child = runChild (map T.unpack hargv) cwd' (Map.toList runEnv) secs dir
                         readOut = do
                           out <- try @SomeException (readUtf8 (ws </> rel))
@@ -1366,16 +1447,18 @@ runMain ra0 file0 = do
             Just _ -> \(ran, during) ->
               autoStateJson (offAtStart <|> ("--single runs no automation" <$ raSingle ra)) ran during
                 <> either (const []) (maybe [] (\(_, w) -> ["auto_warmup_s" .= (fromIntegral (round (w * 10) :: Int) / 10 :: Double)])) started
-      ( if raGraph ra
-          then graphMain ra casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) (void . persistGraphTaskSnapshot ra runDir slog) finish mineAfter driftAfter smtOut
-          else swarmMain ra file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape )
+      ( withOptionalAtcGate ra (liConfig li0) (mFisherHome m) tlsTransport (lookupEnvOrDotenv (mFisherHome m)) $ \mGate ->
+          let mineAfter = mineSearchWithGate (atcAskGate <$> mGate) ra casc (liConfig li0) (mFisherHome m) root slog lessonsOn
+           in if raGraph ra
+                then graphMain ra effectiveTiers mGate casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) (void . persistGraphTaskSnapshot ra runDir slog) finish mineAfter driftAfter smtOut
+                else swarmMain ra mGate file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape )
         `finally` mapM_ (lspClose . aeLsp) (seAuto env1)
     ) `onException` cancelled `finally` closeSearchLog slog
 
-swarmMain :: RunArgs -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> (Event -> IO ()) -> SearchEnv -> SearchConfig -> Maybe T.Text
+swarmMain :: RunArgs -> Maybe RoleDriftGate -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> (Event -> IO ()) -> SearchEnv -> SearchConfig -> Maybe T.Text
           -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> [(T.Text, T.Text)] -> Finish -> IO A.Value -> IO [Pair]
           -> (T.Text -> (T.Text, [Pair])) -> IO () -> IO ()
-swarmMain ra file root rel runDir eventsH logE env0 cfg offAtStart startEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape = do
+swarmMain ra mGate file root rel runDir eventsH logE env0 cfg offAtStart startEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape = do
   r <- swarmSearch ra logE env0 cfg offAtStart startEvents original
   hClose eventsH
   case r of
@@ -1397,7 +1480,8 @@ swarmMain ra file root rel runDir eventsH logE env0 cfg offAtStart startEvents a
         mineAfter
         (\lv -> do
             dp <- driftOnComplete lv driftAfter
-            BL8.writeFile (runDir </> "report.json") (encodePretty (reportJson (extra lv <> dp) rep)))
+            p2 <- searchGateAndRolePairs ra mGate
+            BL8.writeFile (runDir </> "report.json") (encodePretty (reportJson (extra lv <> dp <> p2) rep)))
       mapM_ TIO.putStrLn $ swarmReportLines rep $ "; report " <> T.pack (runDir </> "report.json")
         <> (if raApply ra then "; written to " <> T.pack file else "; merged file " <> T.pack (runDir </> "base.lean"))
 
@@ -1642,21 +1726,35 @@ persistGraphTaskSnapshot ra runDir sl rep = do
 -- | The lemma-graph run: the planner and verifier on the native agent's
 -- provider, the graph and whiteboards saved after every job, its events
 -- beside the attempts'.
-graphMain :: RunArgs -> Cascade -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> SearchEnv -> Maybe T.Text
+graphMain :: RunArgs -> [T.Text] -> Maybe RoleDriftGate -> Cascade -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> SearchEnv -> Maybe T.Text
           -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> (Role -> T.Text -> A.Value -> IO ()) -> (GraphReport -> IO ()) -> Finish -> IO A.Value -> IO [Pair]
           -> (T.Text -> (T.Text, [Pair])) -> IO ()
-graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent persistTasks finish mineAfter driftAfter smtOut = do
+graphMain ra effectiveTiers mGate casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent persistTasks finish mineAfter driftAfter smtOut = do
   home <- getHomeDirectory
   gh <- getFisherHome
   sys <- newSysIO home gh
-  -- the planner's and the verifier's model: the last tier, else --model
-  modelName <- case plannerModel (cTiers casc) (cModel casc) of
-    Just m -> pure m
-    Nothing -> configuredModel <$> loadConfigPy sys {sysOut = \_ -> pure ()}
-  built <- liveModelFor sys modelName
-  model <- case built of
+  -- Distinct models for active graph roles (Planner, Verifier): cached by model name
+  -- so shared models build only one client and unused role flags never probe providers.
+  let needFallback r = isNothing (Map.lookup r (raRoleModels ra)) && isNothing (plannerModel effectiveTiers (raModel ra))
+  defModel <-
+    if needFallback Planner || needFallback Verifier
+      then configuredModel <$> loadConfigPy sys {sysOut = \_ -> pure ()}
+      else pure ""
+  let roleModelOf = resolveRoleModel (raRoleModels ra) effectiveTiers (raModel ra) defModel
+      plannerModelName = roleModelOf Planner
+      verifierModelName = roleModelOf Verifier
+      buildClients [] acc = pure (Right acc)
+      buildClients (mn : rest) acc =
+        liveModelFor sys mn >>= \case
+          Left e -> pure (Left e)
+          Right mdl -> buildClients rest (Map.insert mn (mdl :: Model) acc)
+  built <- buildClients (nub [plannerModelName, verifierModelName]) Map.empty
+  modelCache <- case built of
     Left e -> hPutStrLn stderr ("(>_<) " <> T.unpack e) >> exitWith (ExitFailure 1)
-    Right m -> pure (m :: Model)
+    Right mc -> pure mc
+  plannerClient <- case Map.lookup plannerModelName modelCache of
+    Just mdl -> pure mdl
+    Nothing -> hPutStrLn stderr "(>_<) planner model missing from cache" >> exitWith (ExitFailure 1)
   let logG e = do
         BL8.hPutStrLn eventsH (A.encode (graphEventJson e))
         TIO.putStrLn (graphEventLine e)
@@ -1674,14 +1772,16 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
       genv = GraphEnv
         { geSearch = env0
         , geOrch = \run -> realOrchestrator run (oNow orch0) (oLog orch0) priceJob
-        , geAsk = \_ msgs -> askResult <$> model Nothing msgs
+        , geAsk = \role msgs ->
+            let mdl = Map.findWithDefault plannerClient (roleModelOf role) modelCache
+             in askResult <$> mdl Nothing msgs
         , geLogG = logG
         , geSave = saveG
         , geRoleEvent = toRoleEvent }
       gcfg = graphConfigFor ra casc
   mapM_ (logG . GraphAutoOff 0) offAtStart
   mapM_ (logG . GraphRunEvent) startEvents
-  r <- runGraph gcfg genv original
+  r <- runGraphWithGate (atcAskGate <$> mGate) gcfg genv original
   hClose eventsH
   case r of
     Left e -> finish [] [] "failed" Nothing >> hPutStrLn stderr ("(>_<) " <> T.unpack e) >> exitWith (ExitFailure 1)
@@ -1701,7 +1801,7 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
             [ "file" .= rel, "project" .= root, "mode" .= ("graph" :: T.Text)
             , "backends" .= raBackends ra, "slots" .= raSlots ra, "budget_s" .= raBudget ra
             , "attempt_s" .= raAttemptSecs ra, "max_turns" .= raMaxTurns ra
-            , "max_depth" .= raMaxDepth ra, "max_splits" .= raMaxSplits ra, "cap_usd" .= raCapUsd ra, "model" .= modelName
+            , "max_depth" .= raMaxDepth ra, "max_splits" .= raMaxSplits ra, "cap_usd" .= raCapUsd ra, "model" .= plannerModelName
             , "learn" .= withLessons learnV lessonsV ]
             <> autoExtra (grAutoRan rep, grAutoOff rep) <> smtPairs
           left = sorryLemmas g base
@@ -1713,7 +1813,8 @@ graphMain ra casc file root rel runDir eventsH env0 offAtStart startEvents autoE
         mineAfter
         (\lv -> do
             dp <- driftOnComplete lv driftAfter
-            BL8.writeFile (runDir </> "report.json") (encodePretty (graphReportJson (extra lv <> dp) rep)))
+            p2 <- searchGateAndRolePairs ra mGate
+            BL8.writeFile (runDir </> "report.json") (encodePretty (graphReportJson (extra lv <> dp <> p2) rep)))
       mapM_ (mapM_ TIO.putStrLn . graphTree g) (gRoots g)
       when (raApply ra && not applied) $
         TIO.putStrLn ("not applied: " <> T.pack (show (length left)) <> " lemmas from splits are still sorry; merged file " <> merged)
@@ -1769,6 +1870,50 @@ searchDriftPairs ra cfg home mkTransport lookupEnvFn sl
               hPutStrLn stderr ("fisher: drift: " <> take 300 (displayException e))
               pure ["drift" .= summarizeEpisodes Nothing [] 1]
 
+-- | Map 'withDriftScorer' outputs to 'RoleDriftGate''s @geom_mode@ label.
+atcGateGeomMode :: Maybe a -> Maybe T.Text -> T.Text
+atcGateGeomMode mOps mFallbackWhy
+  | isJust mOps && isNothing mFallbackWhy = "full"
+  | Just why <- mFallbackWhy, "role bases" `T.isInfixOf` T.toLower why = "no_bases"
+  | otherwise = "symbolic_only"
+
+-- | Construct one shared 'RoleDriftGate' when @--atc-gate@ (or
+-- @fisher.drift.gate.enabled: true@) resolves to a threshold @tau@. When
+-- disabled, invokes the continuation immediately with 'Nothing' (zero overhead,
+-- no 'withDriftScorer' call).
+withOptionalAtcGate ::
+  RunArgs ->
+  A.Value ->
+  FilePath ->
+  IO Transport ->
+  (T.Text -> IO (Maybe T.Text)) ->
+  (Maybe RoleDriftGate -> IO a) ->
+  IO a
+withOptionalAtcGate ra cfg home mkTransport lookupEnvFn k =
+  case resolveAtcGateTau (raAtcGate ra) (effectiveDials ra) cfg of
+    Nothing -> k Nothing
+    Just tau ->
+      withDriftScorer home cfg False mkTransport lookupEnvFn $ \enc mOps mFallbackWhy -> do
+        let geomMode = atcGateGeomMode mOps mFallbackWhy
+        gate <- newRoleDriftGate defaultAtcGateConfig {agcTau = tau} enc mOps geomMode
+        k (Just gate)
+
+-- | Opt-in @\"atc_gate\"@ and @\"role_models\"@ pairs for @report.json@.
+-- Returns @[]@ when neither is configured so default @report.json@ stays
+-- byte-for-byte identical.
+searchGateAndRolePairs :: RunArgs -> Maybe RoleDriftGate -> IO [Pair]
+searchGateAndRolePairs ra mGate = do
+  gatePairs <- case mGate of
+    Nothing -> pure []
+    Just gate -> do
+      v <- atcGateReportJson gate
+      pure ["atc_gate" .= v]
+  let rolePairs
+        | Map.null (raRoleModels ra) = []
+        | otherwise =
+            [ "role_models" .= object [K.fromText (roleName r) .= m | (r, m) <- Map.toAscList (raRoleModels ra)] ]
+  pure (gatePairs <> rolePairs)
+
 -- | The end of a finished search: its outputs (the merged file and the
 -- @--apply@ write, which do not wait for the lessons), then the lessons
 -- pass, then the report with the pass's object. An interrupt during the
@@ -1797,7 +1942,12 @@ reportAfterLessons outputs mine writeReport = do
 -- search goes on. An interrupt goes on up. A line says the pass started,
 -- since it can wait up to 30 s for another pass's lock and for the judge.
 mineSearch :: RunArgs -> Cascade -> A.Value -> FilePath -> FilePath -> SearchLog -> Bool -> IO A.Value
-mineSearch ra casc cfg home root sl on
+mineSearch = mineSearchWithGate Nothing
+
+-- | 'mineSearch' with an optional 'AskGate' middleware applied to 'Judge'
+-- model calls and @--judge-model@ support.
+mineSearchWithGate :: Maybe AskGate -> RunArgs -> Cascade -> A.Value -> FilePath -> FilePath -> SearchLog -> Bool -> IO A.Value
+mineSearchWithGate mGate ra casc cfg home root sl on
   | not on = pure (object ["enabled" .= False, "reason" .= (if raLessons ra then "fisher.lessons.enabled is false" else "--no-lessons" :: T.Text)])
   | otherwise = do
       TIO.putStrLn ("lessons: mining " <> slParent sl <> " (the rules" <> (if lessonsJudgeOn cfg then ", then the judge" else "") <> ")")
@@ -1808,9 +1958,16 @@ mineSearch ra casc cfg home root sl on
         Just _ | earlier -> failed "an earlier write to the run log failed"
         Just rl -> do
           r <- try @SomeException $ do
-            judge <- if lessonsJudgeOn cfg then liveJudge casc else pure Nothing
+            let effectiveTiers = fromMaybe (searchTiersConfig cfg) (raTiers ra)
+                judgeModelOpt = case Map.lookup Judge (raRoleModels ra) of
+                  Just jm -> Just jm
+                  Nothing
+                    | Map.member Worker (raRoleModels ra) && isNothing (raTiers ra) ->
+                        plannerModel effectiveTiers (raModel ra)
+                    | otherwise -> plannerModel (cTiers casc) (cModel casc)
+            judge <- if lessonsJudgeOn cfg then liveJudgeModel judgeModelOpt else pure Nothing
             env <- mineEnvFor lessonsWarn cfg home root judge rl
-            mineRun env (slParent sl) False
+            mineRunWithGate mGate env (slParent sl) False
           case r of
             Right rep -> pure (mineReportJson rep)
             Left e
@@ -1825,12 +1982,17 @@ mineSearch ra casc cfg home root sl on
 -- tier, else @--model@, else the configured model, over 'liveModelFor'.
 -- Nothing (and one warning) when it cannot be built.
 liveJudge :: Cascade -> IO (Maybe Ask)
-liveJudge casc = do
+liveJudge casc = liveJudgeModel (plannerModel (cTiers casc) (cModel casc))
+
+-- | Build a judge 'Ask' for an optional explicit model name (defaulting to
+-- 'configuredModel' when 'Nothing').
+liveJudgeModel :: Maybe T.Text -> IO (Maybe Ask)
+liveJudgeModel mModelName = do
   r <- try @SomeException $ do
     home <- getHomeDirectory
     gh <- getFisherHome
     sys <- newSysIO home gh
-    modelName <- case plannerModel (cTiers casc) (cModel casc) of
+    modelName <- case mModelName of
       Just m -> pure m
       Nothing -> configuredModel <$> loadConfigPy sys {sysOut = \_ -> pure ()}
     liveModelFor sys modelName
@@ -1928,14 +2090,25 @@ attemptEnv backend state =
   Map.insert "FISHER_AUTOFORMALIZE_BACKEND" (T.unpack backend)
     . maybe id (Map.insert "FISHER_AUTOFORMALIZE_MANAGED_STATE_DIR") state
 
+-- | Set @FISHER_LOOP_HYGIENE=1@ or @0@ for native worker subprocesses.
+loopHygieneEnv :: Bool -> Env -> Env
+loopHygieneEnv on = Map.insert "FISHER_LOOP_HYGIENE" (if on then "1" else "0")
+
+-- | 'attemptEnv' with @FISHER_LOOP_HYGIENE=1|0@ injected for native worker
+-- subprocesses.
+attemptEnvWithHygiene :: Bool -> T.Text -> Maybe FilePath -> Env -> Env
+attemptEnvWithHygiene hygieneOn backend state =
+  (if isNative backend then loopHygieneEnv hygieneOn else id) . attemptEnv backend state
+
 -- | The headless child for one backend in one workspace: plan the workflow
--- there as `fisher launch` would, with the managed state in @state@ and
+-- there as `fisher launch` would, with the managed state in @state@,
+-- worker loop hygiene propagation for native workers, and
 -- the model, when one is given, as the command's @--model@.
-planFor :: LaunchInputs -> FilePath -> Maybe FilePath -> T.Text -> T.Text -> FilePath -> Maybe T.Text -> IO (Either T.Text ([T.Text], FilePath, Env))
-planFor li0 ws state backend workflow rel model = do
+planFor :: LaunchInputs -> FilePath -> Maybe FilePath -> Bool -> T.Text -> T.Text -> FilePath -> Maybe T.Text -> IO (Either T.Text ([T.Text], FilePath, Env))
+planFor li0 ws state hygieneOn backend workflow rel model = do
   hasProject <- doesDirectoryExist (ws </> fisherDirName)
   unless hasProject (void (initializeProject ws defaultInitOptions {initName = Just "search"}))
-  let li = li0 {liBaseEnv = attemptEnv backend state (liBaseEnv li0), liActiveCwd = Just ws}
+  let li = li0 {liBaseEnv = attemptEnvWithHygiene hygieneOn backend state (liBaseEnv li0), liActiveCwd = Just ws}
   r <- resolveWorkflowRequest li (modelCommand model (workflowCommand workflow rel))
   pure $ case r of
     Left e -> Left (errorMessage e)

@@ -20,7 +20,7 @@ import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import Data.Char (toUpper)
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict as Map
 import Test.Hspec
 
@@ -72,7 +72,17 @@ import Fisher.Learn.Lessons (Limits (..))
 import Fisher.Learn.Mine (MineEnv (..), judgeCostEstimate)
 import Fisher.Lessons.File (fileHash, projectLessonsPath, writeLessonsFile)
 import Fisher.Lessons.Prompt (PromptLessons (..), promptLessons)
-import Fisher.Role (partText)
+import Fisher.Role (partText, roleName)
+import Fisher.Role.AtcGate
+  ( AtcGateConfig (..)
+  , AtcGateMode (..)
+  , atcAskGate
+  , atcGateReportJson
+  , defaultAtcGateConfig
+  , newRoleDriftGate
+  , resolveAtcGateTau
+  )
+import Fisher.LLM.Embed (BehaviorEncoder (..))
 import Fisher.Sha256 (sha256Hex)
 
 -- | Parse, then the refusals, as the command does; Nothing for a usage error.
@@ -423,6 +433,7 @@ spec = do
   lessonsSpec
   driftSearchSpec
   dialsAndTaskSnapshotSpec
+  phase2Spec
   smtSpec
   recordSpec
 
@@ -1656,3 +1667,246 @@ dialsAndTaskSnapshotSpec = describe "behavior dials, --structured-board, and tas
       let g4 = closeSplit sId (markProved rId (markProved 2 g3))
           splitSnap = projectGraphTasks defaultDials g4 [] Map.empty
       Map.size (tdGroups (tsDag splitSnap)) `shouldBe` 1
+
+phase2Spec :: Spec
+phase2Spec = describe "Phase 2: per-role models, --atc-gate, and worker loop hygiene" $ do
+  it "parses all 8 --<role>-model flags, --atc-gate off|auto|0.20|0.35|0.50, and --no-loop-hygiene" $ do
+    -- defaults
+    let defRa = ok ["F.lean"]
+    raRoleModels defRa `shouldBe` Map.empty
+    raAtcGate defRa `shouldBe` Nothing
+    raLoopHygiene defRa `shouldBe` True
+    raLoopHygieneGiven defRa `shouldBe` False
+
+    -- all 8 --<role>-model flags on --graph
+    let raAll = ok
+          [ "F.lean", "--graph"
+          , "--coordinator-model", "m/coord"
+          , "--planner-model", "m/plan"
+          , "--worker-model", "m/work"
+          , "--helper-model", "m/help"
+          , "--verifier-model", "m/verif"
+          , "--retriever-model", "m/retr"
+          , "--summarizer-model", "m/summ"
+          , "--judge-model", "m/judge"
+          ]
+    raRoleModels raAll `shouldBe` Map.fromList
+      [ (Coordinator, "m/coord")
+      , (Planner, "m/plan")
+      , (Worker, "m/work")
+      , (Helper, "m/help")
+      , (Verifier, "m/verif")
+      , (Retriever, "m/retr")
+      , (Summarizer, "m/summ")
+      , (Judge, "m/judge")
+      ]
+
+    -- empty model names are usage errors
+    run ["F.lean", "--graph", "--planner-model", ""] `shouldBe` Nothing
+    run ["F.lean", "--worker-model", "   "] `shouldBe` Nothing
+
+    -- --atc-gate off|auto|0.20|0.35|0.50
+    raAtcGate (ok ["F.lean", "--atc-gate", "off"]) `shouldBe` Just AtcGateOff
+    raAtcGate (ok ["F.lean", "--atc-gate", "auto"]) `shouldBe` Just AtcGateAuto
+    raAtcGate (ok ["F.lean", "--atc-gate", "0.20"]) `shouldBe` Just (AtcGateTau 0.20)
+    raAtcGate (ok ["F.lean", "--atc-gate", "0.35"]) `shouldBe` Just (AtcGateTau 0.35)
+    raAtcGate (ok ["F.lean", "--atc-gate", "0.50"]) `shouldBe` Just (AtcGateTau 0.50)
+
+    -- --atc-gate auto resolves via --independence dial
+    resolveAtcGateTau (raAtcGate (ok ["F.lean", "--atc-gate", "auto", "--independence", "low"]))
+      (effectiveDials (ok ["F.lean", "--atc-gate", "auto", "--independence", "low"])) (A.object [])
+      `shouldBe` Just 0.20
+    resolveAtcGateTau (raAtcGate (ok ["F.lean", "--atc-gate", "auto"]))
+      (effectiveDials (ok ["F.lean", "--atc-gate", "auto"])) (A.object [])
+      `shouldBe` Just 0.35
+    resolveAtcGateTau (raAtcGate (ok ["F.lean", "--atc-gate", "auto", "--independence", "high"]))
+      (effectiveDials (ok ["F.lean", "--atc-gate", "auto", "--independence", "high"])) (A.object [])
+      `shouldBe` Just 0.50
+
+    -- invalid --atc-gate values are usage errors
+    run ["F.lean", "--atc-gate", "0"] `shouldBe` Nothing
+    run ["F.lean", "--atc-gate", "-0.2"] `shouldBe` Nothing
+    run ["F.lean", "--atc-gate", "nope"] `shouldBe` Nothing
+
+    -- --no-loop-hygiene / --loop-hygiene
+    let raOff = ok ["F.lean", "--no-loop-hygiene"]
+        raOn = ok ["F.lean", "--no-loop-hygiene", "--loop-hygiene"]
+    (raLoopHygiene raOff, raLoopHygieneGiven raOff) `shouldBe` (False, True)
+    (raLoopHygiene raOn, raLoopHygieneGiven raOn) `shouldBe` (True, True)
+
+    -- usage text documents the new flags
+    mapM_ (\f -> runUsageText `shouldSatisfy` isInfixOf f)
+      [ "--coordinator-model", "--planner-model", "--worker-model", "--helper-model"
+      , "--verifier-model", "--retriever-model", "--summarizer-model", "--judge-model"
+      , "--atc-gate", "--no-loop-hygiene", "--loop-hygiene"
+      ]
+
+  it "resolveRoleModel respects per-role overrides, --worker-model overrides config.yaml tiers for workers while rejecting explicit CLI --tiers, and flat search rejects --planner-model/--verifier-model while accepting --worker-model/--judge-model and inactive role flags" $ do
+    -- precedence without overrides: Worker takes first tier, others take last tier (plannerModel), else --model, else configured default
+    let tiers = ["cheap/worker", "strong/planner"]
+    resolveRoleModel Map.empty tiers (Just "flag/m") "cfg/def" Worker `shouldBe` "cheap/worker"
+    resolveRoleModel Map.empty tiers (Just "flag/m") "cfg/def" Planner `shouldBe` "strong/planner"
+    resolveRoleModel Map.empty tiers (Just "flag/m") "cfg/def" Verifier `shouldBe` "strong/planner"
+    resolveRoleModel Map.empty tiers (Just "flag/m") "cfg/def" Judge `shouldBe` "strong/planner"
+    resolveRoleModel Map.empty tiers (Just "flag/m") "cfg/def" Coordinator `shouldBe` "strong/planner"
+
+    resolveRoleModel Map.empty [] (Just "flag/m") "cfg/def" Worker `shouldBe` "flag/m"
+    resolveRoleModel Map.empty [] (Just "flag/m") "cfg/def" Planner `shouldBe` "flag/m"
+    resolveRoleModel Map.empty [] Nothing "cfg/def" Worker `shouldBe` "cfg/def"
+    resolveRoleModel Map.empty [] Nothing "cfg/def" Verifier `shouldBe` "cfg/def"
+
+    -- explicit per-role override takes top precedence
+    let overrides = Map.fromList [(Worker, "ov/w"), (Planner, "ov/p"), (Verifier, "ov/v"), (Judge, "ov/j")]
+    resolveRoleModel overrides tiers (Just "flag/m") "cfg/def" Worker `shouldBe` "ov/w"
+    resolveRoleModel overrides tiers (Just "flag/m") "cfg/def" Planner `shouldBe` "ov/p"
+    resolveRoleModel overrides tiers (Just "flag/m") "cfg/def" Verifier `shouldBe` "ov/v"
+    resolveRoleModel overrides tiers (Just "flag/m") "cfg/def" Judge `shouldBe` "ov/j"
+    resolveRoleModel overrides tiers (Just "flag/m") "cfg/def" Helper `shouldBe` "strong/planner"
+
+    -- explicit CLI --tiers + --worker-model rejected in both flat and graph modes
+    run ["F.lean", "--tiers", "a,b", "--worker-model", "w"]
+      `shouldBe` Just (Left "--worker-model cannot be combined with --tiers")
+    run ["F.lean", "--graph", "--tiers", "a,b", "--worker-model", "w"]
+      `shouldBe` Just (Left "--worker-model cannot be combined with --tiers")
+
+    -- --worker-model without CLI --tiers overrides config.yaml tiers for workers (Cascade [] (Just wm) False False),
+    -- while Planner/Verifier/Judge still inherit configTiers's plannerModel unless explicitly overridden
+    let raWm = ok ["F.lean", "--graph", "--worker-model", "solo/worker"]
+    cascadeFor raWm tiers `shouldBe` Cascade [] (Just "solo/worker") False False
+    resolveRoleModel (raRoleModels raWm) tiers (raModel raWm) "cfg/def" Worker `shouldBe` "solo/worker"
+    resolveRoleModel (raRoleModels raWm) tiers (raModel raWm) "cfg/def" Planner `shouldBe` "strong/planner"
+    resolveRoleModel (raRoleModels raWm) tiers (raModel raWm) "cfg/def" Verifier `shouldBe` "strong/planner"
+    resolveRoleModel (raRoleModels raWm) tiers (raModel raWm) "cfg/def" Judge `shouldBe` "strong/planner"
+
+    -- flat search rejects --planner-model and --verifier-model
+    run ["F.lean", "--planner-model", "m/p"]
+      `shouldBe` Just (Left "--planner-model and --verifier-model need --graph")
+    run ["F.lean", "--verifier-model", "m/v"]
+      `shouldBe` Just (Left "--planner-model and --verifier-model need --graph")
+
+    -- flat search accepts --worker-model, --judge-model, --atc-gate, and the 4 inactive role flags
+    let raFlat = ok
+          [ "F.lean"
+          , "--worker-model", "m/w"
+          , "--judge-model", "m/j"
+          , "--coordinator-model", "m/c"
+          , "--helper-model", "m/h"
+          , "--retriever-model", "m/r"
+          , "--summarizer-model", "m/s"
+          , "--atc-gate", "0.35"
+          ]
+    raRoleModels raFlat `shouldBe` Map.fromList
+      [ (Worker, "m/w"), (Judge, "m/j"), (Coordinator, "m/c")
+      , (Helper, "m/h"), (Retriever, "m/r"), (Summarizer, "m/s") ]
+    raAtcGate raFlat `shouldBe` Just (AtcGateTau 0.35)
+
+  it "attemptEnv injects FISHER_LOOP_HYGIENE=1 by default and 0 on --no-loop-hygiene or fisher.loop_hygiene: false" $ do
+    let cfgOff = A.object ["fisher" A..= A.object ["loop_hygiene" A..= False]]
+        cfgOn = A.object ["fisher" A..= A.object ["loop_hygiene" A..= True]]
+    resolveSearchLoopHygiene (ok ["F.lean"]) (A.object []) `shouldBe` True
+    resolveSearchLoopHygiene (ok ["F.lean"]) cfgOn `shouldBe` True
+    resolveSearchLoopHygiene (ok ["F.lean"]) cfgOff `shouldBe` False
+    resolveSearchLoopHygiene (ok ["F.lean", "--no-loop-hygiene"]) (A.object []) `shouldBe` False
+    resolveSearchLoopHygiene (ok ["F.lean", "--no-loop-hygiene"]) cfgOn `shouldBe` False
+    resolveSearchLoopHygiene (ok ["F.lean", "--loop-hygiene"]) cfgOff `shouldBe` True
+
+    let base = Map.fromList [("FISHER_LOOP_HYGIENE", "0"), ("PATH", "/bin")]
+        envOn = attemptEnvWithHygiene True "fisher" (Just "/m") base
+        envOff = attemptEnvWithHygiene False "fisher" (Just "/m") (Map.fromList [("FISHER_LOOP_HYGIENE", "1")])
+        envOther = attemptEnvWithHygiene True "claude-code" Nothing (Map.fromList [("PATH", "/bin")])
+    Map.lookup "FISHER_LOOP_HYGIENE" envOn `shouldBe` Just "1"
+    Map.lookup "FISHER_AUTOFORMALIZE_BACKEND" envOn `shouldBe` Just "fisher"
+    Map.lookup "FISHER_LOOP_HYGIENE" envOff `shouldBe` Just "0"
+    Map.lookup "FISHER_LOOP_HYGIENE" envOther `shouldBe` Nothing
+
+  it "default graph report.json omits atc_gate and role_models byte-for-byte, while active gate/role_models populates aggregate atc_gate stats and explicit role_models" $ do
+    let defRa = ok ["F.lean", "--graph"]
+        grep = GraphReport emptyGraph [] Map.empty 5.0 Nothing "" 1 [] False Nothing Nothing False 0
+        baseExtra = ["mode" A..= ("graph" :: Text), "model" A..= ("m/def" :: Text)]
+
+    -- Default run: pairs are empty and graphReportJson is byte-for-byte identical.
+    p2Off <- searchGateAndRolePairs defRa Nothing
+    p2Off `shouldBe` []
+    A.encode (graphReportJson (baseExtra <> p2Off) grep)
+      `shouldBe` A.encode (graphReportJson baseExtra grep)
+
+    -- Active gate + explicit role models: populates aggregate atc_gate and explicit role_models.
+    gate <- newRoleDriftGate defaultAtcGateConfig {agcTau = 0.35} NoEncoder Nothing "symbolic_only"
+    let askGate = atcAskGate gate
+    -- 1) Clean verifier JSON verdict passes with zero regen.
+    r1 <- askGate Verifier [("user", "Check sketch")]
+      (\_ -> pure (Right ("{\"accept\": true, \"reason\": \"sound\"}", 0.01)))
+      (\_ -> pure ()) (\_ _ -> pure ())
+    r1 `shouldBe` Right ("{\"accept\": true, \"reason\": \"sound\"}", 0.01)
+    -- 2) Drifted verifier (proposes blueprint + lean split) triggers 1 regen that fixes it.
+    calls <- newIORef (0 :: Int)
+    r2 <- askGate Verifier [("user", "Check sketch")]
+      (\_ -> do
+          n <- atomicModifyIORef' calls (\c -> (c + 1, c + 1))
+          if n == 1
+            then pure (Right ("```blueprint\n- lem1\n```\n```lean\nlemma lem1 : True := by sorry\n```", 0.01))
+            else pure (Right ("{\"accept\": true, \"reason\": \"verified\"}", 0.005)))
+      (\_ -> pure ()) (\_ _ -> pure ())
+    r2 `shouldBe` Right ("{\"accept\": true, \"reason\": \"verified\"}", 0.015)
+
+    let raActive = ok ["F.lean", "--graph", "--planner-model", "m/plan", "--verifier-model", "m/verif", "--atc-gate", "0.35"]
+    p2On <- searchGateAndRolePairs raActive (Just gate)
+    case graphReportJson (baseExtra <> p2On) grep of
+      A.Object go -> do
+        case KM.lookup "atc_gate" go of
+          Just (A.Object ag) -> do
+            KM.lookup "tau" ag `shouldBe` Just (A.Number 0.35)
+            KM.lookup "geom_mode" ag `shouldBe` Just (A.String "symbolic_only")
+            KM.lookup "checked" ag `shouldBe` Just (A.Number 2)
+            KM.lookup "regenerated" ag `shouldBe` Just (A.Number 1)
+            KM.lookup "fallbacks" ag `shouldBe` Just (A.Number 0)
+            KM.lookup "regen_dollars" ag `shouldBe` Just (A.Number 0.005)
+          other -> expectationFailure ("expected atc_gate object, got: " <> show other)
+        KM.lookup "role_models" go `shouldBe`
+          Just (A.object [K.fromText (roleName Planner) A..= ("m/plan" :: Text), K.fromText (roleName Verifier) A..= ("m/verif" :: Text)])
+      other -> expectationFailure ("expected graph report object, got: " <> show other)
+
+    -- withOptionalAtcGate: zero overhead (no transport) when disabled; symbolic_only when no URL.
+    let noOpTr = Transport (\_ _ -> pure (Left ConnectionError)) (\_ _ _ -> pure (Left ConnectionError))
+    withSystemTempDirectory "fisher-atc-gate-cli" $ \home -> do
+      trCalled <- newIORef False
+      let mkTr = writeIORef trCalled True >> pure noOpTr
+      withOptionalAtcGate defRa (A.object []) home mkTr (\_ -> pure Nothing) $ \mGate ->
+        isNothing mGate `shouldBe` True
+      readIORef trCalled `shouldReturn` False
+
+      withOptionalAtcGate (ok ["F.lean", "--atc-gate", "0.35"]) (A.object []) home mkTr (\_ -> pure Nothing) $ \mGate ->
+        case mGate of
+          Nothing -> expectationFailure "expected active RoleDriftGate"
+          Just g -> do
+            v <- atcGateReportJson g
+            case v of
+              A.Object o -> do
+                KM.lookup "tau" o `shouldBe` Just (A.Number 0.35)
+                KM.lookup "geom_mode" o `shouldBe` Just (A.String "symbolic_only")
+              other -> expectationFailure ("expected object, got: " <> show other)
+      readIORef trCalled `shouldReturn` False
+
+      -- Embedding URL configured but no bases on disk -> geom_mode = "no_bases"
+      let cfgUrlNoBases = A.object
+            [ "fisher" A..= A.object
+                [ "drift" A..= A.object
+                    [ "embedding" A..= A.object ["url" A..= ("http://127.0.0.1:9999/v1/embeddings" :: Text)]
+                    , "gate" A..= A.object ["enabled" A..= True, "tau" A..= (0.42 :: Double)]
+                    ]
+                ]
+            ]
+      withOptionalAtcGate defRa cfgUrlNoBases home mkTr (\_ -> pure Nothing) $ \mGate ->
+        case mGate of
+          Nothing -> expectationFailure "expected config-enabled RoleDriftGate"
+          Just g -> do
+            v <- atcGateReportJson g
+            case v of
+              A.Object o -> do
+                KM.lookup "tau" o `shouldBe` Just (A.Number 0.42)
+                KM.lookup "geom_mode" o `shouldBe` Just (A.String "no_bases")
+              other -> expectationFailure ("expected object, got: " <> show other)
+      -- Explicit --atc-gate off overrides config gate enabled
+      withOptionalAtcGate (ok ["F.lean", "--atc-gate", "off"]) cfgUrlNoBases home mkTr (\_ -> pure Nothing) $ \mGate ->
+        isNothing mGate `shouldBe` True
+      readIORef trCalled `shouldReturn` False

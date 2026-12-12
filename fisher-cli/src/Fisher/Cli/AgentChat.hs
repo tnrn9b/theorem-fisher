@@ -8,6 +8,9 @@ module Fisher.Cli.AgentChat
   , defaultChatDeps
   , ChatOptions (..)
   , defaultChatOptions
+  , QueryArgs (..)
+  , parseQueryArgs
+  , resolveLoopHygiene
   , ChatSession
   , newChatSession
   , chatTurn
@@ -159,10 +162,36 @@ data ChatOptions = ChatOptions
   , coProject :: Maybe (ProverKind, FilePath)
   -- ^ Fisher only: the Rocq or Isabelle project @fisher chat@ runs in
   -- (its prover and prover root), whose server the chat adds
+  , coLoopHygiene :: Maybe Bool
+  -- ^ Fisher only: @--loop-hygiene@ / @--no-loop-hygiene@, over
+  -- @FISHER_LOOP_HYGIENE@ and @fisher.loop_hygiene@
   }
 
 defaultChatOptions :: ChatOptions
-defaultChatOptions = ChatOptions Nothing Nothing Nothing False False Nothing False Nothing Nothing Nothing False Nothing Nothing
+defaultChatOptions = ChatOptions Nothing Nothing Nothing False False Nothing False Nothing Nothing Nothing False Nothing Nothing Nothing
+
+-- | Resolve worker loop hygiene for @fisher chat@:
+-- explicit CLI flag (@--loop-hygiene@ / @--no-loop-hygiene@)
+-- > @FISHER_LOOP_HYGIENE@ env var (@1|true|yes@ / @0|false|no@)
+-- > @fisher.loop_hygiene@ boolean in @config.yaml@
+-- > default @False@ (preserves upstream @fisher chat@ parity).
+resolveLoopHygiene :: Maybe Bool -> Maybe Text -> PyVal -> Bool
+resolveLoopHygiene mCli mEnv cfg = case mCli of
+  Just b -> b
+  Nothing -> case mEnv >>= parseBoolEnv of
+    Just b -> b
+    Nothing -> case atP ["fisher", "loop_hygiene"] cfg of
+      Just (PBool b) -> b
+      _ -> False
+  where
+    parseBoolEnv raw = case T.toLower (T.strip raw) of
+      "1" -> Just True
+      "true" -> Just True
+      "yes" -> Just True
+      "0" -> Just False
+      "false" -> Just False
+      "no" -> Just False
+      _ -> Nothing
 
 -- | The servers of a @--mcp-config@ file: Claude Code's shape
 -- (@{"mcpServers": {...}}@) or a bare mapping of servers.
@@ -499,7 +528,9 @@ buildAgent cs store = do
         pure $ case loads b of
           Right (PList xs) -> xs
           _ -> []
-  let cfg =
+  hygieneEnv <- sysGetEnv sys0 "FISHER_LOOP_HYGIENE"
+  let loopHygiene = resolveLoopHygiene (coLoopHygiene opts) hygieneEnv (csConfig cs)
+      cfg =
         defaultAgentConfig
           { cfgModel = model, cfgApiKey = field' "api_key", cfgBaseUrl = field' "base_url", cfgBaseUrlGiven = True
           , cfgProvider = if T.null (field' "provider") then "openrouter" else field' "provider"
@@ -508,7 +539,8 @@ buildAgent cs store = do
           , cfgEphemeral = if T.null systemPrompt then Nothing else Just systemPrompt, cfgPrefill = prefill
           , cfgReasoning = textAt ["agent", "reasoning_effort"] cli >>= parseReasoning, cfgRouting = routing
           , cfgSessionId = Just sid, cfgPlatform = Just "cli", cfgPassSessionId = coPassSessionId opts
-          , cfgFallback = if field' "provider" == "custom" then Nothing else fallback }
+          , cfgFallback = if field' "provider" == "custom" then Nothing else fallback
+          , cfgRepeatBreaker = loopHygiene, cfgLeakedCallGuard = loopHygiene }
       sys = recordUuids lg sys0
       reg = atRegistry at
       deps = csDeps cs
@@ -963,6 +995,8 @@ parseQueryArgs = go (QueryArgs Nothing False defaultChatOptions Nothing False)
         | v == "stream-json" -> go acc {qaOpts = (qaOpts acc) {coStream = True}} r
         | v == "text" -> go acc {qaOpts = (qaOpts acc) {coStream = False}} r
         | otherwise -> Left ("argument --output-format: invalid choice: '" <> v <> "' (choose from 'text', 'stream-json')")
+      ("--loop-hygiene" : r) -> go acc {qaOpts = (qaOpts acc) {coLoopHygiene = Just True}} r
+      ("--no-loop-hygiene" : r) -> go acc {qaOpts = (qaOpts acc) {coLoopHygiene = Just False}} r
       (f : r) | f `elem` ["--yolo", "--checkpoints", "-w", "--worktree"] -> go acc r
       (x : _) -> Left ("unrecognized arguments: " <> x)
 
@@ -972,7 +1006,7 @@ chatMain deps sys0 args = do
   loadDotenvIntoSys sys0
   case parseQueryArgs args of
     Left e -> do
-      outLn sys0 "usage: fisher chat [-q QUERY] [-m MODEL] [-t TOOLSETS] [--provider PROVIDER] [-v] [-Q] [--resume SESSION_ID] [--continue [SESSION_NAME]] [--pass-session-id] [--context {compress,clm,rlm}]"
+      outLn sys0 "usage: fisher chat [-q QUERY] [-m MODEL] [-t TOOLSETS] [--provider PROVIDER] [-v] [-Q] [--resume SESSION_ID] [--continue [SESSION_NAME]] [--pass-session-id] [--context {compress,clm,rlm}] [--loop-hygiene | --no-loop-hygiene]"
       outLn sys0 ("fisher chat: error: " <> e)
       pure 2
     Right qa -> do
