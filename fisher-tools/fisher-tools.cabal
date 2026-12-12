@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -15,6 +15,7 @@ build-type:     Simple
 library
   exposed-modules:
       Fisher.Tools.Agent
+      Fisher.Tools.Deferred
       Fisher.Tools.File
       Fisher.Tools.File.Schemas
       Fisher.Tools.FileOps
@@ -61,6 +62,7 @@ test-suite fisher-tools-test
   main-is: Spec.hs
   other-modules:
       Fisher.Tools.ContextPathSpec
+      Fisher.Tools.DeferredSpec
       Fisher.Tools.FileOpsSpec
       Fisher.Tools.LiveSpec
       Fisher.Tools.LocalSandboxSpec
