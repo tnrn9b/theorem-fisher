@@ -11,6 +11,8 @@ module Fisher.Cli.AgentChat
   , QueryArgs (..)
   , parseQueryArgs
   , resolveLoopHygiene
+  , resolveDeferredTools
+  , resolveSpillStore
   , ChatSession
   , newChatSession
   , chatTurn
@@ -57,6 +59,7 @@ import Fisher.Agent.Steps (stepsPath)
 import Fisher.Agent.UiHooks
 import Fisher.Agent.StoreDB (restoreConversation, storeSessionDB)
 import Fisher.Agent.Tools.Browser (cleanupAllBrowsers, cleanupBrowser)
+import Fisher.Agent.Tools.Process (setProcessLogDir)
 import Fisher.Cli.NetTools
 import Fisher.Cli.ProverChat (chatEnvNames, chatMcpServers, chatProject, defaultToolsets, registerChatToolsets, wantsProject)
 import Fisher.Prover (ProverKind)
@@ -88,6 +91,7 @@ import Fisher.Agent.Tools.Memory (memoryToolDef)
 import Fisher.Agent.Tools.Terminal (sudoPasswordFor)
 import Fisher.Agent.Tools.Todo (todoToolDef)
 import Fisher.Tools.Agent (AgentTools (..), newAgentToolsWith)
+import Fisher.Tools.Deferred (DeferredCatalog (..), buildDeferredCatalog, defaultDeferredConfig, dispatchDeferredCall, searchDeferredTools)
 import Fisher.Tools.File (FileTools (..), readFilesSummary, setContextPaths)
 import Fisher.Agent.Context.Budget (pathAliases, prevPath)
 import qualified Fisher.Agent.Context.Clm as Clm
@@ -165,22 +169,23 @@ data ChatOptions = ChatOptions
   , coLoopHygiene :: Maybe Bool
   -- ^ Fisher only: @--loop-hygiene@ / @--no-loop-hygiene@, over
   -- @FISHER_LOOP_HYGIENE@ and @fisher.loop_hygiene@
+  , coDeferredTools :: Maybe Bool
+  -- ^ Fisher only: @--deferred-tools@ / @--no-deferred-tools@, over
+  -- @FISHER_DEFERRED_TOOLS@ and @fisher.tools.deferred@
+  , coSpillStore :: Maybe Bool
+  -- ^ Fisher only: @--spill-store@ / @--no-spill-store@, over
+  -- @FISHER_SPILL_STORE@ and @fisher.spill_store@
   }
 
 defaultChatOptions :: ChatOptions
-defaultChatOptions = ChatOptions Nothing Nothing Nothing False False Nothing False Nothing Nothing Nothing False Nothing Nothing Nothing
+defaultChatOptions = ChatOptions Nothing Nothing Nothing False False Nothing False Nothing Nothing Nothing False Nothing Nothing Nothing Nothing Nothing
 
--- | Resolve worker loop hygiene for @fisher chat@:
--- explicit CLI flag (@--loop-hygiene@ / @--no-loop-hygiene@)
--- > @FISHER_LOOP_HYGIENE@ env var (@1|true|yes@ / @0|false|no@)
--- > @fisher.loop_hygiene@ boolean in @config.yaml@
--- > default @False@ (preserves upstream @fisher chat@ parity).
-resolveLoopHygiene :: Maybe Bool -> Maybe Text -> PyVal -> Bool
-resolveLoopHygiene mCli mEnv cfg = case mCli of
+resolveBoolFlag :: [Text] -> Maybe Bool -> Maybe Text -> PyVal -> Bool
+resolveBoolFlag path mCli mEnv cfg = case mCli of
   Just b -> b
   Nothing -> case mEnv >>= parseBoolEnv of
     Just b -> b
-    Nothing -> case atP ["fisher", "loop_hygiene"] cfg of
+    Nothing -> case atP path cfg of
       Just (PBool b) -> b
       _ -> False
   where
@@ -192,6 +197,31 @@ resolveLoopHygiene mCli mEnv cfg = case mCli of
       "false" -> Just False
       "no" -> Just False
       _ -> Nothing
+
+-- | Resolve worker loop hygiene for @fisher chat@:
+-- explicit CLI flag (@--loop-hygiene@ / @--no-loop-hygiene@)
+-- > @FISHER_LOOP_HYGIENE@ env var (@1|true|yes@ / @0|false|no@)
+-- > @fisher.loop_hygiene@ boolean in @config.yaml@
+-- > default @False@ (preserves upstream @fisher chat@ parity).
+resolveLoopHygiene :: Maybe Bool -> Maybe Text -> PyVal -> Bool
+resolveLoopHygiene = resolveBoolFlag ["fisher", "loop_hygiene"]
+
+-- | Resolve deferred tool discovery for @fisher chat@:
+-- explicit CLI flag (@--deferred-tools@ / @--no-deferred-tools@)
+-- > @FISHER_DEFERRED_TOOLS@ env var (@1|true|yes@ / @0|false|no@)
+-- > @fisher.tools.deferred@ boolean in @config.yaml@
+-- > default @False@ (preserves upstream @fisher chat@ parity).
+resolveDeferredTools :: Maybe Bool -> Maybe Text -> PyVal -> Bool
+resolveDeferredTools = resolveBoolFlag ["fisher", "tools", "deferred"]
+
+-- | Resolve strategy-independent spill store & persistent process logs for
+-- @fisher chat@:
+-- explicit CLI flag (@--spill-store@ / @--no-spill-store@)
+-- > @FISHER_SPILL_STORE@ env var (@1|true|yes@ / @0|false|no@)
+-- > @fisher.spill_store@ boolean in @config.yaml@
+-- > default @False@ (preserves upstream @fisher chat@ parity).
+resolveSpillStore :: Maybe Bool -> Maybe Text -> PyVal -> Bool
+resolveSpillStore = resolveBoolFlag ["fisher", "spill_store"]
 
 -- | The servers of a @--mcp-config@ file: Claude Code's shape
 -- (@{"mcpServers": {...}}@) or a bare mapping of servers.
@@ -529,7 +559,11 @@ buildAgent cs store = do
           Right (PList xs) -> xs
           _ -> []
   hygieneEnv <- sysGetEnv sys0 "FISHER_LOOP_HYGIENE"
+  deferredEnv <- sysGetEnv sys0 "FISHER_DEFERRED_TOOLS"
+  spillEnv <- sysGetEnv sys0 "FISHER_SPILL_STORE"
   let loopHygiene = resolveLoopHygiene (coLoopHygiene opts) hygieneEnv (csConfig cs)
+      deferredOn = resolveDeferredTools (coDeferredTools opts) deferredEnv (csConfig cs)
+      spillOn = resolveSpillStore (coSpillStore opts) spillEnv (csConfig cs)
       cfg =
         defaultAgentConfig
           { cfgModel = model, cfgApiKey = field' "api_key", cfgBaseUrl = field' "base_url", cfgBaseUrlGiven = True
@@ -540,7 +574,8 @@ buildAgent cs store = do
           , cfgReasoning = textAt ["agent", "reasoning_effort"] cli >>= parseReasoning, cfgRouting = routing
           , cfgSessionId = Just sid, cfgPlatform = Just "cli", cfgPassSessionId = coPassSessionId opts
           , cfgFallback = if field' "provider" == "custom" then Nothing else fallback
-          , cfgRepeatBreaker = loopHygiene, cfgLeakedCallGuard = loopHygiene }
+          , cfgRepeatBreaker = loopHygiene, cfgLeakedCallGuard = loopHygiene
+          , cfgSpillStore = spillOn }
       sys = recordUuids lg sys0
       reg = atRegistry at
       deps = csDeps cs
@@ -607,6 +642,7 @@ buildAgent cs store = do
       n <- newNetTools sys0 (cdRuntime deps) tr0 (cdWhich deps) (pure (maybe False truthy (atP ["browser", "record_sessions"] cli))) (chatNetUi (csUi cs)) at
       writeIORef (csNet cs) (Just n)
       pure n
+  setProcessLogDir (ntProcesses net) (if spillOn then Just (sysFisherHome sys0 </> "fisher" </> "logs" </> T.unpack sid) else Nothing)
   registerNetTools reg net
   registerChatToolsets reg enabledSets
   -- Fisher only: smt_check, when fisher.smt is on and a solver is found;
@@ -616,26 +652,36 @@ buildAgent cs store = do
   let browserEnv = ntBrowser net
   (defs0, printed) <- getToolDefinitions reg (Just enabledSets) Nothing
   let defs = maybe defs0 fst (cdTools deps)
+      preDeferralNames = [tdName' d | d <- defs]
+  mDeferredCat <- if deferredOn then Just <$> buildDeferredCatalog defaultDeferredConfig reg defs else pure Nothing
+  let activeDefs = maybe defs dcatEagerDefs mDeferredCat
+      activeNames = [tdName' d | d <- activeDefs]
   when (coStream opts) $ do
     servers <- mcpConfigServers opts
-    let names = [tdName' d | d <- defs]
-        status n = if any (("mcp_" <> T.replace "." "_" (T.replace "-" "_" n) <> "_") `T.isPrefixOf`) names then "connected" else "failed"
+    let status n = if any (("mcp_" <> T.replace "." "_" (T.replace "-" "_" n) <> "_") `T.isPrefixOf`) preDeferralNames then "connected" else "failed"
     streamEvent (csEvents cs) $ PDict
       [ ("type", PStr "system"), ("subtype", PStr "init"), ("session_id", PStr sid), ("model", PStr model)
-      , ("tools", PList (map PStr names))
+      , ("tools", PList (map PStr activeNames))
       , ("mcp_servers", PList [PDict [("name", PStr n), ("status", PStr (status n))] | (n, _) <- servers]) ]
-  emojis <- forM [tdName' d | d <- defs] $ \n -> (,) n <$> emojiFor reg n
+  emojis <- forM activeNames $ \n -> (,) n <$> emojiFor reg n
   -- cost events only when there is a ledger or a run log to write them to
   let tr = (if uiHasLedger hooks || uiHasRunlog hooks then uiTransport hooks else id) (recordTransport lg tr0)
       runner0 =
         ToolRunner
-          { trDefinitions = defs
+          { trDefinitions = activeDefs
           , trPrinted = printed
-          , trCall = \name args task enabled -> do
-              -- the sandbox's first use starts upstream's cleanup thread, whose
-              -- first pass imports the process registry (and its tool)
-              when (name `elem` ["terminal", "read_file", "write_file", "patch", "search_files"]) (ntFirstUse net)
-              handleFunctionCall reg defaultCtx {tcTaskId = task, tcEnabledTools = enabled} name args
+          , trCall = \name args task enabled -> case mDeferredCat of
+              Just cat | name == "search_tools" ->
+                pure (searchDeferredTools defaultDeferredConfig cat args)
+              Just cat | name == "call_tool" -> do
+                let targetName = maybe "" T.strip (get "name" args >>= asText)
+                when (targetName `elem` ["terminal", "read_file", "write_file", "patch", "search_files"]) (ntFirstUse net)
+                dispatchDeferredCall reg cat defaultCtx {tcTaskId = task, tcEnabledTools = Just preDeferralNames} args
+              _ -> do
+                -- the sandbox's first use starts upstream's cleanup thread, whose
+                -- first pass imports the process registry (and its tool)
+                when (name `elem` ["terminal", "read_file", "write_file", "patch", "search_files"]) (ntFirstUse net)
+                handleFunctionCall reg defaultCtx {tcTaskId = task, tcEnabledTools = enabled} name args
           , trEmoji = \n -> lookup n emojis
           , trReadFilesSummary = \task -> do
               v <- readFilesSummary (atFileTools at) task
@@ -997,6 +1043,10 @@ parseQueryArgs = go (QueryArgs Nothing False defaultChatOptions Nothing False)
         | otherwise -> Left ("argument --output-format: invalid choice: '" <> v <> "' (choose from 'text', 'stream-json')")
       ("--loop-hygiene" : r) -> go acc {qaOpts = (qaOpts acc) {coLoopHygiene = Just True}} r
       ("--no-loop-hygiene" : r) -> go acc {qaOpts = (qaOpts acc) {coLoopHygiene = Just False}} r
+      ("--deferred-tools" : r) -> go acc {qaOpts = (qaOpts acc) {coDeferredTools = Just True}} r
+      ("--no-deferred-tools" : r) -> go acc {qaOpts = (qaOpts acc) {coDeferredTools = Just False}} r
+      ("--spill-store" : r) -> go acc {qaOpts = (qaOpts acc) {coSpillStore = Just True}} r
+      ("--no-spill-store" : r) -> go acc {qaOpts = (qaOpts acc) {coSpillStore = Just False}} r
       (f : r) | f `elem` ["--yolo", "--checkpoints", "-w", "--worktree"] -> go acc r
       (x : _) -> Left ("unrecognized arguments: " <> x)
 
@@ -1006,7 +1056,7 @@ chatMain deps sys0 args = do
   loadDotenvIntoSys sys0
   case parseQueryArgs args of
     Left e -> do
-      outLn sys0 "usage: fisher chat [-q QUERY] [-m MODEL] [-t TOOLSETS] [--provider PROVIDER] [-v] [-Q] [--resume SESSION_ID] [--continue [SESSION_NAME]] [--pass-session-id] [--context {compress,clm,rlm}] [--loop-hygiene | --no-loop-hygiene]"
+      outLn sys0 "usage: fisher chat [-q QUERY] [-m MODEL] [-t TOOLSETS] [--provider PROVIDER] [-v] [-Q] [--resume SESSION_ID] [--continue [SESSION_NAME]] [--pass-session-id] [--context {compress,clm,rlm}] [--loop-hygiene | --no-loop-hygiene] [--deferred-tools | --no-deferred-tools] [--spill-store | --no-spill-store]"
       outLn sys0 ("fisher chat: error: " <> e)
       pure 2
     Right qa -> do

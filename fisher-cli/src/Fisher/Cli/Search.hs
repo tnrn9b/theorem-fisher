@@ -149,9 +149,13 @@ module Fisher.Cli.Search
   , effectiveDials
   , persistGraphTaskSnapshot
   , resolveSearchLoopHygiene
+  , resolveSearchDeferredTools
+  , resolveSearchSpillStore
   , loopHygieneEnv
+  , workerEfficiencyEnv
   , attemptEnv
   , attemptEnvWithHygiene
+  , attemptEnvForWorker
   , isNative
     -- * The learned policy
   , learnEnabled
@@ -492,6 +496,14 @@ data RunArgs = RunArgs
   -- ^ worker loop hygiene (default ON for native search workers; @--no-loop-hygiene@ turns it off)
   , raLoopHygieneGiven :: Bool
   -- ^ @--loop-hygiene@ or @--no-loop-hygiene@ was on the command line
+  , raDeferredTools :: Bool
+  -- ^ deferred tool discovery for native search workers (default OFF; @--deferred-tools@ turns it on)
+  , raDeferredToolsGiven :: Bool
+  -- ^ @--deferred-tools@ or @--no-deferred-tools@ was on the command line
+  , raSpillStore :: Bool
+  -- ^ strategy-independent spill store & persistent process logs (default ON for native search workers; @--no-spill-store@ turns it off)
+  , raSpillStoreGiven :: Bool
+  -- ^ @--spill-store@ or @--no-spill-store@ was on the command line
   }
   deriving (Eq, Show)
 
@@ -502,7 +514,7 @@ defaultRunArgs = RunArgs Nothing ["claude-code", nativeBackend] 4 7200 1200 40 3
                          Nothing True (srTurns defaultStallRule) (fromMaybe 1.5 (srDollars defaultStallRule)) True
                          False True True True Nothing Nothing False
                          False False False False Nothing Nothing Nothing False
-                         Map.empty Nothing True False
+                         Map.empty Nothing True False False False True False
 
 runUsage :: IO a
 runUsage = do
@@ -533,6 +545,7 @@ runUsageText = unlines
     , "                 [--coordinator-model MODEL] [--planner-model MODEL] [--worker-model MODEL] [--helper-model MODEL]"
     , "                 [--verifier-model MODEL] [--retriever-model MODEL] [--summarizer-model MODEL] [--judge-model MODEL]"
     , "                 [--atc-gate off|auto|TAU] [--loop-hygiene | --no-loop-hygiene]"
+    , "                 [--deferred-tools | --no-deferred-tools] [--spill-store | --no-spill-store]"
     , "       fisher search FILE --print-facts [--facts N] [--facts-chars N] [--no-library] [--library-dir DIR]"
     , "       fisher search check --root ROOT --file FILE --goal NAME --agent AGENT_FILE [--native] [--allow AXIOM]..." ]
 
@@ -608,6 +621,10 @@ parseRun args a = case args of
   "--atc-gate" : v : r | Right mode <- parseAtcGateMode (T.pack v) -> parseRun r a {raAtcGate = Just mode}
   "--loop-hygiene" : r -> parseRun r a {raLoopHygiene = True, raLoopHygieneGiven = True}
   "--no-loop-hygiene" : r -> parseRun r a {raLoopHygiene = False, raLoopHygieneGiven = True}
+  "--deferred-tools" : r -> parseRun r a {raDeferredTools = True, raDeferredToolsGiven = True}
+  "--no-deferred-tools" : r -> parseRun r a {raDeferredTools = False, raDeferredToolsGiven = True}
+  "--spill-store" : r -> parseRun r a {raSpillStore = True, raSpillStoreGiven = True}
+  "--no-spill-store" : r -> parseRun r a {raSpillStore = False, raSpillStoreGiven = True}
   f : r | not ("--" `isPrefixOf` f), raFile a == Nothing -> parseRun r a {raFile = Just f}
   _ -> Nothing
   where
@@ -665,6 +682,23 @@ resolveSearchLoopHygiene :: RunArgs -> A.Value -> Bool
 resolveSearchLoopHygiene ra cfg
   | raLoopHygieneGiven ra = raLoopHygiene ra
   | otherwise = getPath ["fisher", "loop_hygiene"] cfg /= Just (A.Bool False)
+
+-- | Whether deferred tool discovery is active for native @fisher search@ workers:
+-- explicit @--deferred-tools@ / @--no-deferred-tools@ takes precedence; otherwise
+-- enabled only when @fisher.tools.deferred: true@ in @config.yaml@ (default @False@).
+resolveSearchDeferredTools :: RunArgs -> A.Value -> Bool
+resolveSearchDeferredTools ra cfg
+  | raDeferredToolsGiven ra = raDeferredTools ra
+  | otherwise = getPath ["fisher", "tools", "deferred"] cfg == Just (A.Bool True)
+
+-- | Whether strategy-independent spill store and persistent process logs are
+-- active for native @fisher search@ workers: explicit @--spill-store@ /
+-- @--no-spill-store@ takes precedence; otherwise enabled unless
+-- @fisher.spill_store: false@ in @config.yaml@ (default @True@).
+resolveSearchSpillStore :: RunArgs -> A.Value -> Bool
+resolveSearchSpillStore ra cfg
+  | raSpillStoreGiven ra = raSpillStore ra
+  | otherwise = getPath ["fisher", "spill_store"] cfg /= Just (A.Bool False)
 
 -- | @fisher.search.tiers@ in the config: a list of model names (blank
 -- ones dropped); anything else is no tiers.
@@ -1270,9 +1304,11 @@ runMain ra0 file0 = do
       effectiveTiers = fromMaybe configTiers (raTiers ra)
       casc = cascadeFor ra configTiers
       hygieneOn = resolveSearchLoopHygiene ra (liConfig li0)
+      spillOn = resolveSearchSpillStore ra (liConfig li0)
+      deferredOn = resolveSearchDeferredTools ra (liConfig li0)
       mainState = fromMaybe (mFisherHome m </> "autoformalize") (Map.lookup "FISHER_AUTOFORMALIZE_MANAGED_STATE_DIR" (liBaseEnv li0))
   -- stage the workflow assets once, where every attempt copies them from
-  prep <- planFor li0 baseWs Nothing hygieneOn (fromMaybe (case raBackends ra of { b : _ -> b; [] -> "claude-code" }) (raSingle ra)) (raWorkflow ra) rel Nothing
+  prep <- planFor li0 baseWs Nothing hygieneOn spillOn deferredOn (fromMaybe (case raBackends ra of { b : _ -> b; [] -> "claude-code" }) (raSingle ra)) (raWorkflow ra) rel Nothing
   case prep of
     Left e -> hPutStrLn stderr ("(>_<) " <> T.unpack e) >> exitWith (ExitFailure 1)
     Right _ -> pure ()
@@ -1369,7 +1405,7 @@ runMain ra0 file0 = do
                     bytes <- if there then BS.readFile path else pure ""
                     forM_ (streamTimes (csWall <$> stats) (streamEvents (asBackend spec) bytes)) $ \(t, k, d) -> event rl tag t k d
                   pure res
-            planned <- planFor li0 ws (Just state) hygieneOn (asBackend spec) (raWorkflow ra) rel (if native then Nothing else asModel spec)
+            planned <- planFor li0 ws (Just state) hygieneOn spillOn deferredOn (asBackend spec) (raWorkflow ra) rel (if native then Nothing else asModel spec)
             case planned of
               Left e -> unstarted (plainResult Nothing Nothing ("plan failed: " <> e))
               Right (argv0, cwd', env) -> case (if native then maybe Right setModel (asModel spec <|> cModel casc) argv0 else Right argv0) of
@@ -1381,7 +1417,7 @@ runMain ra0 file0 = do
                   Right hargv -> do
                     logged <- begin hargv
                     let runEnv =
-                          (if native then loopHygieneEnv hygieneOn else id)
+                          (if native then workerEfficiencyEnv hygieneOn spillOn deferredOn else id)
                             (lessonsEnv lessonsOn ((if logged then attemptRunEnv tag parentId else id) (ledgerEnv (watching && native) tag env)))
                         child = runChild (map T.unpack hargv) cwd' (Map.toList runEnv) secs dir
                         readOut = do
@@ -2094,21 +2130,37 @@ attemptEnv backend state =
 loopHygieneEnv :: Bool -> Env -> Env
 loopHygieneEnv on = Map.insert "FISHER_LOOP_HYGIENE" (if on then "1" else "0")
 
+-- | Set @FISHER_LOOP_HYGIENE=1|0@, @FISHER_SPILL_STORE=1|0@, and
+-- @FISHER_DEFERRED_TOOLS=1|0@ for native worker subprocesses.
+workerEfficiencyEnv :: Bool -> Bool -> Bool -> Env -> Env
+workerEfficiencyEnv hygieneOn spillOn deferredOn =
+  Map.insert "FISHER_DEFERRED_TOOLS" (if deferredOn then "1" else "0")
+    . Map.insert "FISHER_SPILL_STORE" (if spillOn then "1" else "0")
+    . loopHygieneEnv hygieneOn
+
 -- | 'attemptEnv' with @FISHER_LOOP_HYGIENE=1|0@ injected for native worker
 -- subprocesses.
 attemptEnvWithHygiene :: Bool -> T.Text -> Maybe FilePath -> Env -> Env
 attemptEnvWithHygiene hygieneOn backend state =
   (if isNative backend then loopHygieneEnv hygieneOn else id) . attemptEnv backend state
 
+-- | 'attemptEnv' with native worker efficiency flags (@FISHER_LOOP_HYGIENE@,
+-- @FISHER_SPILL_STORE@, @FISHER_DEFERRED_TOOLS@) injected for native workers.
+attemptEnvForWorker :: Bool -> Bool -> Bool -> T.Text -> Maybe FilePath -> Env -> Env
+attemptEnvForWorker hygieneOn spillOn deferredOn backend state =
+  (if isNative backend then workerEfficiencyEnv hygieneOn spillOn deferredOn else id)
+    . attemptEnv backend state
+
 -- | The headless child for one backend in one workspace: plan the workflow
 -- there as `fisher launch` would, with the managed state in @state@,
--- worker loop hygiene propagation for native workers, and
+-- native worker efficiency propagation (@FISHER_LOOP_HYGIENE@,
+-- @FISHER_SPILL_STORE@, @FISHER_DEFERRED_TOOLS@), and
 -- the model, when one is given, as the command's @--model@.
-planFor :: LaunchInputs -> FilePath -> Maybe FilePath -> Bool -> T.Text -> T.Text -> FilePath -> Maybe T.Text -> IO (Either T.Text ([T.Text], FilePath, Env))
-planFor li0 ws state hygieneOn backend workflow rel model = do
+planFor :: LaunchInputs -> FilePath -> Maybe FilePath -> Bool -> Bool -> Bool -> T.Text -> T.Text -> FilePath -> Maybe T.Text -> IO (Either T.Text ([T.Text], FilePath, Env))
+planFor li0 ws state hygieneOn spillOn deferredOn backend workflow rel model = do
   hasProject <- doesDirectoryExist (ws </> fisherDirName)
   unless hasProject (void (initializeProject ws defaultInitOptions {initName = Just "search"}))
-  let li = li0 {liBaseEnv = attemptEnvWithHygiene hygieneOn backend state (liBaseEnv li0), liActiveCwd = Just ws}
+  let li = li0 {liBaseEnv = attemptEnvForWorker hygieneOn spillOn deferredOn backend state (liBaseEnv li0), liActiveCwd = Just ws}
   r <- resolveWorkflowRequest li (modelCommand model (workflowCommand workflow rel))
   pure $ case r of
     Left e -> Left (errorMessage e)

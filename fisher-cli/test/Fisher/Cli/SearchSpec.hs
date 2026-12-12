@@ -1910,3 +1910,74 @@ phase2Spec = describe "Phase 2: per-role models, --atc-gate, and worker loop hyg
       withOptionalAtcGate (ok ["F.lean", "--atc-gate", "off"]) cfgUrlNoBases home mkTr (\_ -> pure Nothing) $ \mGate ->
         isNothing mGate `shouldBe` True
       readIORef trCalled `shouldReturn` False
+
+  it "parses --deferred-tools/--no-deferred-tools/--spill-store/--no-spill-store, resolves FISHER_SPILL_STORE=1 and FISHER_DEFERRED_TOOLS=0 by default, respects CLI and config.yaml overrides, and keeps default report.json byte-identical" $ do
+    -- Default RunArgs: spill store ON by default, deferred tools OFF by default.
+    raDeferredTools defaultRunArgs `shouldBe` False
+    raDeferredToolsGiven defaultRunArgs `shouldBe` False
+    raSpillStore defaultRunArgs `shouldBe` True
+    raSpillStoreGiven defaultRunArgs `shouldBe` False
+
+    -- CLI parsing (flat and --graph, last flag wins).
+    let raDefOn = ok ["F.lean", "--deferred-tools"]
+        raDefOff = ok ["F.lean", "--deferred-tools", "--no-deferred-tools"]
+        raSpillOff = ok ["F.lean", "--no-spill-store"]
+        raSpillOn = ok ["F.lean", "--no-spill-store", "--spill-store"]
+        raGraphBoth = ok ["F.lean", "--graph", "--deferred-tools", "--no-spill-store"]
+    (raDeferredTools raDefOn, raDeferredToolsGiven raDefOn) `shouldBe` (True, True)
+    (raDeferredTools raDefOff, raDeferredToolsGiven raDefOff) `shouldBe` (False, True)
+    (raSpillStore raSpillOff, raSpillStoreGiven raSpillOff) `shouldBe` (False, True)
+    (raSpillStore raSpillOn, raSpillStoreGiven raSpillOn) `shouldBe` (True, True)
+    (raDeferredTools raGraphBoth, raSpillStore raGraphBoth) `shouldBe` (True, False)
+
+    -- Usage text lists all four flags.
+    mapM_ (\f -> runUsageText `shouldSatisfy` isInfixOf f)
+      ["--deferred-tools", "--no-deferred-tools", "--spill-store", "--no-spill-store"]
+
+    -- Resolution precedence against config.yaml.
+    let cfgSpillOff = A.object ["fisher" A..= A.object ["spill_store" A..= False]]
+        cfgSpillOn = A.object ["fisher" A..= A.object ["spill_store" A..= True]]
+        cfgDefOn = A.object ["fisher" A..= A.object ["tools" A..= A.object ["deferred" A..= True]]]
+        cfgDefOff = A.object ["fisher" A..= A.object ["tools" A..= A.object ["deferred" A..= False]]]
+    resolveSearchSpillStore (ok ["F.lean"]) (A.object []) `shouldBe` True
+    resolveSearchSpillStore (ok ["F.lean"]) cfgSpillOn `shouldBe` True
+    resolveSearchSpillStore (ok ["F.lean"]) cfgSpillOff `shouldBe` False
+    resolveSearchSpillStore raSpillOff cfgSpillOn `shouldBe` False
+    resolveSearchSpillStore raSpillOn cfgSpillOff `shouldBe` True
+
+    resolveSearchDeferredTools (ok ["F.lean"]) (A.object []) `shouldBe` False
+    resolveSearchDeferredTools (ok ["F.lean"]) cfgDefOff `shouldBe` False
+    resolveSearchDeferredTools (ok ["F.lean"]) cfgDefOn `shouldBe` True
+    resolveSearchDeferredTools raDefOn cfgDefOff `shouldBe` True
+    resolveSearchDeferredTools raDefOff cfgDefOn `shouldBe` False
+
+    -- Environment propagation for native vs non-native workers.
+    let staleParent = Map.fromList
+          [ ("FISHER_LOOP_HYGIENE", "0")
+          , ("FISHER_SPILL_STORE", "0")
+          , ("FISHER_DEFERRED_TOOLS", "1")
+          , ("PATH", "/bin")
+          ]
+        envDefault = attemptEnvForWorker True True False "fisher" (Just "/m") staleParent
+        envFlipped = attemptEnvForWorker False False True "fisher" (Just "/m") (Map.fromList [("PATH", "/bin")])
+        envClaude = attemptEnvForWorker True True True "claude-code" Nothing (Map.fromList [("PATH", "/bin")])
+    Map.lookup "FISHER_LOOP_HYGIENE" envDefault `shouldBe` Just "1"
+    Map.lookup "FISHER_SPILL_STORE" envDefault `shouldBe` Just "1"
+    Map.lookup "FISHER_DEFERRED_TOOLS" envDefault `shouldBe` Just "0"
+    Map.lookup "FISHER_AUTOFORMALIZE_BACKEND" envDefault `shouldBe` Just "fisher"
+    Map.lookup "FISHER_LOOP_HYGIENE" envFlipped `shouldBe` Just "0"
+    Map.lookup "FISHER_SPILL_STORE" envFlipped `shouldBe` Just "0"
+    Map.lookup "FISHER_DEFERRED_TOOLS" envFlipped `shouldBe` Just "1"
+    Map.lookup "FISHER_LOOP_HYGIENE" envClaude `shouldBe` Nothing
+    Map.lookup "FISHER_SPILL_STORE" envClaude `shouldBe` Nothing
+    Map.lookup "FISHER_DEFERRED_TOOLS" envClaude `shouldBe` Nothing
+
+    -- Default flat and graph report.json remain byte-for-byte identical when Phase 3 flags are omitted.
+    let rep = SearchReport [] [] 0 0 False "" False 0 False Nothing Nothing False 0
+        grep = GraphReport emptyGraph [] Map.empty 0 Nothing "" 0 [] False Nothing Nothing False 0
+        baseFlat = ["file" A..= ("F.lean" :: Text), "mode" A..= ("swarm" :: Text)]
+        baseGraph = ["file" A..= ("F.lean" :: Text), "mode" A..= ("graph" :: Text)]
+    p2Flat <- searchGateAndRolePairs (ok ["F.lean"]) Nothing
+    p2Graph <- searchGateAndRolePairs (ok ["F.lean", "--graph"]) Nothing
+    A.encode (reportJson (baseFlat <> p2Flat) rep) `shouldBe` A.encode (reportJson baseFlat rep)
+    A.encode (graphReportJson (baseGraph <> p2Graph) grep) `shouldBe` A.encode (graphReportJson baseGraph grep)

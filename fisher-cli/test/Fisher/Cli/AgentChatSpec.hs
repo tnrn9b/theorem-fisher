@@ -1,17 +1,38 @@
--- | Tests for @fisher chat@ loop-hygiene flag parsing and precedence
--- ('resolveLoopHygiene': CLI > FISHER_LOOP_HYGIENE > config.yaml > False).
+-- | Tests for @fisher chat@ loop-hygiene, deferred-tools, and spill-store
+-- flag parsing, precedence, and @buildAgent@ wiring.
 module Fisher.Cli.AgentChatSpec (spec) where
 
+import qualified Data.ByteString as BS
+import Data.IORef
+import qualified Data.Map.Strict as M
+import Data.Text (Text)
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Data.Time (LocalTime (..), TimeOfDay (..), fromGregorian, utc)
+import System.Directory (createDirectoryIfMissing, doesFileExist, listDirectory)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
+import Fisher.Agent.Loop (ToolRunner (..))
 import Fisher.Cli.AgentChat
-import Fisher.Py.Value (PyVal (..))
+import Fisher.LLM.Errors (LLMError (..))
+import Fisher.LLM.Http (HttpResp (..), Runtime (..), Transport (..))
+import Fisher.LLM.Sys (HttpFail (..), Sys (..))
+import Fisher.LLM.Types (HttpReq (..))
+import Fisher.Py.Value (PyVal (..), dumpsAscii, get, loads, pyStrOf)
 
 cfgWith :: PyVal -> PyVal
 cfgWith v = PDict [("fisher", PDict [("loop_hygiene", v)])]
 
+cfgDeferredWith :: PyVal -> PyVal
+cfgDeferredWith v = PDict [("fisher", PDict [("tools", PDict [("deferred", v)])])]
+
+cfgSpillWith :: PyVal -> PyVal
+cfgSpillWith v = PDict [("fisher", PDict [("spill_store", v)])]
+
 spec :: Spec
-spec = describe "Fisher.Cli.AgentChat loop hygiene" $ do
+spec = describe "Fisher.Cli.AgentChat" $ do
   it "resolveLoopHygiene follows CLI > FISHER_LOOP_HYGIENE > config.yaml > False precedence and fisher chat parses --loop-hygiene / --no-loop-hygiene" $ do
     -- Default ChatOptions keeps coLoopHygiene = Nothing (preserves upstream parity).
     coLoopHygiene defaultChatOptions `shouldBe` Nothing
@@ -47,3 +68,290 @@ spec = describe "Fisher.Cli.AgentChat loop hygiene" $ do
     -- Explicit CLI flag overrides both env var and config.yaml.
     resolveLoopHygiene (Just True) (Just "0") (cfgWith (PBool False)) `shouldBe` True
     resolveLoopHygiene (Just False) (Just "1") (cfgWith (PBool True)) `shouldBe` False
+
+  it "resolveDeferredTools and resolveSpillStore follow CLI > env > config.yaml > False precedence and fisher chat parses --deferred-tools/--no-deferred-tools/--spill-store/--no-spill-store" $ do
+    -- Default ChatOptions keeps both opt-in flags as Nothing.
+    coDeferredTools defaultChatOptions `shouldBe` Nothing
+    coSpillStore defaultChatOptions `shouldBe` Nothing
+
+    -- parseQueryArgs parses --deferred-tools / --no-deferred-tools and --spill-store / --no-spill-store.
+    fmap (coDeferredTools . qaOpts) (parseQueryArgs ["-q", "hello"]) `shouldBe` Right Nothing
+    fmap (coDeferredTools . qaOpts) (parseQueryArgs ["--deferred-tools", "-q", "hello"]) `shouldBe` Right (Just True)
+    fmap (coDeferredTools . qaOpts) (parseQueryArgs ["--no-deferred-tools", "-q", "hello"]) `shouldBe` Right (Just False)
+    fmap (coDeferredTools . qaOpts) (parseQueryArgs ["--deferred-tools", "--no-deferred-tools"]) `shouldBe` Right (Just False)
+    fmap (coDeferredTools . qaOpts) (parseQueryArgs ["--no-deferred-tools", "--deferred-tools"]) `shouldBe` Right (Just True)
+
+    fmap (coSpillStore . qaOpts) (parseQueryArgs ["-q", "hello"]) `shouldBe` Right Nothing
+    fmap (coSpillStore . qaOpts) (parseQueryArgs ["--spill-store", "-q", "hello"]) `shouldBe` Right (Just True)
+    fmap (coSpillStore . qaOpts) (parseQueryArgs ["--no-spill-store", "-q", "hello"]) `shouldBe` Right (Just False)
+    fmap (coSpillStore . qaOpts) (parseQueryArgs ["--spill-store", "--no-spill-store"]) `shouldBe` Right (Just False)
+    fmap (coSpillStore . qaOpts) (parseQueryArgs ["--no-spill-store", "--spill-store"]) `shouldBe` Right (Just True)
+
+    -- resolveDeferredTools precedence: CLI > FISHER_DEFERRED_TOOLS > fisher.tools.deferred > False
+    resolveDeferredTools Nothing Nothing (PDict []) `shouldBe` False
+    resolveDeferredTools Nothing Nothing (cfgDeferredWith (PBool True)) `shouldBe` True
+    resolveDeferredTools Nothing Nothing (cfgDeferredWith (PBool False)) `shouldBe` False
+    resolveDeferredTools Nothing Nothing (cfgDeferredWith (PStr "true")) `shouldBe` False
+    resolveDeferredTools Nothing (Just "1") (cfgDeferredWith (PBool False)) `shouldBe` True
+    resolveDeferredTools Nothing (Just " true ") (cfgDeferredWith (PBool False)) `shouldBe` True
+    resolveDeferredTools Nothing (Just "YES") (cfgDeferredWith (PBool False)) `shouldBe` True
+    resolveDeferredTools Nothing (Just "0") (cfgDeferredWith (PBool True)) `shouldBe` False
+    resolveDeferredTools Nothing (Just "False") (cfgDeferredWith (PBool True)) `shouldBe` False
+    resolveDeferredTools Nothing (Just " no ") (cfgDeferredWith (PBool True)) `shouldBe` False
+    resolveDeferredTools Nothing (Just "") (cfgDeferredWith (PBool True)) `shouldBe` True
+    resolveDeferredTools Nothing (Just "maybe") (cfgDeferredWith (PBool True)) `shouldBe` True
+    resolveDeferredTools (Just True) (Just "0") (cfgDeferredWith (PBool False)) `shouldBe` True
+    resolveDeferredTools (Just False) (Just "1") (cfgDeferredWith (PBool True)) `shouldBe` False
+
+    -- resolveSpillStore precedence: CLI > FISHER_SPILL_STORE > fisher.spill_store > False
+    resolveSpillStore Nothing Nothing (PDict []) `shouldBe` False
+    resolveSpillStore Nothing Nothing (cfgSpillWith (PBool True)) `shouldBe` True
+    resolveSpillStore Nothing Nothing (cfgSpillWith (PBool False)) `shouldBe` False
+    resolveSpillStore Nothing Nothing (cfgSpillWith (PStr "true")) `shouldBe` False
+    resolveSpillStore Nothing (Just "1") (cfgSpillWith (PBool False)) `shouldBe` True
+    resolveSpillStore Nothing (Just " true ") (cfgSpillWith (PBool False)) `shouldBe` True
+    resolveSpillStore Nothing (Just "YES") (cfgSpillWith (PBool False)) `shouldBe` True
+    resolveSpillStore Nothing (Just "0") (cfgSpillWith (PBool True)) `shouldBe` False
+    resolveSpillStore Nothing (Just "False") (cfgSpillWith (PBool True)) `shouldBe` False
+    resolveSpillStore Nothing (Just " no ") (cfgSpillWith (PBool True)) `shouldBe` False
+    resolveSpillStore Nothing (Just "") (cfgSpillWith (PBool True)) `shouldBe` True
+    resolveSpillStore Nothing (Just "maybe") (cfgSpillWith (PBool True)) `shouldBe` True
+    resolveSpillStore (Just True) (Just "0") (cfgSpillWith (PBool False)) `shouldBe` True
+    resolveSpillStore (Just False) (Just "1") (cfgSpillWith (PBool True)) `shouldBe` False
+
+  it "wires --deferred-tools into stream-json system/init (pre-deferral MCP status, constant eager+proxy tools) and routes search_tools" $
+    withSystemTempDirectory "fisher-deferred-cli" $ \tmp -> do
+      let home = tmp </> "home"
+          fisher = home </> ".fisher"
+          work = tmp </> "work"
+          mcpPath = tmp </> "mcp.json"
+      createDirectoryIfMissing True fisher
+      createDirectoryIfMissing True work
+      BS.writeFile mcpPath "{\"mcpServers\": {\"lean\": {\"command\": \"false\"}}}"
+
+      let mkToolDef name desc =
+            PDict
+              [ ("type", PStr "function")
+              , ( "function"
+                , PDict
+                    [ ("name", PStr name)
+                    , ("description", PStr desc)
+                    , ("parameters", PDict [("type", PStr "object"), ("properties", PDict []), ("required", PList [])])
+                    ]
+                )
+              ]
+          customDefs =
+            [ mkToolDef "read_file" "Read a file"
+            , mkToolDef "web_search" "Search the web"
+            , mkToolDef "mcp_lean_check" "Run Lean typecheck on a theorem"
+            ]
+          turn1 =
+            PDict
+              [ ("role", PStr "assistant")
+              , ("content", PStr "")
+              , ( "tool_calls"
+                , PList
+                    [ PDict
+                        [ ("id", PStr "c1")
+                        , ("type", PStr "function")
+                        , ("function", PDict [("name", PStr "search_tools"), ("arguments", PStr "{\"select\": [\"mcp_lean_check\", \"web_search\"]}")])
+                        ]
+                    ]
+                )
+              ]
+          turn2 =
+            PDict
+              [ ("role", PStr "assistant")
+              , ("content", PStr "")
+              , ( "tool_calls"
+                , PList
+                    [ PDict
+                        [ ("id", PStr "c2")
+                        , ("type", PStr "function")
+                        , ("function", PDict [("name", PStr "call_tool"), ("arguments", PStr "{\"name\": \"web_search\", \"arguments\": {}}")])
+                        ]
+                    , PDict
+                        [ ("id", PStr "c3")
+                        , ("type", PStr "function")
+                        , ("function", PDict [("name", PStr "call_tool"), ("arguments", PStr "{\"name\": \"call_tool\", \"arguments\": {}}")])
+                        ]
+                    ]
+                )
+              ]
+          turn3 = PDict [("role", PStr "assistant"), ("content", PStr "Found schema and dispatched.")]
+          wrapResp msg =
+            PDict
+              [ ("id", PStr "r1")
+              , ("choices", PList [PDict [("index", PInt 0), ("message", msg), ("finish_reason", PStr "stop")]])
+              , ("usage", PDict [("prompt_tokens", PInt 10), ("completion_tokens", PInt 5), ("total_tokens", PInt 15)])
+              ]
+
+      outBuf <- newIORef ([] :: [Text])
+      reqs <- newIORef ([] :: [HttpReq])
+      queue <- newIORef [wrapResp turn1, wrapResp turn2, wrapResp turn3]
+      env <- newIORef (M.fromList [("HOME", T.pack home), ("OPENROUTER_API_KEY", "sk-or-test-1234567890"), ("FISHER_FORCE_PLAIN_OUTPUT", "1")])
+      let sys =
+            Sys
+              { sysNow = pure 1790000000, sysMonotonic = pure 1000, sysSleep = \_ -> pure ()
+              , sysGetEnv = \k -> M.lookup k <$> readIORef env
+              , sysSetEnv = \k v -> modifyIORef env (M.insert k v)
+              , sysHttp = \_ -> pure (Left (HttpFail "ConnectError" "no network"))
+              , sysOpenBrowser = \_ -> pure False, sysRun = \_ -> pure (Left "no"), sysRunInteractive = \_ -> pure (Left "no")
+              , sysWhich = \_ -> pure Nothing, sysPlatform = "linux", sysUuidHex = pure "00000000000000000000000000000001"
+              , sysTimeZoneAt = \_ -> pure utc, sysHome = home, sysFisherHome = fisher
+              , sysOut = \t -> modifyIORef outBuf (<> [t]), sysInput = \_ -> pure Nothing, sysGetPass = \_ -> pure Nothing
+              , sysStdinTty = pure False, sysStdoutTty = pure False, sysPid = 4242 }
+          respond hr = do
+            if hrMethod hr == "GET"
+              then pure (Right (HttpResp 200 [] "{\"data\": []}"))
+              else do
+                modifyIORef reqs (<> [hr])
+                q <- readIORef queue
+                case q of
+                  [] -> pure (Right (HttpResp 500 [] "{\"error\": {\"message\": \"empty\"}}"))
+                  (r : rest) -> writeIORef queue rest >> pure (Right (HttpResp 200 [] (TE.encodeUtf8 (dumpsAscii r))))
+          deps =
+            ChatDeps
+              { cdTransport = pure (Transport (\hr _ -> respond hr) (\_ _ _ -> pure (Left ConnectionError)))
+              , cdTools = Just (customDefs, id)
+              , cdNowLocal = pure (LocalTime (fromGregorian 2026 12 12) (TimeOfDay 12 0 0))
+              , cdRuntime = Runtime (pure 1790000000) (\_ -> pure ()) (pure 0)
+              , cdChoice = \_ -> pure 0
+              , cdAnimate = pure False
+              , cdCwd = pure work
+              , cdWhich = \_ -> pure Nothing
+              , cdBannerInfo = pure ("<WORK>", Nothing, True) }
+      code <- chatMain deps sys ["-p", "find lean check", "--deferred-tools", "--mcp-config", T.pack mcpPath, "--output-format", "stream-json"]
+      code `shouldBe` 0
+      out <- T.concat <$> readIORef outBuf
+      let evs = [v | l <- T.lines out, not (T.null (T.strip l)), Right v <- [loads (TE.encodeUtf8 l)]]
+      case [v | v <- evs, get "type" v == Just (PStr "system"), get "subtype" v == Just (PStr "init")] of
+        [initEv] -> do
+          -- Pre-deferral MCP server status still reports "connected" even though mcp_lean_check is deferred!
+          get "mcp_servers" initEv `shouldBe` Just (PList [PDict [("name", PStr "lean"), ("status", PStr "connected")]])
+          -- Active tools list contains eager read_file + search_tools + call_tool, NOT mcp_lean_check.
+          get "tools" initEv `shouldBe` Just (PList [PStr "read_file", PStr "search_tools", PStr "call_tool"])
+        other -> expectationFailure ("expected single system/init event, got: " <> show other)
+
+      -- Top-level tools array sent to the model stays constant across all 3 turns,
+      -- search_tools returned mcp_lean_check schema, and call_tool dispatched web_search
+      -- while blocking recursive call_tool.
+      postReqs <- readIORef reqs
+      length postReqs `shouldBe` 3
+      let reqTools hr = hrBody hr >>= get "tools"
+      reqTools (head postReqs) `shouldBe` reqTools (postReqs !! 1)
+      reqTools (head postReqs) `shouldBe` reqTools (postReqs !! 2)
+      let thirdMsgs = case hrBody (postReqs !! 2) >>= get "messages" of
+            Just (PList ms) -> ms
+            _ -> []
+          toolContents = [pyStrOf c | m <- thirdMsgs, get "role" m == Just (PStr "tool"), Just c <- [get "content" m]]
+      any (T.isInfixOf "mcp_lean_check") toolContents `shouldBe` True
+      any (T.isInfixOf "Recursive deferred call to 'call_tool' is not allowed") toolContents `shouldBe` True
+      -- web_search was dispatched through handleFunctionCall (not rejected as unknown/disabled)
+      any (\c -> T.isInfixOf "error" c && not (T.isInfixOf "not a deferred tool" c) && not (T.isInfixOf "not enabled" c) && not (T.isInfixOf "Recursive" c)) toolContents `shouldBe` True
+
+  it "wires --spill-store into AgentConfig so oversized tool outputs spill to disk and can be read via read_stored" $
+    withSystemTempDirectory "fisher-spill-cli" $ \tmp -> do
+      let home = tmp </> "home"
+          fisher = home </> ".fisher"
+          work = tmp </> "work"
+      createDirectoryIfMissing True fisher
+      createDirectoryIfMissing True work
+      let mkToolDef name desc =
+            PDict
+              [ ("type", PStr "function")
+              , ( "function"
+                , PDict
+                    [ ("name", PStr name)
+                    , ("description", PStr desc)
+                    , ("parameters", PDict [("type", PStr "object"), ("properties", PDict []), ("required", PList [])])
+                    ]
+                )
+              ]
+          bigOutput = T.unlines ["line " <> T.pack (show i) <> ": " <> (if i == 180 then "TARGET_LEMMA_PROOF" else T.replicate 60 "x") | i <- [1 .. 200 :: Int]]
+          turn1 =
+            PDict
+              [ ("role", PStr "assistant")
+              , ("content", PStr "")
+              , ( "tool_calls"
+                , PList
+                    [ PDict
+                        [ ("id", PStr "call_big_1")
+                        , ("type", PStr "function")
+                        , ("function", PDict [("name", PStr "read_file"), ("arguments", PStr "{}")])
+                        ]
+                    ]
+                )
+              ]
+          turn2 =
+            PDict
+              [ ("role", PStr "assistant")
+              , ("content", PStr "")
+              , ( "tool_calls"
+                , PList
+                    [ PDict
+                        [ ("id", PStr "call_read_2")
+                        , ("type", PStr "function")
+                        , ("function", PDict [("name", PStr "read_stored"), ("arguments", PStr "{\"id\": \"stored:call_big_1\", \"from_line\": 1, \"to_line\": 200, \"grep_pattern\": \"TARGET_LEMMA\"}")])
+                        ]
+                    ]
+                )
+              ]
+          turn3 = PDict [("role", PStr "assistant"), ("content", PStr "Done.")]
+          wrapResp msg =
+            PDict
+              [ ("id", PStr "r1")
+              , ("choices", PList [PDict [("index", PInt 0), ("message", msg), ("finish_reason", PStr "stop")]])
+              , ("usage", PDict [("prompt_tokens", PInt 10), ("completion_tokens", PInt 5), ("total_tokens", PInt 15)])
+              ]
+      outBuf <- newIORef ([] :: [Text])
+      reqs <- newIORef ([] :: [HttpReq])
+      queue <- newIORef [wrapResp turn1, wrapResp turn2, wrapResp turn3]
+      env <- newIORef (M.fromList [("HOME", T.pack home), ("OPENROUTER_API_KEY", "sk-or-test-1234567890"), ("FISHER_FORCE_PLAIN_OUTPUT", "1")])
+      let sys =
+            Sys
+              { sysNow = pure 1790000000, sysMonotonic = pure 1000, sysSleep = \_ -> pure ()
+              , sysGetEnv = \k -> M.lookup k <$> readIORef env
+              , sysSetEnv = \k v -> modifyIORef env (M.insert k v)
+              , sysHttp = \_ -> pure (Left (HttpFail "ConnectError" "no network"))
+              , sysOpenBrowser = \_ -> pure False, sysRun = \_ -> pure (Left "no"), sysRunInteractive = \_ -> pure (Left "no")
+              , sysWhich = \_ -> pure Nothing, sysPlatform = "linux", sysUuidHex = pure "00000000000000000000000000000002"
+              , sysTimeZoneAt = \_ -> pure utc, sysHome = home, sysFisherHome = fisher
+              , sysOut = \t -> modifyIORef outBuf (<> [t]), sysInput = \_ -> pure Nothing, sysGetPass = \_ -> pure Nothing
+              , sysStdinTty = pure False, sysStdoutTty = pure False, sysPid = 4242 }
+          respond hr = do
+            if hrMethod hr == "GET"
+              then pure (Right (HttpResp 200 [] "{\"data\": []}"))
+              else do
+                modifyIORef reqs (<> [hr])
+                q <- readIORef queue
+                case q of
+                  [] -> pure (Right (HttpResp 500 [] "{\"error\": {\"message\": \"empty\"}}"))
+                  (r : rest) -> writeIORef queue rest >> pure (Right (HttpResp 200 [] (TE.encodeUtf8 (dumpsAscii r))))
+          deps =
+            ChatDeps
+              { cdTransport = pure (Transport (\hr _ -> respond hr) (\_ _ _ -> pure (Left ConnectionError)))
+              , cdTools = Just ([mkToolDef "read_file" "Read a file"], \tr -> tr {trCall = \_ _ _ _ -> pure bigOutput})
+              , cdNowLocal = pure (LocalTime (fromGregorian 2026 12 12) (TimeOfDay 12 0 0))
+              , cdRuntime = Runtime (pure 1790000000) (\_ -> pure ()) (pure 0)
+              , cdChoice = \_ -> pure 0
+              , cdAnimate = pure False
+              , cdCwd = pure work
+              , cdWhich = \_ -> pure Nothing
+              , cdBannerInfo = pure ("<WORK>", Nothing, True) }
+      code <- chatMain deps sys ["-p", "read big file", "--spill-store"]
+      code `shouldBe` 0
+      -- Artifact spilled to <fisherHome>/fisher/artifacts/<sid>/call_big_1.json
+      let artRoot = fisher </> "fisher" </> "artifacts"
+      sids <- listDirectory artRoot
+      length sids `shouldBe` 1
+      doesFileExist (artRoot </> head sids </> "call_big_1.json") `shouldReturn` True
+      -- Third request carries the grep result from read_stored
+      postReqs <- readIORef reqs
+      length postReqs `shouldBe` 3
+      let thirdMsgs = case hrBody (postReqs !! 2) >>= get "messages" of
+            Just (PList ms) -> ms
+            _ -> []
+          toolContents = [pyStrOf c | m <- thirdMsgs, get "role" m == Just (PStr "tool"), Just c <- [get "content" m]]
+      any (T.isInfixOf "stored:call_big_1") toolContents `shouldBe` True
+      any (T.isInfixOf "TARGET_LEMMA_PROOF") toolContents `shouldBe` True
