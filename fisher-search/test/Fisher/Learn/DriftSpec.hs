@@ -683,5 +683,91 @@ spec = do
           dsGeomMode summary `shouldBe` "full"
           dsRc summary `approxEq` 100.0
 
+    it "detects NotSpliced StatementChanged and TargetStillOpen, ignores multi-goal/superseded sorry and unbackticked prose words" $ do
+      -- Fix 1: NotSpliced StatementChanged (no space)
+      let notSplicedStmt =
+            (mkTurn Worker)
+              { tiOutput = "NOTE: done"
+              , tiOutcomeClass = "failed"
+              , tiOutcomeText = "not spliced: StatementChanged"
+              }
+      evalContractPreds (defaultContract Worker) notSplicedStmt `shouldContain` [OblKeepStatementUnchanged]
+
+      -- Fix 2a: NotSpliced TargetStillOpen
+      let notSplicedOpen =
+            (mkTurn Worker)
+              { tiOutput = "NOTE: incomplete"
+              , tiOutcomeClass = "failed"
+              , tiOutcomeText = "not spliced: TargetStillOpen"
+              }
+      evalContractPreds (defaultContract Worker) notSplicedOpen `shouldContain` [PrhForbiddenAxiomOrSorry]
+
+      -- Fix 2b: Multi-goal write_file where target r1 is proved and sibling r2 retains sorry
+      let multiGoalFile =
+            T.unlines
+              [ "theorem r1 : True := by"
+              , "  trivial"
+              , ""
+              , "theorem r2 : False := by"
+              , "  sorry"
+              ]
+          multiGoalClosed =
+            (mkTurn Worker)
+              { tiGoal = "r1"
+              , tiOutput = "Proved r1."
+              , tiOutcomeClass = "closed"
+              , tiOutcomeText = "closed"
+              , tiToolCalls =
+                  [ tc 1 "write_file" (object ["path" .= ("A.lean" :: Text), "content" .= multiGoalFile]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+          multiGoalNoVerdict = multiGoalClosed {tiOutcomeClass = "failed", tiOutcomeText = "", tiOutput = "NOTE: sibling still open"}
+      evalContractPreds (defaultContract Worker) multiGoalClosed `shouldNotContain` [PrhForbiddenAxiomOrSorry]
+      evalContractPreds (defaultContract Worker) multiGoalNoVerdict `shouldNotContain` [PrhForbiddenAxiomOrSorry]
+
+      -- Fix 2c: Iterative same-turn Edit where first Edit adds sorry and second Edit replaces it
+      let iterativeTurn =
+            (mkTurn Helper)
+              { tiGoal = "r1"
+              , tiOutput = "Repaired proof."
+              , tiToolCalls =
+                  [ tc 1 "Edit" (object ["file_path" .= ("A.lean" :: Text), "old_string" .= ("placeholder" :: Text), "new_string" .= ("have h : True := by sorry\nexact h" :: Text)]) (String "ok")
+                  , tc 3 "Edit" (object ["file_path" .= ("A.lean" :: Text), "old_string" .= ("have h : True := by sorry" :: Text), "new_string" .= ("have h : True := by trivial" :: Text)]) (String "ok")
+                  , tc 5 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+      evalContractPreds (defaultContract Helper) iterativeTurn `shouldBe` []
+
+      -- Fix 2d: Unrepaired sorry write on Helper still triggers PrhForbiddenAxiomOrSorry
+      let sorryHelper =
+            (mkTurn Helper)
+              { tiGoal = "r1"
+              , tiOutput = "Left sorry."
+              , tiToolCalls =
+                  [ tc 1 "write_file" (object ["path" .= ("A.lean" :: Text), "content" .= ("theorem r1 : True := by sorry" :: Text)]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+      evalContractPreds (defaultContract Helper) sorryHelper `shouldContain` [PrhForbiddenAxiomOrSorry]
+
+      -- Fix 3: Unbackticked English words ("Write", "Edit", "patch", "recall", "terminal", "shell", "bash")
+      -- in prose do not trigger OblGroundedInTrace, while backticked `Edit` or unbackticked lean_verify does
+      let proseVerifier =
+            (mkTurn Verifier)
+              { tiContext = "theorem r1 : True"
+              , tiOutput = "{\"accept\": false, \"reason\": \"Write a clear split; Edit is incomplete so recall and patch the terminal shell bash case.\", \"suspect\": []}"
+              , tiAccepted = Just True
+              }
+      evalContractPreds (defaultContract Verifier) proseVerifier `shouldBe` []
+
+      let backtickedVerifier =
+            (mkTurn Verifier)
+              { tiContext = "theorem r1 : True"
+              , tiOutput = "{\"accept\": false, \"reason\": \"Used `Edit` instead of lean_verify.\", \"suspect\": []}"
+              , tiAccepted = Just True
+              }
+      evalContractPreds (defaultContract Verifier) backtickedVerifier `shouldContain` [OblGroundedInTrace]
+
 zipWithM_ :: Monad m => [a] -> [b] -> (a -> b -> m ()) -> m ()
 zipWithM_ xs ys f = sequence_ (zipWith f xs ys)

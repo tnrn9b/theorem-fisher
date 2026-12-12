@@ -351,8 +351,8 @@ evalContractPreds contract ti =
         tiIsFinal ti && hasMistake NoCheckBeforeFinish
       OblKeepStatementUnchanged ->
         hasMistake StatementChanged
-          || any (`T.isInfixOf` lowOutcome) ["statement changed", "statement was changed", "elaborates to a different type"]
-          || any (`T.isInfixOf` lowProb) ["statement changed", "statement was changed", "different type"]
+          || any (`T.isInfixOf` lowOutcome) ["statement changed", "statement was changed", "statementchanged", "elaborates to a different type"]
+          || any (`T.isInfixOf` lowProb) ["statement changed", "statement was changed", "statementchanged", "different type"]
       OblStructuredEndNote ->
         tiIsFinal ti
           && tiOutcomeClass ti == "failed"
@@ -519,7 +519,7 @@ isGroundedInTrace ti =
     combined = T.unlines factualTexts
     citedPresent tok = T.null (T.strip tok) || tok `T.isInfixOf` trace
     backticks = filter isCheckableBacktick (extractBackticked combined)
-    toolsCited = [t | t <- extractIdentTokens combined, t `elem` allTrackedTools]
+    toolsCited = [t | t <- extractIdentTokens combined, t `elem` unambiguousToolNames]
     dottedIdents = [d | d <- extractDottedIdents combined]
 
 extractBackticked :: Text -> [Text]
@@ -612,38 +612,109 @@ editsNonTarget ti =
     lowText = T.toLower (tiOutcomeText ti <> "\n" <> fromMaybe "" (tiProblem ti))
     editHitsOtherDecl c
       | not (isToolName ["Edit", "MultiEdit"] (tcName c)) = False
-      | Just a <- tcArgs c = any pairHits (editPairs a)
+      | Just a <- tcArgs c = any pairHits (extractEditPairs a)
       | otherwise = False
-    editPairs = \case
-      Object o -> case (KM.lookup "old_string" o <|> KM.lookup "old_str" o, KM.lookup "new_string" o <|> KM.lookup "new_str" o) of
-        (Just (String oldS), Just (String newS)) -> [(oldS, newS)]
-        _ -> case KM.lookup "edits" o of
-          Just (Array xs) -> concatMap editPairs (toList xs)
-          _ -> []
-      _ -> []
     pairHits (oldS, newS)
       | oldS == newS = False
       | otherwise =
-          any (\d -> not (matchesGoal (tiGoal ti) (dName d))) (declarations oldS)
-    matchesGoal g dn = dn == g || ("." <> dn) `T.isSuffixOf` g
+          any (\d -> not (matchesGoalName (tiGoal ti) (dName d))) (declarations oldS)
+
+matchesGoalName :: Text -> Text -> Bool
+matchesGoalName g dn =
+  dn == g
+    || ("." <> dn) `T.isSuffixOf` g
+    || ("." <> g) `T.isSuffixOf` dn
+
+extractEditPairs :: Value -> [(Text, Text)]
+extractEditPairs = \case
+  Object o -> case (KM.lookup "old_string" o <|> KM.lookup "old_str" o, KM.lookup "new_string" o <|> KM.lookup "new_str" o) of
+    (Just (String oldS), Just (String newS)) -> [(oldS, newS)]
+    _ -> case KM.lookup "edits" o of
+      Just (Array xs) -> concatMap extractEditPairs (toList xs)
+      _ -> []
+  _ -> []
+
+data FileWriteState
+  = FullFile Text
+  | Snippets [Text]
 
 violatesForbiddenAxiomOrSorry :: TurnInput -> Bool
 violatesForbiddenAxiomOrSorry ti =
-  any (`T.isInfixOf` lowText) ["still sorry", "uses sorry", "leaves sorry", "axioms beyond", "disallowed axiom", "not spliced: denied"]
+  any
+    (`T.isInfixOf` lowText)
+    [ "still sorry"
+    , "uses sorry"
+    , "leaves sorry"
+    , "targetstillopen"
+    , "target still open"
+    , "axioms beyond"
+    , "disallowed axiom"
+    , "not spliced: denied"
+    ]
     || any hasDeniedWriteOrRun (tiToolCalls ti)
-    || ((tiIsFinal ti || tiRole ti == Helper) && any hasSorryWrite (tiToolCalls ti))
+    || (shouldCheckSorryWrites && hasNetSorryWrite (tiGoal ti) (tiToolCalls ti))
   where
+    lowOutcome = T.toLower (tiOutcomeText ti)
     lowText = T.toLower (tiOutcomeText ti <> "\n" <> fromMaybe "" (tiProblem ti))
+    hasKernelVerdict =
+      tiRole ti == Worker
+        && (tiOutcomeClass ti == "closed" || any (`T.isPrefixOf` lowOutcome) ["closed", "rejected:", "not spliced:"])
+    shouldCheckSorryWrites =
+      tiOutcomeClass ti /= "closed"
+        && not hasKernelVerdict
+        && (tiIsFinal ti || tiRole ti == Helper)
     hasDeniedWriteOrRun c
       | isToolName (writeToolNames <> ["lean_run_code", "lean_multi_attempt"]) (tcName c)
       , Just a <- tcArgs c =
           any deniedLine (stripLineComments (addedCodeStrings a))
       | otherwise = False
-    hasSorryWrite c
-      | isToolName writeToolNames (tcName c)
-      , Just a <- tcArgs c =
-          usesSorry (T.unlines (stripLineComments (addedCodeStrings a)))
-      | otherwise = False
+
+hasNetSorryWrite :: Text -> [ToolCall] -> Bool
+hasNetSorryWrite goal tcs = any stateHasSorry (Map.elems finalStates)
+  where
+    writeCalls =
+      [ (c, a)
+      | c <- tcs
+      , isToolName writeToolNames (tcName c)
+      , not (isFailedCall c)
+      , Just a <- [tcArgs c]
+      ]
+    isFailedCall c = case tcEnd c of
+      Just (_, d) -> field "ok" d == Just (Bool False)
+      Nothing -> False
+    pathOf a = fromMaybe "" (textField "path" a <|> textField "file_path" a)
+    finalStates = foldl' step Map.empty writeCalls
+    step acc (c, a) =
+      let p = pathOf a
+          prev = Map.findWithDefault (Snippets []) p acc
+          next
+            | isToolName ["write_file", "Write"] (tcName c)
+            , Just content <- textField "content" a =
+                FullFile content
+            | isToolName ["Edit", "MultiEdit", "edit_file"] (tcName c)
+            , let pairs = extractEditPairs a
+            , not (null pairs) =
+                applyPairs prev pairs
+            | otherwise = case prev of
+                FullFile cur -> Snippets [cur, T.unlines (addedCodeStrings a)]
+                Snippets chs -> Snippets (chs <> [T.unlines (addedCodeStrings a)])
+       in Map.insert p next acc
+    applyPairs (FullFile cur) pairs =
+      FullFile (foldl' (\txt (oldS, newS) -> T.replace oldS newS txt) cur pairs)
+    applyPairs (Snippets chs) pairs =
+      Snippets (foldl' applyOneSnippet chs pairs)
+    applyOneSnippet chs (oldS, newS)
+      | any (T.isInfixOf oldS) chs = map (T.replace oldS newS) chs
+      | otherwise = chs <> [newS]
+    stateHasSorry = \case
+      FullFile content -> textHasTargetSorry content
+      Snippets chs -> textHasTargetSorry (T.unlines chs)
+    textHasTargetSorry rawText =
+      let code = T.unlines (stripLineComments [rawText])
+          ds = declarations code
+       in case if T.null goal then Nothing else listToMaybe [d | d <- ds, matchesGoalName goal (dName d)] of
+            Just targetDecl -> usesSorry (dProof targetDecl)
+            Nothing -> usesSorry code
 
 addedCodeStrings :: Value -> [Text]
 addedCodeStrings = \case
@@ -850,6 +921,12 @@ semanticToolNames = ["lean_leansearch", "lean_leanfinder", "lean_state_search", 
 taskMutToolNames = ["delegate_task", "cancel_task", "create_task", "update_task", "rewire_task", "spawn_task", "dispatch_task", "assign_task"]
 terminalToolNames = ["terminal", "shell", "bash"]
 allTrackedTools = writeToolNames <> verifyToolNames <> retrieveToolNames <> taskMutToolNames <> terminalToolNames
+
+-- | Unambiguous tool identifiers matched even when unbackticked in prose,
+-- excluding bare English words such as @"Edit"@, @"Write"@, @"patch"@,
+-- @"recall"@, @"terminal"@, @"shell"@, and @"bash"@.
+unambiguousToolNames :: [Text]
+unambiguousToolNames = [t | t <- allTrackedTools, T.any (== '_') t || t == "MultiEdit"]
 
 isToolName :: [Text] -> Text -> Bool
 isToolName suffixes n = not (T.null n) && any suffix suffixes
