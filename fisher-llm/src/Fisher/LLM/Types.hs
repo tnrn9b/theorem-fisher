@@ -3,6 +3,11 @@ module Fisher.LLM.Types
   ( ApiMode (..)
   , apiModeName
   , parseApiMode
+  , ToolCallingMode (..)
+  , toolCallingModeName
+  , parseToolCallingMode
+  , TwoStageConfig (..)
+  , defaultTwoStageConfig
   , Routing (..)
   , noRouting
   , Settings (..)
@@ -35,6 +40,45 @@ parseApiMode = \case
   "anthropic_messages" -> Just AnthropicMessages
   _ -> Nothing
 
+-- | How tool-enabled 'ChatCompletions' turns are executed.
+data ToolCallingMode = Monolithic | TwoStage
+  deriving (Eq, Show)
+
+toolCallingModeName :: ToolCallingMode -> Text
+toolCallingModeName = \case
+  Monolithic -> "monolithic"
+  TwoStage -> "two_stage"
+
+parseToolCallingMode :: Text -> Maybe ToolCallingMode
+parseToolCallingMode raw = case T.toLower (T.strip raw) of
+  "monolithic" -> Just Monolithic
+  "default" -> Just Monolithic
+  "native" -> Just Monolithic
+  "two_stage" -> Just TwoStage
+  "two-stage" -> Just TwoStage
+  "twostage" -> Just TwoStage
+  _ -> Nothing
+
+-- | Configuration knobs for 'TwoStage' grammar-constrained tool calling.
+data TwoStageConfig = TwoStageConfig
+  { tscWindowMessages :: !Int
+  , tscMaxCatalogLine :: !Int
+  , tscRoutingRubricMaxChars :: !Int
+  , tscValidationRetries :: !Int
+  , tscLeakedReplyRetries :: !Int
+  }
+  deriving (Eq, Show)
+
+defaultTwoStageConfig :: TwoStageConfig
+defaultTwoStageConfig =
+  TwoStageConfig
+    { tscWindowMessages = 8
+    , tscMaxCatalogLine = 125
+    , tscRoutingRubricMaxChars = 1200
+    , tscValidationRetries = 1
+    , tscLeakedReplyRetries = 1
+    }
+
 -- | OpenRouter provider preferences (@config.provider_routing@).
 data Routing = Routing
   { rOnly :: [Text]
@@ -63,11 +107,33 @@ data Settings = Settings
   , sSessionId :: Text
   , sTools :: Maybe [PyVal]
   -- ^ chat-completions tool schemas; 'Nothing' and @[]@ both mean none
+  , sTemperature :: Maybe Double
+  -- ^ optional sampling temperature
+  , sResponseFormat :: Maybe PyVal
+  -- ^ optional OpenAI @response_format@ dict (e.g. @json_schema@)
+  , sToolCalling :: ToolCallingMode
+  -- ^ @Monolithic@ (default) or @TwoStage@ grammar-constrained adapter
+  , sTwoStage :: TwoStageConfig
+  -- ^ tuning knobs for 'TwoStage' mode
   }
 
 defaultSettings :: Settings
 defaultSettings =
-  Settings ChatCompletions "https://openrouter.ai/api/v1" "" "anthropic/claude-opus-4.6" "openrouter" Nothing Nothing noRouting "" Nothing
+  Settings
+    ChatCompletions
+    "https://openrouter.ai/api/v1"
+    ""
+    "anthropic/claude-opus-4.6"
+    "openrouter"
+    Nothing
+    Nothing
+    noRouting
+    ""
+    Nothing
+    Nothing
+    Nothing
+    Monolithic
+    defaultTwoStageConfig
 
 -- | Effects the pure-looking parts need: fresh ids where upstream calls
 -- @uuid4()@, and the picture-to-text fallback for Anthropic (upstream asks

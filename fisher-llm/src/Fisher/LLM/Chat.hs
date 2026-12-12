@@ -70,7 +70,11 @@ buildBody s msgs =
           | "api.openai.com" `T.isInfixOf` low && not ("openrouter" `T.isInfixOf` low) -> [("max_completion_tokens", PInt n)]
           | otherwise -> [("max_tokens", PInt n)]
         Nothing -> []
+      hasResponseFormat = case sResponseFormat s of
+        Just _ -> True
+        Nothing -> False
       reasoning
+        | hasResponseFormat = []
         | supportsReasoningExtraBody (sBaseUrl s) (sModel s) = case sReasoning s of
             Just rc -> [("reasoning", rc)]
             Nothing -> [("reasoning", obj [("enabled", PBool True), ("effort", str "medium")])]
@@ -78,10 +82,18 @@ buildBody s msgs =
       extra =
         [("provider", obj prefs) | not (null prefs), isOpenRouter]
           <> reasoning
-      tools = case sTools s of
-        Just ts@(_ : _) -> PList ts
-        _ -> PNull
-   in obj ([("model", str (sModel s)), ("messages", PList sanitized), ("tools", tools)] <> maxTok <> extra)
+      toolsField = case sResponseFormat s of
+        Just _ -> case sTools s of
+          Just ts@(_ : _) -> [("tools", PList ts)]
+          _ -> []
+        Nothing ->
+          let tools = case sTools s of
+                Just ts@(_ : _) -> PList ts
+                _ -> PNull
+           in [("tools", tools)]
+      tempField = [("temperature", PFloat t) | Just t <- [sTemperature s]]
+      rfField = [("response_format", rf) | Just rf <- [sResponseFormat s]]
+   in obj ([("model", str (sModel s)), ("messages", PList sanitized)] <> toolsField <> maxTok <> tempField <> rfField <> extra)
   where
     needsSanitizing m =
       has "codex_reasoning_items" m

@@ -43,6 +43,7 @@ library
       Fisher.LLM.Sse
       Fisher.LLM.Sys
       Fisher.LLM.SysIO
+      Fisher.LLM.TwoStage
       Fisher.LLM.Types
   other-modules:
       Paths_fisher_llm
@@ -93,6 +94,7 @@ test-suite fisher-llm-test
       Fisher.LLM.GoldenSpec
       Fisher.LLM.LiveSpec
       Fisher.LLM.PyYamlNamesSpec
+      Fisher.LLM.TwoStageSpec
       Paths_fisher_llm
   autogen-modules:
       Paths_fisher_llm

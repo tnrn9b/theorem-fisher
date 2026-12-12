@@ -70,6 +70,10 @@ settingsOf c =
         , sTools = case get "tools" c of
             Just (PList ts) -> Just ts
             _ -> Nothing
+        , sTemperature = Nothing
+        , sResponseFormat = Nothing
+        , sToolCalling = Monolithic
+        , sTwoStage = defaultTwoStageConfig
         }
 
 -- | A transport answering each request with the next canned response

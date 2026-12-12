@@ -18,15 +18,9 @@ import Fisher.LLM.Http
 import Fisher.LLM.Normalize
 import Fisher.LLM.Request
 import Fisher.LLM.Sse
+import Fisher.LLM.TwoStage (CallResult (..), callModelTwoStage)
 import Fisher.LLM.Types
 import Fisher.Py.Value
-
-data CallResult
-  = CallInvalid PyVal
-  -- ^ the response arrived but has no choices / content / output
-  -- (upstream's invalid-shape retry); the decoded response
-  | CallOk Outcome PyVal
-  -- ^ the normalized outcome and the decoded response
 
 timeoutsFor :: ApiMode -> Timeouts
 timeoutsFor = \case
@@ -55,17 +49,22 @@ readEvents reader = do
   pure [(seEvent e, v) | e <- evs, Right v <- [eventJson e]]
 
 callModel :: Runtime -> Transport -> Env -> Settings -> [PyVal] -> IO (Either LLMError CallResult)
-callModel rt tr env s msgs =
-  buildRequest env s msgs >>= \case
-    Left e -> pure (Left (LocalError "ValueError" e))
-    Right hr -> case sMode s of
-      CodexResponses -> codex hr
-      mode ->
-        sdkSend rt tr hr (timeoutsFor mode) >>= \case
-          Left e -> pure (Left e)
-          Right resp -> case loads (rBody resp) of
-            Left _ -> pure (Left (ApiError "Invalid JSON in response body"))
-            Right v -> finishWith mode v
+callModel rt tr env s msgs
+  | sToolCalling s == TwoStage
+  , sMode s == ChatCompletions
+  , Just (_ : _) <- sTools s =
+      callModelTwoStage rt tr env s msgs
+  | otherwise =
+      buildRequest env s msgs >>= \case
+        Left e -> pure (Left (LocalError "ValueError" e))
+        Right hr -> case sMode s of
+          CodexResponses -> codex hr
+          mode ->
+            sdkSend rt tr hr (timeoutsFor mode) >>= \case
+              Left e -> pure (Left e)
+              Right resp -> case loads (rBody resp) of
+                Left _ -> pure (Left (ApiError "Invalid JSON in response body"))
+                Right v -> finishWith mode v
   where
     finishWith mode v
       | responseInvalid mode v = pure (Right (CallInvalid v))
