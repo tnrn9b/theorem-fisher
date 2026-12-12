@@ -56,8 +56,8 @@ data WebEnv = WebEnv
   -- ^ @AUXILIARY_WEB_EXTRACT_MODEL@, read once as upstream reads it at import
   , weClient :: IORef (Maybe Client)
   -- ^ @_firecrawl_client@: made on first use and kept
-  , weFetchCache :: IORef (M.Map (Text, Text) (Double, Text))
-  -- ^ TTL cache for 'webFetch' keyed by @(url, prompt)@
+  , weFetchCache :: IORef (M.Map (Text, Text) (Double, Bool, Text))
+  -- ^ TTL cache for 'webFetch' keyed by @(url, prompt)@, storing @(cachedAt, extracted, bodyText)@ before capping
   , weClock :: IORef (IO Double)
   -- ^ Clock used for 'webFetch' TTL checks (overridable via 'setWebClock')
   }
@@ -109,8 +109,8 @@ registerWebFetchTool reg env = do
       , tdToolset = "web_fetch"
       , tdSchema = webFetchSchema
       , tdHandler = \_ args ->
-          let url = maybe "" pyStrOf (get "url" args)
-              prompt = maybe "" pyStrOf (get "prompt" args)
+          let url = fromMaybe "" (get "url" args >>= asText)
+              prompt = fromMaybe "" (get "prompt" args >>= asText)
               mMax = case get "max_chars" args of
                 Just (PInt n) -> Just (fromIntegral (max 1 (min (toInteger (maxBound :: Int)) n)))
                 _ -> Nothing
@@ -637,9 +637,23 @@ webFetch env rawUrl rawPrompt mMaxChars = do
               nowT <- clk
               cache <- readIORef (weFetchCache env)
               case M.lookup (url, prompt) cache of
-                Just (cachedAt, cachedJson)
-                  | nowT - cachedAt <= webFetchTtlSeconds -> pure cachedJson
+                Just (cachedAt, extracted, bodyText)
+                  | nowT - cachedAt <= webFetchTtlSeconds ->
+                      pure (formatFetchResponse url prompt maxChars extracted bodyText True)
                 _ -> fetchFresh env url prompt maxChars nowT
+
+formatFetchResponse :: Text -> Text -> Int -> Bool -> Text -> Bool -> Text
+formatFetchResponse url prompt maxChars extracted bodyText isCached =
+  let (finalContent, truncated) = capFetchContent maxChars bodyText
+   in dumpsUnicode
+        ( PDict
+            [ ("url", PStr url)
+            , ("prompt", PStr prompt)
+            , ("content", PStr finalContent)
+            , ("extracted", PBool extracted)
+            , ("truncated", PBool truncated)
+            , ("cached", PBool isCached) ]
+        )
 
 fetchFresh :: WebEnv -> Text -> Text -> Int -> Double -> IO Text
 fetchFresh env url prompt maxChars nowT = do
@@ -648,7 +662,7 @@ fetchFresh env url prompt maxChars nowT = do
     Left err -> pure (dumpsUnicode (PDict [("error", PStr err)]))
     Right rawBody -> do
       let cleaned = cleanWebContent rawBody
-          auxBudget = max (maxChars * 4) 48000
+          auxBudget = fromIntegral (min (toInteger (maxBound :: Int)) (max (toInteger maxChars * 4) 48000))
           auxInput = T.take auxBudget cleaned
           sysPrompt =
             "You extract only the information relevant to the user's prompt from the provided web document. "
@@ -670,17 +684,8 @@ fetchFresh env url prompt maxChars nowT = do
               _ -> (False, cleaned)
             Left (AuxNoProvider _) -> (False, cleaned)
             Left (AuxFailed _) -> (False, cleaned)
-          (finalContent, truncated) = capFetchContent maxChars bodyText
-          baseFields =
-            [ ("url", PStr url)
-            , ("prompt", PStr prompt)
-            , ("content", PStr finalContent)
-            , ("extracted", PBool extracted)
-            , ("truncated", PBool truncated) ]
-          hitJson = dumpsUnicode (PDict (baseFields <> [("cached", PBool True)]))
-          missJson = dumpsUnicode (PDict (baseFields <> [("cached", PBool False)]))
-      atomicModifyIORef' (weFetchCache env) (\m -> (M.insert (url, prompt) (nowT, hitJson) m, ()))
-      pure missJson
+      atomicModifyIORef' (weFetchCache env) (\m -> (M.insert (url, prompt) (nowT, extracted, bodyText) m, ()))
+      pure (formatFetchResponse url prompt maxChars extracted bodyText False)
   where
     headers = [("Accept", "text/markdown, text/plain;q=0.9, text/html;q=0.5")]
     tryCandidates [] lastErr = pure (Left (fromMaybe "Failed to fetch URL" lastErr))
@@ -721,7 +726,7 @@ cleanWebContent raw =
         else T.strip noB64
 
 stripTagBlock :: Text -> Text -> Text
-stripTagBlock tag = go
+stripTagBlock tag = T.concat . reverse . go []
   where
     openTag = T.toLower tag
     closeTag = "/" <> openTag
@@ -730,47 +735,51 @@ stripTagBlock tag = go
       let n = T.length pat
           (hd, tl) = T.splitAt n s
        in T.toLower hd == pat && maybe True (isTagBoundary . fst) (T.uncons tl)
-    go txt = case T.break (== '<') txt of
+    addChunk acc c = if T.null c then acc else c : acc
+    go acc txt = case T.break (== '<') txt of
       (pre, rest)
-        | T.null rest -> pre
+        | T.null rest -> addChunk acc pre
         | otherwise ->
             let afterLt = T.drop 1 rest
+                acc' = addChunk acc pre
              in if matchesTag openTag afterLt
-                  then pre <> skipUntilClose afterLt
-                  else pre <> "<" <> go afterLt
-    skipUntilClose txt = case T.break (== '<') txt of
+                  then skipUntilClose acc' afterLt
+                  else go ("<" : acc') afterLt
+    skipUntilClose acc txt = case T.break (== '<') txt of
       (_, rest)
-        | T.null rest -> ""
+        | T.null rest -> acc
         | otherwise ->
             let afterLt = T.drop 1 rest
              in if matchesTag closeTag afterLt
                   then case T.break (== '>') afterLt of
-                    (_, gt) -> if T.null gt then "" else go (T.drop 1 gt)
-                  else skipUntilClose afterLt
+                    (_, gt) -> if T.null gt then acc else go acc (T.drop 1 gt)
+                  else skipUntilClose acc afterLt
 
 stripHtmlTags :: Text -> Text
-stripHtmlTags = go
+stripHtmlTags = T.concat . reverse . go []
   where
     blockTags =
       [ "p", "/p", "div", "/div", "br", "br/", "li", "/li", "tr", "/tr"
       , "h1", "/h1", "h2", "/h2", "h3", "/h3", "h4", "/h4", "h5", "/h5", "h6", "/h6"
       , "section", "/section", "article", "/article", "header", "/header", "footer", "/footer"
       , "pre", "/pre", "blockquote", "/blockquote", "hr", "hr/" ]
-    go txt = case T.break (== '<') txt of
+    addChunk acc c = if T.null c then acc else c : acc
+    go acc txt = case T.break (== '<') txt of
       (pre, rest)
-        | T.null rest -> pre
+        | T.null rest -> addChunk acc pre
         | otherwise ->
             let afterLt = T.drop 1 rest
+                acc' = addChunk acc pre
              in if "!--" `T.isPrefixOf` afterLt
                   then case T.breakOn "-->" (T.drop 3 afterLt) of
-                    (_, endC) -> if T.null endC then pre else pre <> go (T.drop 3 endC)
+                    (_, endC) -> if T.null endC then acc' else go acc' (T.drop 3 endC)
                   else case T.break (== '>') afterLt of
                     (tagBody, gt)
-                      | T.null gt -> pre <> rest
+                      | T.null gt -> rest : acc'
                       | otherwise ->
                           let tagName = T.toLower (T.takeWhile (\c -> c /= ' ' && c /= '\t' && c /= '\n' && c /= '\r') (T.stripStart tagBody))
-                              sep = if tagName `elem` blockTags then "\n" else ""
-                           in pre <> sep <> go (T.drop 1 gt)
+                              acc'' = if tagName `elem` blockTags then "\n" : acc' else acc'
+                           in go acc'' (T.drop 1 gt)
 
 decodeHtmlEntities :: Text -> Text
 decodeHtmlEntities =

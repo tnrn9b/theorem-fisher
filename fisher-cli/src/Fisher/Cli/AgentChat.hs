@@ -35,6 +35,7 @@ import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import Data.IORef
+import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -675,7 +676,9 @@ buildAgent cs store = do
                 pure (searchDeferredTools defaultDeferredConfig cat args)
               Just cat | name == "call_tool" -> do
                 let targetName = maybe "" T.strip (get "name" args >>= asText)
-                when (targetName `elem` ["terminal", "read_file", "write_file", "patch", "search_files"]) (ntFirstUse net)
+                when
+                  (M.member targetName (dcatDeferred cat) && targetName `elem` ["terminal", "read_file", "write_file", "patch", "search_files"])
+                  (ntFirstUse net)
                 dispatchDeferredCall reg cat defaultCtx {tcTaskId = task, tcEnabledTools = Just preDeferralNames} args
               _ -> do
                 -- the sandbox's first use starts upstream's cleanup thread, whose

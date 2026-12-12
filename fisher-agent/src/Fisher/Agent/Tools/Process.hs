@@ -197,13 +197,13 @@ spawnLocal pr command cwd0 task key = do
       hSetBuffering hin NoBuffering
       hSetEncoding hin utf8
       let s = s0 {sPid = pid, sStdin = Just hin, sProc = Just ph}
+      forM_ (sLogPath s) $ \lp ->
+        void (try @SomeException (createDirectoryIfMissing True (takeDirectory lp) >> BS.appendFile lp BS.empty))
       track pr s
       _ <- forkIO (reader s readEnd ph)
       pure (Right (sId s, pid))
   where
     reader s h ph = do
-      forM_ (sLogPath s) $ \lp ->
-        void (try @SomeException (createDirectoryIfMissing True (takeDirectory lp) >> BS.appendFile lp BS.empty))
       raw <- newIORef BS.empty
       firstRef <- newIORef True
       let loop = do

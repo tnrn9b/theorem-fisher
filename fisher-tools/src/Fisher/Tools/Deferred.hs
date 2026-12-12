@@ -240,7 +240,7 @@ searchDeferredTools cfg cat args = case selectNames of
     Just q ->
       let maxLim = max 1 (dcSearchLimit cfg)
           lim = case get "limit" args of
-            Just (PInt n) -> max 1 (min maxLim (fromIntegral n))
+            Just (PInt n) -> fromIntegral (max 1 (min (toInteger maxLim) n))
             _ -> maxLim
           qLow = T.toLower q
           tokens = tokenizeQuery qLow

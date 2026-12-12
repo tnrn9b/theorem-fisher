@@ -14,10 +14,11 @@ module Fisher.Agent.Context.SpillStore
   , spillReadStoredSchema
   ) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (IOException, SomeException, try)
 import Data.Bits (xor)
 import qualified Data.ByteString as BS
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Data.List (foldl')
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
@@ -56,7 +57,7 @@ data SpillEntry = SpillEntry
   , seToolName :: !Text
   , seCharCount :: !Int
   , seLineCount :: !Int
-  , sePath :: !FilePath
+  , sePath :: !(Maybe FilePath)
   , seContent :: !Text
   }
   deriving (Eq, Show)
@@ -88,22 +89,28 @@ spillToolResult store callId toolName rawText
               , ("line_count", PInt (fromIntegral lineCount))
               , ("content", PStr rawText)
               ]
-          entry =
+      writtenPath <-
+        if scWriteDisk cfg
+          then do
+            res <-
+              try @IOException $
+                atomicWriteWith
+                  (".spill_" <> T.unpack (T.take 24 safeId) <> "_.tmp")
+                  path
+                  (\h -> BS.hPut h (TE.encodeUtf8 (dumpsUnicode payload)))
+            pure $ case res of
+              Right () -> Just path
+              Left _ -> Nothing
+          else pure Nothing
+      let entry =
             SpillEntry
               { seCallId = callId
               , seToolName = toolName
               , seCharCount = charCount
               , seLineCount = lineCount
-              , sePath = path
+              , sePath = writtenPath
               , seContent = rawText
               }
-      if scWriteDisk cfg
-        then
-          atomicWriteWith
-            (".spill_" <> T.unpack (T.take 24 safeId) <> "_.tmp")
-            path
-            (\h -> BS.hPut h (TE.encodeUtf8 (dumpsUnicode payload)))
-        else pure ()
       atomicModifyIORef' (spEntries store) (\m -> (M.insert callId entry m, ()))
       let preview = previewChunk (scPreviewChars cfg) rawText
           footer =
@@ -214,11 +221,11 @@ previewChunk limit raw
 -- when truncated. Output length is strictly bounded by @maxChars@.
 capLines :: Int -> Text -> [Text] -> Text
 capLines maxChars label formatted
-  | T.length full <= maxChars = full
+  | totalLen <= maxChars = T.intercalate "\n" formatted
   | otherwise = go [] 0 0 formatted
   where
-    full = T.intercalate "\n" formatted
     total = length formatted
+    totalLen = foldl' (\a l -> a + T.length l) 0 formatted + max 0 (total - 1)
     suffix k = "... (" <> T.pack (show k) <> " more " <> label <> " omitted)"
     go acc _ _ [] = T.intercalate "\n" (reverse acc)
     go acc accLen count (l : rest) =

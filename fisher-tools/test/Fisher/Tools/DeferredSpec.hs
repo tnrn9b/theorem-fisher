@@ -176,6 +176,19 @@ spec = describe "Fisher.Tools.Deferred" $ do
       _ -> expectationFailure "expected 1 match"
     get "truncated" qClampedLo `shouldBe` Just (PBool True)
 
+    -- Huge Integer limits (2^63, 2^64) clamp in Integer before Int conversion without overflowing
+    qHuge63 <- parseJson (searchDeferredTools defaultDeferredConfig cat (PDict [("query", PStr "item"), ("limit", PInt (2 ^ (63 :: Int)))]))
+    case get "matches" qHuge63 of
+      Just (PList ms) -> length ms `shouldBe` 8
+      _ -> expectationFailure "expected 8 matches for limit=2^63"
+    get "truncated" qHuge63 `shouldBe` Just (PBool True)
+
+    qHuge64 <- parseJson (searchDeferredTools defaultDeferredConfig cat (PDict [("query", PStr "item"), ("limit", PInt (2 ^ (64 :: Int)))]))
+    case get "matches" qHuge64 of
+      Just (PList ms) -> length ms `shouldBe` 8
+      _ -> expectationFailure "expected 8 matches for limit=2^64"
+    get "truncated" qHuge64 `shouldBe` Just (PBool True)
+
   it "dispatchDeferredCall dispatches allowed deferred tools via handleFunctionCall, rejects recursive call_tool/search_tools, rejects non-object arguments, and strictly enforces tcEnabledTools allow-lists" $ do
     callsRef <- newIORef ([] :: [(Text, PyVal)])
     reg <- newRegistry

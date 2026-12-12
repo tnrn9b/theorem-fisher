@@ -257,3 +257,36 @@ spec = do
       dispOut <- parseJson =<< dispatch reg defaultCtx "web_fetch" (PDict [("url", PStr "https://docs.example.com/guide"), ("prompt", PStr "summarize")])
       get "cached" dispOut `shouldBe` Just (PBool True)
       get "content" dispOut `shouldBe` Just (PStr "Extracted v2")
+
+      -- 8. Cached hits respect both smaller and larger max_chars overrides without re-fetching
+      reqsBeforeCacheOverride <- readIORef reqUrlsRef
+      auxBeforeCacheOverride <- readIORef auxCountRef
+      rSmallHit <- parseJson =<< webFetch env "https://html.example.com/page" "extract body" (Just 35)
+      get "cached" rSmallHit `shouldBe` Just (PBool True)
+      get "truncated" rSmallHit `shouldBe` Just (PBool True)
+      case get "content" rSmallHit of
+        Just (PStr c) -> T.length c `shouldSatisfy` (<= 35)
+        other -> expectationFailure ("expected content string, got: " <> show other)
+
+      rLargeHit <- parseJson =<< webFetch env "https://html.example.com/page" "extract body" (Just 500)
+      get "cached" rLargeHit `shouldBe` Just (PBool True)
+      get "truncated" rLargeHit `shouldBe` Just (PBool False)
+      case get "content" rLargeHit of
+        Just (PStr c) -> do
+          T.length c `shouldSatisfy` (> 70)
+          T.isInfixOf "Clean & useful paragraph" c `shouldBe` True
+        other -> expectationFailure ("expected content string, got: " <> show other)
+      readIORef reqUrlsRef `shouldReturn` reqsBeforeCacheOverride
+      readIORef auxCountRef `shouldReturn` auxBeforeCacheOverride
+
+      -- 9. registerWebFetchTool rejects PNull url/prompt with validation errors and zero HTTP requests
+      nullUrlOut <- parseJson =<< dispatch reg defaultCtx "web_fetch" (PDict [("url", PNull), ("prompt", PStr "summarize")])
+      get "error" nullUrlOut `shouldBe` Just (PStr "URL cannot be empty")
+      nullPromptOut <- parseJson =<< dispatch reg defaultCtx "web_fetch" (PDict [("url", PStr "https://docs.example.com/guide"), ("prompt", PNull)])
+      get "error" nullPromptOut `shouldBe` Just (PStr "Prompt cannot be empty")
+      readIORef reqUrlsRef `shouldReturn` reqsBeforeCacheOverride
+
+      -- 10. Huge max_chars (2^64) clamps safely in Integer without overflowing Int
+      hugeCapOut <- parseJson =<< dispatch reg defaultCtx "web_fetch" (PDict [("url", PStr "https://docs.example.com/guide"), ("prompt", PStr "fresh huge cap"), ("max_chars", PInt (2 ^ (64 :: Int)))])
+      has "error" hugeCapOut `shouldBe` False
+      get "truncated" hugeCapOut `shouldBe` Just (PBool False)

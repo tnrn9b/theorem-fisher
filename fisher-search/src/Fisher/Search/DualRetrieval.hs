@@ -21,7 +21,7 @@ module Fisher.Search.DualRetrieval
 import Data.Aeson (ToJSON (..), Value (..), object, (.=))
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
-import Data.List (sortOn)
+import Data.List (foldl', sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Scientific as Sci
@@ -413,13 +413,13 @@ expandBfs hopLim byName visMap direct = case hopLim of
                 , Just ne <- [M.lookup ni visMap]
                 , Set.notMember ni seen
                 ]
-              (seen', added) = foldl step (seen, []) cands
+              (seen', added) = foldl' step (seen, []) cands
               step (s, xs) (ni, ne)
                 | Set.member ni s = (s, xs)
                 | otherwise = (Set.insert ni s, (ni, ne) : xs)
               addedOrd = reverse added
               q' = q <> Seq.fromList [(ni, ne, nextHop) | (ni, ne) <- addedOrd]
-              acc' = foldl (\a (ni, ne) -> (ni, ne, nextHop) : a) acc addedOrd
+              acc' = foldl' (\a (ni, ne) -> (ni, ne, nextHop) : a) acc addedOrd
            in go seen' q' acc'
 
 runSemantic :: Index -> FilePath -> Int -> SemanticSpec -> Either Text RetrievalResponse
