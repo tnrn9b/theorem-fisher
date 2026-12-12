@@ -33,7 +33,7 @@ module Fisher.Task.Engine
 
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Concurrent.STM (TVar, atomically, newTVarIO, readTVar, readTVarIO, writeTVar)
-import Control.Exception (IOException, displayException, finally, try)
+import Control.Exception (IOException, displayException, finally, mask, try)
 import Control.Monad (void)
 import Data.Aeson (FromJSON (..), ToJSON (..), Value, (.:), (.:?), (.=))
 import qualified Data.Aeson as A
@@ -255,7 +255,7 @@ runMutation ::
   (EngineState -> Either err (a, EngineState, TaskEvent, IO ())) ->
   IO (Either err a)
 runMutation eng step =
-  withMVar (teLock eng) $ \_ -> do
+  withMVar (teLock eng) $ \_ -> mask $ \restore -> do
     outcome <- atomically $ do
       st <- readTVar (teState eng)
       case step st of
@@ -266,7 +266,7 @@ runMutation eng step =
     case outcome of
       Left err -> pure (Left err)
       Right (res, ev, notifyHub) -> do
-        finally (teLogEvent eng "task_event" (toJSON ev)) notifyHub
+        finally (restore (teLogEvent eng "task_event" (toJSON ev))) notifyHub
         pure (Right res)
 
 runDagMutation ::

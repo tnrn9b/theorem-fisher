@@ -1,8 +1,10 @@
 module Fisher.Task.EngineSpec (spec) where
 
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (withAsync)
+import Control.Concurrent.Async (async, cancel, wait, withAsync)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Concurrent.STM (newTVarIO)
+import Control.Exception (IOException, throwIO, try)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.KeyMap as KM
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
@@ -265,3 +267,54 @@ spec = describe "Fisher.Task.Engine" $ do
         { gvBlocking = []
         , gvNonSkippable = [GrKernelGoalUnverified ["thm_main"]]
         }
+
+  it "notifies WaitHub in lockstep even when teLogEvent throws or is async-cancelled" $ do
+    -- 1. Synchronous exception from teLogEvent still notifies WaitHub and wakes waiters
+    let throwOnComplete _ payload = case payload of
+          Object o | KM.lookup "event" o == Just (String "task_completed") ->
+            throwIO (userError "log sink failed")
+          _ -> pure ()
+    engSync <- newTaskEngine defaultDials "engine-sync-ex" throwOnComplete
+    [t1] <- either (fail . show) pure =<< teCreateBatch engSync 1.0 [mkIdeaSpec "sync-ex" []]
+    either (fail . show) pure =<< teStartTask engSync 2.0 t1
+    let w1 = AgentId ("worker-" <> unTaskId t1)
+
+    (syncRes, syncReason) <- withAsync (teWait engSync 5.0 (WaitTasks [t1] WaitAll)) $ \waiter -> do
+      threadDelay 15000
+      res <- try (teCompleteTask engSync 3.0 t1 (Just "done")) :: IO (Either IOException (Either TaskError ()))
+      reason <- wait waiter
+      pure (res, reason)
+    case syncRes of
+      Left _ -> pure ()
+      Right other -> expectationFailure ("expected IOException from teLogEvent, got: " <> show other)
+    syncReason `shouldBe` WakeTasksReady [t1]
+    latestAgentSeq (teWaitHub engSync) w1 >>= (`shouldBe` 2)
+    snapSync <- teSnapshot engSync
+    fmap tnStatus (Map.lookup t1 (tdTasks (tsDag snapSync))) `shouldBe` Just TCompleted
+
+    -- 2. Async exception interrupting teLogEvent still runs notifyHub and releases teLock
+    enteredLog <- newEmptyMVar
+    blockLog <- newEmptyMVar :: IO (MVar ())
+    let blockOnComplete _ payload = case payload of
+          Object o | KM.lookup "event" o == Just (String "task_completed") -> do
+            putMVar enteredLog ()
+            takeMVar blockLog
+          _ -> pure ()
+    engAsync <- newTaskEngine defaultDials "engine-async-ex" blockOnComplete
+    [t2] <- either (fail . show) pure =<< teCreateBatch engAsync 1.0 [mkIdeaSpec "async-ex" []]
+    either (fail . show) pure =<< teStartTask engAsync 2.0 t2
+    let w2 = AgentId ("worker-" <> unTaskId t2)
+
+    asyncReason <- withAsync (teWait engAsync 5.0 (WaitTasks [t2] WaitAll)) $ \waiter -> do
+      mutator <- async (teCompleteTask engAsync 3.0 t2 (Just "done"))
+      takeMVar enteredLog
+      cancel mutator
+      wait waiter
+    asyncReason `shouldBe` WakeTasksReady [t2]
+    latestAgentSeq (teWaitHub engAsync) w2 >>= (`shouldBe` 2)
+    snapAsync <- teSnapshot engAsync
+    fmap tnStatus (Map.lookup t2 (tdTasks (tsDag snapAsync))) `shouldBe` Just TCompleted
+    fmap agState (Map.lookup w2 (tdAgents (tsDag snapAsync))) `shouldBe` Just AgTerminal
+
+    -- Engine lock was released cleanly so subsequent mutations succeed
+    teRecordAgentActivity engAsync 4.0 w2 >>= (`shouldBe` Right 3)
