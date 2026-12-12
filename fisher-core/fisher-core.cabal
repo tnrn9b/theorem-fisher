@@ -67,6 +67,7 @@ library
       Fisher.Rich.Style
       Fisher.Rich.Text
       Fisher.Role
+      Fisher.Role.Contract
       Fisher.Role.Internal
       Fisher.Role.Part
       Fisher.Runlog
@@ -143,6 +144,7 @@ test-suite fisher-core-test
       Fisher.PyValueSpec
       Fisher.RedactSpec
       Fisher.RichSpec
+      Fisher.Role.ContractSpec
       Fisher.RoleSpec
       Fisher.RunlogSpec
       Fisher.ShlexTermSpec
