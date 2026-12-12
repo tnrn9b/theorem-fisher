@@ -4,19 +4,41 @@ module Fisher.Role.AgentSpec (spec) where
 
 import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, takeMVar, tryReadMVar)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), object, (.=))
+import qualified Data.ByteString as BS
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, readIORef)
 import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import System.Directory (createDirectoryIfMissing)
+import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
+import Fisher.Learn.Lessons (defaultLimits)
+import Fisher.Learn.Mine (MineEnv (..), MineReport (..), mineRun, mineRunWithGate)
+import Fisher.Lessons.File (loadTemplates)
 import Fisher.Role (Prompt, Role (..), partText, roleName, saidText, static, toPrompt)
 import Fisher.Role.Agent
+import qualified Fisher.Runlog as RL
 import Fisher.Search.Check (AxiomPolicy (..), LeanRun (..), Probe (..), standardAxioms)
+import Fisher.Search.GraphHarness (keyLean, oneRoot, simFor)
 import Fisher.Search.GraphJobs (Ask, AskError (..), Asked (..), Checker (..))
+import Fisher.Search.GraphRun
+  ( GraphEnv (..)
+  , GraphReport (..)
+  , Job (..)
+  , Kind (..)
+  , Out (..)
+  , defaultGraphConfig
+  , runGraph
+  , runGraphWithGate
+  )
+import Fisher.Search.Orchestrate (Entry (..), Script (..), attemptKey, emptyScript, simOrchestrator)
 import Fisher.Search.Review (jsonObject, textOr)
+import Fisher.Search.Scheduler (AttemptSpec (..), SearchEnv (..), plainResult)
+import Fisher.Search.Scripted (accept, plan, withProof)
 
 -- "runRole is the only way in": AgentM's constructor is not exported and
 -- it has no MonadIO instance, so a job in AgentM r runs only through
@@ -178,3 +200,147 @@ spec = describe "the role monad" $ do
     (spend, ev, _, _) <- recorders
     let ctx = roleCtx @'Judge ask' Nothing spend ev
     isNothing (rcCheck ctx) `shouldBe` True
+
+  it "withAskGate intercepts AgentM.ask and askTwice with the role's Role value, spend writer, and event writer while Nothing leaves ask unchanged" $ do
+    (ask', calls) <- scripted [Right "first", Right "bad", Right "good", Right "plain"]
+    (spend, ev, spent, events) <- recorders
+    gateLog <- newIORef ([] :: [(Role, [(Text, Text)])])
+    let gate :: AskGate
+        gate role msgs rawAsk spend' ev' = do
+          atomicModifyIORef' gateLog (\xs -> (xs ++ [(role, msgs)], ()))
+          res <- rawAsk msgs
+          case res of
+            Left e -> pure (Left e)
+            Right (t, d) -> do
+              spend' (d + 0.10)
+              ev' "gate_checked" (String (roleName role))
+              pure (Right (t, d + 0.10))
+
+    -- ask with gate attached
+    let plannerCtx = withAskGate (Just gate) (roleCtx @'Planner ask' Nothing spend ev)
+    r1 <- runRole plannerCtx (ask (prompt "hello"))
+    fmap (\(s, d) -> (saidText s, d)) r1 `shouldBe` Right ("first", 0.35)
+
+    -- askTwice with gate attached: first reply refused -> second reply accepted -> gate called twice
+    let verifierCtx = withAskGate (Just gate) (roleCtx @'Verifier ask' Nothing spend ev)
+        msgsFor = \case
+          Nothing -> prompt "check"
+          Just (p, e) -> prompt "check" ++ [("assistant", p), ("user", static e)]
+        readReply s = pure (if saidText s == "good" then Right (saidText s) else Left ("refused: " <> saidText s))
+    r2 <- runRole verifierCtx (askTwice msgsFor static readReply)
+    case r2 of
+      Asked d (Right t) -> (abs (d - 0.70) < 1e-9, t) `shouldBe` (True, "good")
+      _ -> expectationFailure "expected Asked with gated reply"
+
+    -- withAskGate Nothing clears the gate and leaves ask unchanged
+    let clearedCtx = withAskGate Nothing plannerCtx
+    r3 <- runRole clearedCtx (ask (prompt "unwrapped"))
+    fmap (\(s, d) -> (saidText s, d)) r3 `shouldBe` Right ("plain", 0.25)
+
+    readIORef gateLog >>= (`shouldBe` [(Planner, [("user", "hello")]), (Verifier, [("user", "check")]), (Verifier, [("user", "check"), ("assistant", "bad"), ("user", "refused: bad")])])
+    length <$> readIORef calls >>= (`shouldBe` 4)
+    spent >>= (`shouldBe` [("planner", 0.35), ("verifier", 0.35), ("verifier", 0.35), ("planner", 0.25)])
+    events >>= (`shouldBe` [("planner", "gate_checked"), ("verifier", "gate_checked"), ("verifier", "gate_checked")])
+
+  it "runGraphWithGate invokes the gate on Planner and Verifier calls without breaking runGraph" $ do
+    let runWith :: Bool -> IO (GraphReport, [Role], [Role], [(Role, Text, Value)])
+        runWith useGate = withSystemTempDirectory "graph-gate" $ \root -> do
+          BS.writeFile (root </> "F.lean") (TE.encodeUtf8 oneRoot)
+          gatedRoles <- newIORef ([] :: [Role])
+          askedRoles <- newIORef ([] :: [Role])
+          roleEvs <- newIORef ([] :: [(Role, Text, Value)])
+          let gate :: AskGate
+              gate role msgs rawAsk spend' ev' = do
+                atomicModifyIORef' gatedRoles (\xs -> (xs ++ [role], ()))
+                res <- rawAsk msgs
+                case res of
+                  Right (_, d) -> spend' d >> ev' "atc_gate_test" (object ["role" .= roleName role])
+                  Left _ -> pure ()
+                pure res
+              ask' role _ = do
+                atomicModifyIORef' askedRoles (\xs -> (xs ++ [role], ()))
+                pure $ case role of
+                  Planner -> Right (plan [("l1", "P")] "theorem r1 : A" "exact use l1", 0.1)
+                  Verifier -> Right (accept, 0.05)
+                  _ -> Left (AskFailed "unexpected role")
+              workerOut sp =
+                let proof = if asGoal sp == "r1" then "BAD" else "exact done"
+                 in plainResult (Just (withProof (asGoal sp) proof (asStart sp))) Nothing ""
+              script run = emptyScript
+                { scDefault = Just . Scripted $ \job -> case jKind job of
+                    KWorker sp _ -> pure (Right (OutWorker (workerOut sp)))
+                    _ -> Right <$> run job
+                }
+              onRoleEv r k v = atomicModifyIORef' roleEvs (\xs -> (xs ++ [(r, k, v)], ()))
+          (inner, _) <- simOrchestrator attemptKey emptyScript
+          let senv = SearchEnv inner keyLean (AxiomPolicy standardAxioms False) root "F.lean" (\_ -> pure ()) Nothing Nothing
+              genv = GraphEnv senv (\run -> simFor (script run) run) ask' (\_ -> pure ()) (\_ _ -> pure ()) onRoleEv
+          res <-
+            if useGate
+              then runGraphWithGate (Just gate) defaultGraphConfig genv oneRoot
+              else runGraph defaultGraphConfig genv oneRoot
+          rep <- either (fail . T.unpack) pure res
+          (rep,,,) <$> readIORef gatedRoles <*> readIORef askedRoles <*> readIORef roleEvs
+
+    (repOff, gatedOff, askedOff, evsOff) <- runWith False
+    grClosedRoots repOff `shouldBe` 1
+    gatedOff `shouldBe` []
+    askedOff `shouldBe` [Planner, Verifier]
+    [k | (_, k, _) <- evsOff, k == "atc_gate_test"] `shouldBe` []
+
+    (repOn, gatedOn, askedOn, evsOn) <- runWith True
+    grClosedRoots repOn `shouldBe` 1
+    gatedOn `shouldBe` [Planner, Verifier]
+    askedOn `shouldBe` [Planner, Verifier]
+    [(r, k) | (r, k, _) <- evsOn, k == "atc_gate_test"] `shouldBe` [(Planner, "atc_gate_test"), (Verifier, "atc_gate_test")]
+
+  it "mineRunWithGate invokes the gate on Judge calls without breaking mineRun" $ do
+    let runMineWith :: Bool -> IO (MineReport, [Role], [Text])
+        runMineWith useGate = withSystemTempDirectory "mine-gate" $ \tmp -> do
+          let home = tmp </> "home"
+              root = tmp </> "proj"
+          createDirectoryIfMissing True home
+          createDirectoryIfMissing True root
+          ts <- either (fail . T.unpack) pure =<< loadTemplates home
+          gatedRoles <- newIORef ([] :: [Role])
+          let gate :: AskGate
+              gate role msgs rawAsk spend' ev' = do
+                atomicModifyIORef' gatedRoles (\xs -> (xs ++ [role], ()))
+                res <- rawAsk msgs
+                case res of
+                  Right (_, d) -> spend' d >> ev' "atc_gate_test" (object ["role" .= roleName role])
+                  Left _ -> pure ()
+                pure res
+              judgeVerdict = "{\"mistake\": \"it guessed\", \"lesson\": \"Check the type of `Nat.add_comm` before using it.\", \"confidence\": 0.9, \"tell_yourself\": \"Look up the lemma first. Then use it.\"}"
+              askJudge _ _ = pure (Right (judgeVerdict, 0.01))
+          RL.withRunlog (RL.runlogPath home) $ \rl -> do
+            let env = MineEnv
+                  { meRunlog = rl, meNow = 100, meFisherHome = home, meRoot = root, meProjectKey = RL.projectKeyOf root
+                  , meJudge = Just askJudge, meRunCap = 0.25, meDayCap = 2.0, meCallCap = 20, meJudgeTimeout = 90, meJudgeBudget = 300
+                  , meLimits = defaultLimits, meTemplates = ts, meWarn = const (pure ()) }
+                mkRun rid kind parent t = RL.NewRun
+                  { RL.nrId = rid, RL.nrKind = kind, RL.nrParent = parent, RL.nrProject = Just root, RL.nrProver = Just "lean"
+                  , RL.nrBackend = Nothing, RL.nrModel = Nothing, RL.nrTier = Nothing, RL.nrWorkflow = Nothing, RL.nrArgv = [], RL.nrStartedAt = t
+                  , RL.nrRawDir = Nothing, RL.nrCapture = RL.Full }
+            RL.startRun rl (mkRun "s1" RL.SearchRun Nothing 10)
+            RL.startRun rl (mkRun "s1-1" RL.SearchAttempt (Just "s1") 11)
+            RL.event rl "s1-1" 0 "attempt" (object ["goal" .= ("g" :: Text), "shape" .= ("arith" :: Text), "backend" .= ("fisher" :: Text)])
+            RL.event rl "s1-1" 1 "message" (object ["role" .= ("assistant" :: Text), "text" .= ("trying omega" :: Text)])
+            RL.endRun rl "s1-1" (RL.RunEnd 20 Nothing "failed" Nothing Nothing Nothing Nothing)
+            RL.event rl "s1" 5 "finished" (object ["attempt" .= (1 :: Int), "goal" .= ("g" :: Text), "outcome" .= ("exit 1" :: Text)])
+            rep <-
+              if useGate
+                then mineRunWithGate (Just gate) env "s1" False
+                else mineRun env "s1" False
+            evs <- RL.runEvents rl "s1"
+            (rep,,[k | (_, _, k, _) <- evs, k == "atc_gate_test"]) <$> readIORef gatedRoles
+
+    (repOff, gatedOff, evsOff) <- runMineWith False
+    mrJudged repOff `shouldBe` 1
+    gatedOff `shouldBe` []
+    evsOff `shouldBe` []
+
+    (repOn, gatedOn, evsOn) <- runMineWith True
+    mrJudged repOn `shouldBe` 1
+    gatedOn `shouldBe` [Judge]
+    evsOn `shouldBe` ["atc_gate_test"]

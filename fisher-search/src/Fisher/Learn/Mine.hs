@@ -73,6 +73,7 @@ module Fisher.Learn.Mine
   , MineReport (..)
   , mineReportJson
   , mineRun
+  , mineRunWithGate
   , mineRunWithin
   , mineSince
   , attemptViews
@@ -112,7 +113,7 @@ import Fisher.Lessons.File (Template (..), renderTemplate)
 import Fisher.Lessons.Prompt (PromptLessons (..), promptLessons)
 import Fisher.Redact (redactSensitiveText)
 import Fisher.Role (Role (..), candidate, candidateText, partText, saidText, template)
-import Fisher.Role.Agent (roleCtx, runRole)
+import Fisher.Role.Agent (AskGate, roleCtx, runRole, withAskGate)
 import Fisher.Runlog
 import Fisher.Search.GraphJobs (Ask, Asked (..))
 
@@ -212,13 +213,21 @@ locked wait env act =
 -- | Mine a search or launch run (its id); @again@ re-runs the rules on
 -- attempts already mined.
 mineRun :: MineEnv -> Text -> Bool -> IO MineReport
-mineRun = mineRunWithin 30
+mineRun = mineRunWithGate Nothing
+
+-- | 'mineRun' with an optional 'AskGate' middleware applied to 'Judge'
+-- model calls.
+mineRunWithGate :: Maybe AskGate -> MineEnv -> Text -> Bool -> IO MineReport
+mineRunWithGate mGate = mineRunWithin' mGate 30
 
 -- | 'mineRun' waiting for the lock up to some seconds.
 mineRunWithin :: Double -> MineEnv -> Text -> Bool -> IO MineReport
-mineRunWithin wait env rid again = locked wait env $ do
+mineRunWithin = mineRunWithin' Nothing
+
+mineRunWithin' :: Maybe AskGate -> Double -> MineEnv -> Text -> Bool -> IO MineReport
+mineRunWithin' mGate wait env rid again = locked wait env $ do
   p <- newPass
-  r <- mineOne env p rid again
+  r <- mineOne mGate env p rid again
   r <$ warnRefused env p
 
 -- | Mine every search and launch run of the env's project started at or
@@ -228,7 +237,7 @@ mineSince env since again = locked 30 env $ do
   let rl = meRunlog env
   runs <- concat <$> forM [SearchRun, LaunchRun] (\k -> listRuns rl since (Just (meProjectKey env)) (Just k) 0)
   p <- newPass
-  r <- mconcat <$> mapM (\x -> mineOne env p (rrId x) again) (sortOn (\x -> (rrStartedAt x, rrId x)) runs)
+  r <- mconcat <$> mapM (\x -> mineOne Nothing env p (rrId x) again) (sortOn (\x -> (rrStartedAt x, rrId x)) runs)
   r <$ warnRefused env p
 
 -- One warning for the pass: how many lesson texts the sanitiser refused.
@@ -273,8 +282,8 @@ data Judging = Judging
 -- the keys of every mistake event it now carries.
 data Mined = Mined { miRules :: Int, miJudged :: Int, miUnjudged :: Int, miKeys :: [Text] }
 
-mineOne :: MineEnv -> Pass -> Text -> Bool -> IO MineReport
-mineOne env pass rid again = do
+mineOne :: Maybe AskGate -> MineEnv -> Pass -> Text -> Bool -> IO MineReport
+mineOne mGate env pass rid again = do
   let rl = meRunlog env
       lim = meLimits env
       pk = meProjectKey env
@@ -284,7 +293,7 @@ mineOne env pass rid again = do
       attempts <- attemptsOf rl rid
       st <- (\spent calls -> Judging spent calls (pBroke pass) (pStarted pass) (pNoTemplate pass) (pRefused pass)) <$> newIORef 0 <*> newIORef 0
       mined <- forM attempts $ \(aid, judgeOffset, av, prior) ->
-        guarded env aid (Mined 0 0 0 []) (mineAttempt env st rid aid judgeOffset av prior again)
+        guarded env aid (Mined 0 0 0 []) (mineAttempt mGate env st rid aid judgeOffset av prior again)
       unless (null attempts) . guarded env "noting the run in force" () $ do
         shown <- shownIds rl rid
         let hits = Map.fromListWith (+) [(k, 1) | m <- mined, k <- miKeys m]
@@ -325,8 +334,8 @@ shownIds rl rid = do
     d : _ | Just (Array xs) <- field "ids" d -> [i | Number n <- toList xs, Just i <- [toBoundedInteger n]]
     _ -> []
 
-mineAttempt :: MineEnv -> Judging -> Text -> Text -> Double -> AttemptView -> [Value] -> Bool -> IO Mined
-mineAttempt env st rid aid judgeOffset av prior again
+mineAttempt :: Maybe AskGate -> MineEnv -> Judging -> Text -> Text -> Double -> AttemptView -> [Value] -> Bool -> IO Mined
+mineAttempt mGate env st rid aid judgeOffset av prior again
   | not again && not (null prior) = do
       -- the evidence of the events already written (once per run: a run
       -- already counted changes nothing)
@@ -347,7 +356,7 @@ mineAttempt env st rid aid judgeOffset av prior again
       if not residue
         then pure (Mined (length fresh) 0 0 (nub (priorKeys <> newKeys)))
         else do
-          j <- judgeOne env st rid aid judgeOffset av
+          j <- judgeOne mGate env st rid aid judgeOffset av
           pure $ case j of
             Nothing -> Mined (length fresh) 0 1 (nub (priorKeys <> newKeys))
             Just ks -> Mined (length fresh) 1 0 (nub (priorKeys <> newKeys <> ks))
@@ -405,8 +414,8 @@ ruleEvidence env st rid aid kind name new key = case find ((== kind) . tKind) (m
 -- the pass's time budget: the keys of the mistake events it wrote (none
 -- for a reply that could not be read), or Nothing when the attempt was not
 -- judged.
-judgeOne :: MineEnv -> Judging -> Text -> Text -> Double -> AttemptView -> IO (Maybe [Text])
-judgeOne env st rid aid judgeOffset av = case meJudge env of
+judgeOne :: Maybe AskGate -> MineEnv -> Judging -> Text -> Text -> Double -> AttemptView -> IO (Maybe [Text])
+judgeOne mGate env st rid aid judgeOffset av = case meJudge env of
   Nothing -> pure Nothing
   Just ask -> do
     broke <- readIORef (jBroke st)
@@ -437,7 +446,7 @@ judgeOne env st rid aid judgeOffset av = case meJudge env of
                     Left e
                       | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
                       | otherwise -> meWarn env ("role_turn log: " <> T.take 300 (T.pack (displayException e)))
-                ctx = roleCtx @'Judge ask Nothing (\_ _ -> pure ()) roleEv
+                ctx = withAskGate mGate (roleCtx @'Judge ask Nothing (\_ _ -> pure ()) roleEv)
             timeout (round (limit * 1000000)) (runRole ctx (judgeAttempt av)) >>= \case
               Nothing -> do
                 charge judgeCostEstimate

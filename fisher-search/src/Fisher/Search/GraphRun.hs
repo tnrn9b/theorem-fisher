@@ -46,6 +46,7 @@ module Fisher.Search.GraphRun
   , Out (..)
   , plannerModel
   , runGraph
+  , runGraphWithGate
   , failureNote
   , Piece (..)
   , notePieces
@@ -68,7 +69,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 
 import Fisher.Role (PromptPart, Promptable, Said, oneLinePart, partText, saidText, source, static, toPrompt, tool, worker)
-import Fisher.Role.Agent (RoleCtx, oneLineOf, roleCtx, runRole)
+import Fisher.Role.Agent (AskGate, RoleCtx, oneLineOf, roleCtx, runRole, withAskGate)
 import Fisher.Search.Auto (AutoConfig (..), AutoFail (..), autoGoal)
 import Fisher.Search.Check (Verdict (..))
 import Fisher.Search.Child (ChildStats (..))
@@ -338,8 +339,11 @@ data RoleCtxs = RoleCtxs
   }
 
 -- | The role contexts over the run's 'geAsk', checker and 'geRoleEvent'.
-roleCtxs :: GraphEnv -> Checker -> RoleCtxs
-roleCtxs env ck = RoleCtxs (roleCtx (geAsk env) (Just ck) noSpend (geRoleEvent env)) (roleCtx (geAsk env) (Just ck) noSpend (geRoleEvent env))
+roleCtxs :: Maybe AskGate -> GraphEnv -> Checker -> RoleCtxs
+roleCtxs mGate env ck =
+  RoleCtxs
+    (withAskGate mGate (roleCtx (geAsk env) (Just ck) noSpend (geRoleEvent env)))
+    (withAskGate mGate (roleCtx (geAsk env) (Just ck) noSpend (geRoleEvent env)))
   where
     noSpend _ _ = pure ()
 
@@ -355,7 +359,12 @@ runGraphJob rc orch job = case jKind job of
 
 -- | Search the open goals of @base0@ as a lemma graph.
 runGraph :: GraphConfig -> GraphEnv -> Text -> IO (Either Text GraphReport)
-runGraph cfg env base0 = do
+runGraph = runGraphWithGate Nothing
+
+-- | Search the open goals of @base0@ as a lemma graph, with an optional
+-- 'AskGate' middleware applied to 'Planner' and 'Verifier' model calls.
+runGraphWithGate :: Maybe AskGate -> GraphConfig -> GraphEnv -> Text -> IO (Either Text GraphReport)
+runGraphWithGate mGate cfg env base0 = do
   let se = geSearch env
       order = map dName (openGoals base0)
   types0 <- goalTypes (seLean se) (seRoot se) (seRel se) base0 order
@@ -364,7 +373,7 @@ runGraph cfg env base0 = do
     Right types -> do
       lock <- newMVar ()
       let ck = Checker (seLean se) (sePolicy se) (seRoot se) (seRel se) lock
-          roles = roleCtxs env ck
+          roles = roleCtxs mGate env ck
       orch <- geOrch env (runGraphJob roles (seOrch se))
       t0 <- oNow orch
       let g0 = foldl' (\g n -> snd (addRoot n (typeKey n (Map.findWithDefault "" n types)) g)) emptyGraph order

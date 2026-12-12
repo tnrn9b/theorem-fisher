@@ -9,6 +9,7 @@
 module Fisher.Role.Agent
   ( AgentM
   , RoleCtx (..)
+  , AskGate
   , ask
   , askTwice
   , check
@@ -19,6 +20,7 @@ module Fisher.Role.Agent
   , oneLineOf
   , runRole
   , roleCtx
+  , withAskGate
   , CanCheck
   ) where
 
@@ -34,6 +36,19 @@ import Fisher.Search.Ask (Ask, AskError (..), Asked (..), Checker (..), locked)
 import Fisher.Search.Check (Probe, probe)
 import Fisher.Search.Split (Message)
 
+-- | Middleware hook around a single model call in 'ask': given the role,
+-- the serialized messages, the underlying raw @ask@ call, the role's spend
+-- writer, and the role's event writer, returns the admitted reply and total
+-- dollars spent across all underlying calls it performed (the gate owns
+-- calling the spend writer for each raw call it executes).
+type AskGate =
+  Role
+  -> [Message]
+  -> ([Message] -> IO (Either AskError (Text, Double)))
+  -> (Double -> IO ())
+  -> (Text -> Value -> IO ())
+  -> IO (Either AskError (Text, Double))
+
 -- | What a job in role @r@ may do: call the model as @r@, check a sketch
 -- (when @r@ may), charge its dollars to @r@ and log an event tagged @r@.
 data RoleCtx (r :: Role) = RoleCtx
@@ -45,6 +60,10 @@ data RoleCtx (r :: Role) = RoleCtx
   -- ^ adds to this role's dollars in the run's cost record
   , rcEvent :: Text -> Value -> IO ()
   -- ^ a run-log event, tagged with the role
+  , rcRole :: Role
+  -- ^ the runtime 'Role' value corresponding to @r@
+  , rcAskGate :: Maybe AskGate
+  -- ^ optional middleware gate around 'ask'
   }
 
 -- | A job in role @r@. Only 'Functor', 'Applicative' and 'Monad', written
@@ -90,20 +109,30 @@ instance CanCheck 'Helper
 -- role that does not check, the judge's always) and the run's spend and
 -- event writers, each given this role.
 roleCtx :: forall r. KnownRole r => Ask -> Maybe Checker -> (Role -> Double -> IO ()) -> (Role -> Text -> Value -> IO ()) -> RoleCtx r
-roleCtx ask' ck spend ev = RoleCtx (ask' role) ck (spend role) (ev role)
+roleCtx ask' ck spend ev = RoleCtx (ask' role) ck (spend role) (ev role) role Nothing
   where
     role = roleVal (Proxy @r)
+
+-- | Attach (or clear) an 'AskGate' middleware hook on a 'RoleCtx'.
+withAskGate :: Maybe AskGate -> RoleCtx r -> RoleCtx r
+withAskGate g ctx = ctx { rcAskGate = g }
 
 -- | One model call as @r@: the prompt becomes text at the hand-off to the
 -- model, the reply is what @r@ said, and its dollars are charged to @r@.
 ask :: Prompt -> AgentM r (Either AskError (Said r, Double))
 ask prompt = withCtx $ \c -> do
-  r <- rcAsk c [(who, partText p) | (who, p) <- prompt]
-  case r of
-    Left e -> pure (Left e)
-    Right (t, d) -> do
-      rcSpend c d
-      pure (Right (said' t, d))
+  let msgs = [(who, partText p) | (who, p) <- prompt]
+  case rcAskGate c of
+    Nothing -> do
+      r <- rcAsk c msgs
+      case r of
+        Left e -> pure (Left e)
+        Right (t, d) -> do
+          rcSpend c d
+          pure (Right (said' t, d))
+    Just gate -> do
+      r <- gate (rcRole c) msgs (rcAsk c) (rcSpend c) (rcEvent c)
+      pure (fmap (\(t, d) -> (said' t, d)) r)
 
 -- | Two calls at most: a failed call, or a reply the reader refuses, gets
 -- one more. An asynchronous exception in a call or in the reader is
