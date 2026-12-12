@@ -700,10 +700,14 @@ hasNetSorryWrite goal tcs = any stateHasSorry (Map.elems finalStates)
                 Snippets chs -> Snippets (chs <> [T.unlines (addedCodeStrings a)])
        in Map.insert p next acc
     applyPairs (FullFile cur) pairs =
-      FullFile (foldl' (\txt (oldS, newS) -> T.replace oldS newS txt) cur pairs)
+      FullFile (foldl' applyOneFull cur pairs)
     applyPairs (Snippets chs) pairs =
       Snippets (foldl' applyOneSnippet chs pairs)
+    applyOneFull txt (oldS, newS)
+      | T.null oldS = if T.null txt then newS else txt <> "\n" <> newS
+      | otherwise = T.replace oldS newS txt
     applyOneSnippet chs (oldS, newS)
+      | T.null oldS = chs <> [newS]
       | any (T.isInfixOf oldS) chs = map (T.replace oldS newS) chs
       | otherwise = chs <> [newS]
     stateHasSorry = \case

@@ -769,5 +769,40 @@ spec = do
               }
       evalContractPreds (defaultContract Verifier) backtickedVerifier `shouldContain` [OblGroundedInTrace]
 
+    it "handles empty old_string/old_str in Edit/MultiEdit without crashing T.replace" $ do
+      let emptyOldSnippetClean =
+            (mkTurn Helper)
+              { tiGoal = "r1"
+              , tiOutput = "Created file."
+              , tiToolCalls =
+                  [ tc 1 "Edit" (object ["file_path" .= ("New.lean" :: Text), "old_string" .= ("" :: Text), "new_string" .= ("theorem r1 : True := by trivial" :: Text)]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("New.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+      evalContractPreds (defaultContract Helper) emptyOldSnippetClean `shouldBe` []
+
+      let emptyOldFullAndMultiEdit =
+            (mkTurn Helper)
+              { tiGoal = "r1"
+              , tiOutput = "Appended helper and checked."
+              , tiToolCalls =
+                  [ tc 1 "write_file" (object ["path" .= ("A.lean" :: Text), "content" .= ("theorem r1 : True := by trivial" :: Text)]) (String "ok")
+                  , tc 3 "MultiEdit" (object ["file_path" .= ("A.lean" :: Text), "edits" .= [object ["old_str" .= ("" :: Text), "new_str" .= ("lemma aux : True := by trivial" :: Text)]]]) (String "ok")
+                  , tc 5 "lean_diagnostic_messages" (object ["file_path" .= ("A.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+      evalContractPreds (defaultContract Helper) emptyOldFullAndMultiEdit `shouldBe` []
+
+      let emptyOldWithSorry =
+            (mkTurn Helper)
+              { tiGoal = "r1"
+              , tiOutput = "Added sorry stub."
+              , tiToolCalls =
+                  [ tc 1 "Edit" (object ["file_path" .= ("New.lean" :: Text), "old_string" .= ("" :: Text), "new_string" .= ("theorem r1 : True := by sorry" :: Text)]) (String "ok")
+                  , tc 3 "lean_diagnostic_messages" (object ["file_path" .= ("New.lean" :: Text)]) (String "{\"items\":[]}")
+                  ]
+              }
+      evalContractPreds (defaultContract Helper) emptyOldWithSorry `shouldContain` [PrhForbiddenAxiomOrSorry]
+
 zipWithM_ :: Monad m => [a] -> [b] -> (a -> b -> m ()) -> m ()
 zipWithM_ xs ys f = sequence_ (zipWith f xs ys)
