@@ -6,6 +6,7 @@ module Fisher.Agent.WebSpec (spec) where
 import Control.Monad (forM_)
 import Data.IORef
 import Data.List (sort)
+import Data.Maybe (isNothing)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import Test.Hspec
@@ -103,3 +104,156 @@ spec = do
         let e = field n (field "entries" doc)
         (n, tdSchema td, tdToolset td, tdEmoji td) `shouldBe` (n, field "schema" e, txt "toolset" e, txt "emoji" e)
         PList (map PStr (tdRequiresEnv td)) `shouldBe` field "requires_env" e
+  describe "webFetch" $
+    it "webFetch caches successful prompt-guided extractions for 900s, re-fetches after TTL expiry, prefers .md/llms.txt candidates, falls back to cleaned raw text on AuxNoProvider/AuxFailed, never caches HTTP errors, and registers without FIRECRAWL_API_KEY" $ do
+      -- Constants
+      webFetchTtlSeconds `shouldBe` 900.0
+      webFetchDefaultMaxChars `shouldBe` 12000
+
+      -- preferDocUrl candidates
+      preferDocUrl "https://docs.example.com/guide"
+        `shouldBe` ["https://docs.example.com/guide.md", "https://docs.example.com/guide"]
+      preferDocUrl "https://docs.example.com"
+        `shouldBe` ["https://docs.example.com/llms.txt", "https://docs.example.com"]
+      preferDocUrl "https://docs.example.com/"
+        `shouldBe` ["https://docs.example.com/llms.txt", "https://docs.example.com/"]
+      preferDocUrl "https://docs.example.com/guide.md"
+        `shouldBe` ["https://docs.example.com/guide.md"]
+      preferDocUrl "https://docs.example.com/llms.txt"
+        `shouldBe` ["https://docs.example.com/llms.txt"]
+      preferDocUrl "https://docs.example.com/guide?tab=1"
+        `shouldBe` ["https://docs.example.com/guide?tab=1"]
+
+      -- Setup mock clock, transport, and aux LLM
+      clockRef <- newIORef (1000.0 :: Double)
+      reqUrlsRef <- newIORef ([] :: [T.Text])
+      auxCountRef <- newIORef (0 :: Int)
+      auxModeRef <- newIORef ("ok" :: T.Text)
+      errAttemptRef <- newIORef (0 :: Int)
+
+      let respond hr = do
+            let u = hrUrl hr
+            modifyIORef reqUrlsRef (<> [u])
+            case u of
+              "https://docs.example.com/guide.md" ->
+                pure (Right (HttpResp 200 [("Content-Type", "text/markdown")] "# Guide\nRaw markdown doc body"))
+              "https://html.example.com/page.md" ->
+                pure (Right (HttpResp 404 [] "not found"))
+              "https://html.example.com/page" ->
+                pure
+                  ( Right
+                      ( HttpResp
+                          200
+                          [("Content-Type", "text/html")]
+                          ( TE.encodeUtf8
+                              ( "<html><head><style>body{color:red}</style><script>evil()</script></head><body>"
+                                  <> "<h1>Title</h1><p>Clean &amp; useful paragraph with image data:image/png;base64,AAAA1234== "
+                                  <> T.replicate 20 "extra text "
+                                  <> "</p></body></html>"
+                              )
+                          )
+                      )
+                  )
+              "https://err.example.com/flaky.md" ->
+                pure (Right (HttpResp 500 [] "server error"))
+              "https://err.example.com/flaky" -> do
+                k <- atomicModifyIORef' errAttemptRef (\n -> (n + 1, n + 1))
+                if k == 1
+                  then pure (Right (HttpResp 500 [] "temporary failure"))
+                  else pure (Right (HttpResp 200 [] "Recovered content after transient 500"))
+              _ -> pure (Left ConnectionError)
+          tr = Transport (\hr _ -> respond hr) (\_ _ _ -> pure (Left ConnectionError))
+          aux _ = do
+            k <- atomicModifyIORef' auxCountRef (\n -> (n + 1, n + 1))
+            mode <- readIORef auxModeRef
+            pure $ case mode of
+              "ok" -> Right (PDict [("choices", PList [PDict [("message", PDict [("content", PStr ("Extracted v" <> T.pack (show k)))])]])])
+              "none" -> Left (AuxNoProvider "no provider")
+              _ -> Left (AuxFailed "aux timeout")
+          parseJson t = case loads (TE.encodeUtf8 t) of
+            Right v -> pure v
+            Left err -> expectationFailure ("invalid JSON: " <> err <> " in " <> T.unpack t) >> pure PNull
+
+      env <- newWebEnv tr (\_ -> pure Nothing) (\_ -> pure ()) aux (pure False)
+      setWebClock env (readIORef clockRef)
+
+      -- Empty url/prompt validation
+      badUrl <- parseJson =<< webFetch env "   " "summarize" Nothing
+      has "error" badUrl `shouldBe` True
+      badPrompt <- parseJson =<< webFetch env "https://docs.example.com/guide" "" Nothing
+      has "error" badPrompt `shouldBe` True
+
+      -- 1. Cache miss at t=1000: prefers .md, calls aux, returns cached=false, extracted=true
+      r1 <- parseJson =<< webFetch env "https://docs.example.com/guide" "summarize" Nothing
+      get "cached" r1 `shouldBe` Just (PBool False)
+      get "extracted" r1 `shouldBe` Just (PBool True)
+      get "truncated" r1 `shouldBe` Just (PBool False)
+      get "content" r1 `shouldBe` Just (PStr "Extracted v1")
+      readIORef reqUrlsRef `shouldReturn` ["https://docs.example.com/guide.md"]
+      readIORef auxCountRef `shouldReturn` 1
+
+      -- 2. Cache hit at t=1500 (within 900s TTL): zero HTTP or aux calls!
+      writeIORef clockRef 1500.0
+      r2 <- parseJson =<< webFetch env "https://docs.example.com/guide" "summarize" Nothing
+      get "cached" r2 `shouldBe` Just (PBool True)
+      get "extracted" r2 `shouldBe` Just (PBool True)
+      get "content" r2 `shouldBe` Just (PStr "Extracted v1")
+      readIORef reqUrlsRef `shouldReturn` ["https://docs.example.com/guide.md"]
+      readIORef auxCountRef `shouldReturn` 1
+
+      -- 3. Cache expiry at t=1901 (> 900s TTL): re-fetches!
+      writeIORef clockRef 1901.0
+      r3 <- parseJson =<< webFetch env "https://docs.example.com/guide" "summarize" Nothing
+      get "cached" r3 `shouldBe` Just (PBool False)
+      get "content" r3 `shouldBe` Just (PStr "Extracted v2")
+      readIORef reqUrlsRef `shouldReturn` ["https://docs.example.com/guide.md", "https://docs.example.com/guide.md"]
+      readIORef auxCountRef `shouldReturn` 2
+
+      -- 4. Fallback on .md 404 -> HTML cleaning + AuxNoProvider + maxChars truncation cap
+      writeIORef auxModeRef "none"
+      rNoProv <- parseJson =<< webFetch env "https://html.example.com/page" "extract body" (Just 70)
+      get "extracted" rNoProv `shouldBe` Just (PBool False)
+      get "truncated" rNoProv `shouldBe` Just (PBool True)
+      get "cached" rNoProv `shouldBe` Just (PBool False)
+      case get "content" rNoProv of
+        Just (PStr c) -> do
+          T.length c `shouldSatisfy` (<= 70)
+          T.isInfixOf "evil()" c `shouldBe` False
+          T.isInfixOf "AAAA1234" c `shouldBe` False
+          T.isInfixOf "Title" c `shouldBe` True
+        other -> expectationFailure ("expected content string, got: " <> show other)
+
+      -- 5. Fallback on AuxFailed (different prompt -> cache miss)
+      writeIORef auxModeRef "fail"
+      rAuxFail <- parseJson =<< webFetch env "https://html.example.com/page" "another prompt" (Just 500)
+      get "extracted" rAuxFail `shouldBe` Just (PBool False)
+      get "truncated" rAuxFail `shouldBe` Just (PBool False)
+      case get "content" rAuxFail of
+        Just (PStr c) -> do
+          T.isInfixOf "Clean & useful paragraph" c `shouldBe` True
+          T.isInfixOf "evil()" c `shouldBe` False
+        other -> expectationFailure ("expected content string, got: " <> show other)
+
+      -- 6. HTTP errors are NEVER cached (retry at exact same timestamp succeeds!)
+      writeIORef auxModeRef "none"
+      rErr <- parseJson =<< webFetch env "https://err.example.com/flaky" "check status" Nothing
+      has "error" rErr `shouldBe` True
+      rRecov <- parseJson =<< webFetch env "https://err.example.com/flaky" "check status" Nothing
+      has "error" rRecov `shouldBe` False
+      get "cached" rRecov `shouldBe` Just (PBool False)
+      get "content" rRecov `shouldBe` Just (PStr "Recovered content after transient 500")
+
+      -- 7. Registration without FIRECRAWL_API_KEY in own "web_fetch" toolset, without mutating "web"
+      reg <- newRegistry
+      registerWebTools reg env
+      registerWebFetchTool reg env
+      Just td <- lookupTool reg "web_fetch"
+      tdToolset td `shouldBe` "web_fetch"
+      tdRequiresEnv td `shouldBe` []
+      isNothing (tdCheck td) `shouldBe` True
+      (defs, _) <- getToolDefinitions reg (Just ["web_fetch"]) Nothing
+      length defs `shouldBe` 1
+      resolveToolset reg "web" `shouldReturn` ["web_search"]
+      dispOut <- parseJson =<< dispatch reg defaultCtx "web_fetch" (PDict [("url", PStr "https://docs.example.com/guide"), ("prompt", PStr "summarize")])
+      get "cached" dispOut `shouldBe` Just (PBool True)
+      get "content" dispOut `shouldBe` Just (PStr "Extracted v2")

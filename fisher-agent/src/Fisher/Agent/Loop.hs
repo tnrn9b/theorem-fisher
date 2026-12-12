@@ -73,7 +73,8 @@ import System.FilePath ((</>))
 import Fisher.Agent.Aux (AuxEnv, Client (..), ClientKind (..), resolveProviderClient)
 import Fisher.Agent.Compress
 import Fisher.Agent.Context.Clm
-import Fisher.Agent.Context.ClmStore (Item (..), Store (..), archiveRewritten, emptyStore, readStored, readStoredSchema, renderItem, storePromptSection)
+import Fisher.Agent.Context.ClmStore (Item (..), Store (..), archiveRewritten, emptyStore, readStoredGrep, readStoredSchema, renderItem, storePromptSection)
+import Fisher.Agent.Context.SpillStore (SpillConfig (..), SpillStore, defaultSpillConfig, newSpillStore, readSpilled, spillReadStoredSchema, spillToolResult)
 import Fisher.Agent.Context.Budget (mentionsContext, promptSection, samePath)
 import Fisher.Agent.Context.Mirror (Turn (..), headerIds, render)
 import Fisher.Agent.Context.Recall (RecallEnv (..), RecallResult (..), recallSettings, recallTexts)
@@ -153,6 +154,8 @@ data AgentConfig = AgentConfig
   , cfgLogPrefixChars :: Int
   , cfgRepeatBreaker :: Bool
   , cfgLeakedCallGuard :: Bool
+  , cfgSpillStore :: Bool
+  , cfgSpillThreshold :: Int
   }
 
 defaultAgentConfig :: AgentConfig
@@ -164,7 +167,8 @@ defaultAgentConfig =
     , cfgEphemeral = Nothing, cfgPrefill = [], cfgReasoning = Nothing, cfgMaxTokens = Nothing, cfgRouting = noRouting
     , cfgSessionId = Nothing, cfgPlatform = Nothing, cfgPassSessionId = False, cfgSkipContextFiles = False
     , cfgSkipMemory = False, cfgFallback = Nothing, cfgLogPrefix = "", cfgLogPrefixChars = 100
-    , cfgRepeatBreaker = False, cfgLeakedCallGuard = False }
+    , cfgRepeatBreaker = False, cfgLeakedCallGuard = False
+    , cfgSpillStore = False, cfgSpillThreshold = 8000 }
 
 data Callbacks = Callbacks
   { cbThinking :: Maybe (Text -> IO ())
@@ -288,6 +292,8 @@ data Agent = Agent
   -- ^ Fisher only: opt-in source of @(section, body)@ guidance deltas
   , agGuidanceSeen :: IORef (M.Map Text Text)
   -- ^ Fisher only: last emitted normalized body per guidance section
+  , agSpillStore :: Maybe SpillStore
+  -- ^ Fisher only: opt-in strategy-independent call_id spill store
   }
 
 textCallNote :: Text
@@ -469,6 +475,19 @@ storeTools ag =
       pure ("read_stored" : ["recall" | withRecall], if null (sItems s) then [] else readStoredSchema : [recallSchema | withRecall])
     _ -> pure ([], [])
 
+-- | Tool name from an OpenAI function-tool definition.
+toolDefName :: PyVal -> Maybe Text
+toolDefName t = case get "function" t >>= get "name" of
+  Just (PStr n) -> Just n
+  _ -> Nothing
+
+-- | Whether CLM with its own store is currently active.
+clmStoreActive :: Agent -> IO Bool
+clmStoreActive ag =
+  readIORef (agContext ag) >>= \case
+    ClmRunning run -> pure (isJust (crStore run))
+    _ -> pure False
+
 -- | Whether CLM's store holds an item (its tools and prompt section are
 -- offered from then on).
 clmStoreHolds :: Agent -> IO Bool
@@ -478,13 +497,27 @@ clmStoreHolds ag =
     _ -> pure False
 
 -- | The store's schemas are in the offered tools exactly when they are
--- offered.
+-- offered. Deduplicates @read_stored@ and @recall@ by tool name, and strips
+-- @spillReadStoredSchema@ whenever CLM-with-store is active so API requests
+-- never contain two @read_stored@ definitions.
 syncRecallTool :: Agent -> IO ()
 syncRecallTool ag = do
+  clmHasStore <- clmStoreActive ag
   (_, offered) <- storeTools ag
+  let offeredNames = mapMaybe toolDefName offered
+      dropTool t = case toolDefName t of
+        Just "recall" -> True
+        Just "read_stored" -> clmHasStore || "read_stored" `elem` offeredNames
+        _ -> False
   modifyIORef (agSettings ag) $ \s ->
     let ts0 = fromMaybe [] (sTools s)
-        ts = filter (`notElem` [recallSchema, readStoredSchema]) ts0 <> offered
+        base0 = filter (not . dropTool) ts0
+        needSpillSchema =
+          isJust (agSpillStore ag)
+            && not clmHasStore
+            && not (any ((== Just "read_stored") . toolDefName) base0)
+            && not (any ((== Just "read_stored") . toolDefName) offered)
+        ts = base0 <> [spillReadStoredSchema | needSpillSchema] <> offered
      in if ts == ts0 then s else s {sTools = if null ts then Nothing else Just ts}
 
 -- | The tools the model is offered now: the agent's, with the store's when
@@ -630,8 +663,10 @@ newAgent cfg env = do
     Just (p, m) | not q, not (T.null p), not (T.null m) -> out ("🔄 Fallback model: " <> m <> " (" <> p <> ")")
     _ -> pure ()
   let tr = envTools env
-      tools = trDefinitions tr
-      valid = sort [n | t <- tools, Just (PStr n) <- [get "function" t >>= get "name"]]
+      tools0 = trDefinitions tr
+      hasReadStored = any ((== Just "read_stored") . toolDefName) tools0
+      tools = if cfgSpillStore cfg && not hasReadStored then tools0 <> [spillReadStoredSchema] else tools0
+      valid = sort [n | t <- tools, Just n <- [toolDefName t]]
   unless q $ do
     mapM_ out (trPrinted tr)
     if not (null tools)
@@ -703,6 +738,16 @@ newAgent cfg env = do
       if compressionOn
         then "📊 Context limit: " <> commas ctx <> " tokens (compress at " <> int (truncate (pct * 100)) <> "% = " <> commas (cThresholdTokens comp) <> ")"
         else "📊 Context limit: " <> commas ctx <> " tokens (auto-compression disabled)"
+  spillStore <-
+    if cfgSpillStore cfg
+      then
+        Just
+          <$> newSpillStore
+            (defaultSpillConfig home sid)
+              { scWriteDisk = envWriteFiles env
+              , scThresholdChars = cfgSpillThreshold cfg
+              }
+      else pure Nothing
   let settings =
         defaultSettings
           { sMode = mode, sBaseUrl = cfgBaseUrl cfg, sApiKey = key, sModel = cfgModel cfg, sProvider = cfgProvider cfg
@@ -725,6 +770,7 @@ newAgent cfg env = do
     <*> newIORef emptyRepeatBreaker
     <*> newIORef (pure [])
     <*> newIORef M.empty
+    <*> pure spillStore
   where
     readD s = case reads s :: [(Double, String)] of
       [(d, "")] -> Just d
@@ -2461,8 +2507,12 @@ runConversation' ag ri = do
               recallTool rc repl (map renderItem . sItems <$> readIORef ref) (csOnRecall (crSetup run)) args
           | Just ref <- crStore run
           , name == "read_stored" ->
-              readStoredTool (clmLimit (csConfig (crSetup run))) ref args
-        _ -> invokeTool name args taskId
+              readStoredClmOrSpill (clmLimit (csConfig (crSetup run))) ref args
+        _
+          | name == "read_stored"
+          , Just ss <- agSpillStore ag ->
+              readSpilledTool ss args
+          | otherwise -> invokeTool name args taskId
 
     -- recall over the store's rendered items (phase 2's, spec 3.3)
     recallTool :: RlmConfig -> ReplFactory -> IO [Text] -> (Text -> RecallResult -> IO ()) -> PyVal -> IO Text
@@ -2489,13 +2539,42 @@ runConversation' ag ri = do
         pure (rcText r)
       _ -> pure "Error: recall needs a question (a string)."
 
-    -- read_stored(id, from_line, to_line): lines of an item, no model call
+    -- read_stored under CLM-with-store: stored:<call_id> delegates to SpillStore when present
+    readStoredClmOrSpill :: Integer -> IORef Store -> PyVal -> IO Text
+    readStoredClmOrSpill limit ref args =
+      case (get "id" args, agSpillStore ag) of
+        (Just (PStr i), Just ss) | "stored:" `T.isPrefixOf` T.strip i -> readSpilledTool ss args
+        _ -> readStoredTool limit ref args
+
+    -- read_stored(id, from_line, to_line, grep_pattern?): lines of an item, no model call
     readStoredTool :: Integer -> IORef Store -> PyVal -> IO Text
     readStoredTool limit ref args = case (get "id" args, get "from_line" args, get "to_line" args) of
       (Just (PStr i), Just (PInt a), Just (PInt b)) -> do
         store <- readIORef ref
-        pure (readStored limit store i (clampInt a) (clampInt b))
+        let mGrep = case get "grep_pattern" args of
+              Just (PStr p) | not (T.null p) -> Just p
+              _ -> Nothing
+        pure (readStoredGrep limit store i (clampInt a) (clampInt b) mGrep)
       _ -> pure "Error: read_stored needs an id (a string such as \"S3\") and from_line and to_line (integers)."
+
+    -- read_stored for strategy-independent SpillStore (from_line/to_line optional)
+    readSpilledTool :: SpillStore -> PyVal -> IO Text
+    readSpilledTool ss args = case get "id" args of
+      Just (PStr i) | not (T.null (T.strip i)) -> do
+        let mGrep = case get "grep_pattern" args of
+              Just (PStr p) | not (T.null p) -> Just p
+              _ -> Nothing
+            parseOptInt k def = case get k args of
+              Nothing -> Right def
+              Just PNull -> Right def
+              Just (PInt n) -> Right (clampInt n)
+              Just _ -> Left ("Error: read_stored '" <> k <> "' must be an integer.")
+            defaultTo = if isJust mGrep then 0 else 200
+        case (parseOptInt "from_line" 1, parseOptInt "to_line" defaultTo) of
+          (Right fromL, Right toL) -> readSpilled ss i fromL toL mGrep
+          (Left e, _) -> pure e
+          (_, Left e) -> pure e
+      _ -> pure "Error: read_stored needs an id (a string such as \"stored:<call_id>\")."
     -- a line number beyond Int's range reads as its nearest bound
     clampInt :: Integer -> Int
     clampInt = fromInteger . max (toInteger (minBound :: Int)) . min (toInteger (maxBound :: Int))
@@ -2543,6 +2622,14 @@ runConversation' ag ri = do
     progress tc name args =
       forM_ (cbToolProgress (envCallbacks (agEnv ag))) $ \f ->
         void (try @SomeException (f (pyStrOf (tcId tc)) name (buildToolPreviewV name args) args))
+
+    maybeSpill tc name result = case agSpillStore ag of
+      Nothing -> pure result
+      Just ss -> do
+        clmStoreOn <- clmStoreActive ag
+        if clmStoreOn
+          then pure result
+          else fst <$> spillToolResult ss (pyStrOf (tcId tc)) name result
 
     truncateResult r =
       if T.length r > 100000
@@ -2655,7 +2742,8 @@ runConversation' ag ri = do
                         Right x -> x
                         Left e -> "Error executing tool '" <> name <> "': " <> T.pack (displayException e)
               t1 <- now ag
-              let msgs1 = msgs <> [PDict [("role", PStr "tool"), ("content", PStr (truncateResult result)), ("tool_call_id", tcId tc)]]
+              spilled <- maybeSpill tc name result
+              let msgs1 = msgs <> [PDict [("role", PStr "tool"), ("content", PStr (truncateResult spilled)), ("tool_call_id", tcId tc)]]
               unlessQuiet ag $ mapM_ (say ag) (doneLines i (t1 - t0) result)
               intr2 <- isInterrupted ag
               if intr2 && i < total
@@ -2711,7 +2799,8 @@ runConversation' ag ri = do
             if quiet ag
               then say ag ("  " <> cuteToolMessage (envSkin env) nm args dur (Just res))
               else mapM_ (say ag) (doneLines i dur res)
-            pure (PDict [("role", PStr "tool"), ("content", PStr (truncateResult res)), ("tool_call_id", tcId tc)])
+            spilled <- maybeSpill tc nm res
+            pure (PDict [("role", PStr "tool"), ("content", PStr (truncateResult spilled)), ("tool_call_id", tcId tc)])
           injectBudget (msgs <> out) apiCount
 
     -- | After the loop (§4.11).

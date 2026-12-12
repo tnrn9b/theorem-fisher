@@ -25,6 +25,7 @@ import Test.Hspec
 
 import Fisher.Agent.Aux
 import Fisher.Agent.AuxSpec (testSys)
+import Fisher.Agent.Context.Clm (ClmConfig (..), ClmSetup (..), MirrorIO (..), defaultClmConfig)
 import Fisher.Agent.Display (defaultSkin)
 import Fisher.Agent.Hygiene (leakedToolCallNote)
 import Fisher.Agent.Loop
@@ -377,6 +378,140 @@ spec = do
           [ "<guidance_refresh section=\"policy\">\nCheck goals first.\n</guidance_refresh>"
           , "<guidance_refresh section=\"policy\">\nUpdated policy.\n</guidance_refresh>"
           , "<guidance_refresh section=\"task\">\nFocus on lemma 2.\n</guidance_refresh>" ]
+
+    it "cfgSpillStore=True spills oversized tool outputs in default compressor mode, serves read_stored with grep_pattern, performs zero disk writes when envWriteFiles=False, and avoids duplicate read_stored schemas when CLM-with-store is active" $ do
+      -- 1. Defaults & Replay config round-trip (default omits keys, non-default emits them)
+      cfgSpillStore defaultAgentConfig `shouldBe` False
+      cfgSpillThreshold defaultAgentConfig `shouldBe` 8000
+      let defaultPy = configToPy defaultAgentConfig
+      has "spill_store" defaultPy `shouldBe` False
+      has "spill_threshold" defaultPy `shouldBe` False
+      let rtDefault = configFromPy "sk-test" defaultPy
+      cfgSpillStore rtDefault `shouldBe` False
+      cfgSpillThreshold rtDefault `shouldBe` 8000
+      let nonDefCfg = defaultAgentConfig {cfgSpillStore = True, cfgSpillThreshold = 4096}
+          nonDefPy = configToPy nonDefCfg
+      get "spill_store" nonDefPy `shouldBe` Just (PBool True)
+      get "spill_threshold" nonDefPy `shouldBe` Just (PInt 4096)
+      let rtNonDef = configFromPy "sk-test" nonDefPy
+      cfgSpillStore rtNonDef `shouldBe` True
+      cfgSpillThreshold rtNonDef `shouldBe` 4096
+
+      -- 2. Default compressor mode: concurrent + sequential spill, read_stored with grep_pattern, zero disk writes when envWriteFiles=False
+      let bigLines =
+            [ if i == 350
+                then "theorem secret_target : 2 + 2 = 4 := rfl"
+                else "filler line " <> T.pack (show i) <> " with padding content for spill test"
+            | i <- [1 :: Int .. 400]
+            ]
+          bigOutput = T.intercalate "\n" bigLines
+          turn1Batch =
+            chatToolResp
+              [ ("call_big_1", "read_file", "{\"path\":\"Big.lean\"}")
+              , ("call_small_1", "read_file", "{\"path\":\"Small.lean\"}")
+              ]
+          turn2ReadStored =
+            chatToolResp
+              [ ("call_rs_1", "read_stored", "{\"id\":\"stored:call_big_1\",\"grep_pattern\":\"secret_target\"}")
+              ]
+          turn3Final = chatTextResp "Found secret_target."
+          reqToolNames hr =
+            [ n
+            | Just (PList ts) <- [hrBody hr >>= get "tools"]
+            , t <- ts
+            , Just (PStr n) <- [get "function" t >>= get "name"]
+            ]
+      (res1, reqs1, artifactsExisted) <-
+        runSpillCase
+          (\c -> c {cfgSpillStore = True, cfgSpillThreshold = 200})
+          (\_ -> pure ())
+          [turn1Batch, turn2ReadStored, turn3Final]
+          (\_ args -> pure $ if get "path" args == Just (PStr "Big.lean") then bigOutput else "short ok")
+      case res1 of
+        RunDone r -> get "final_response" r `shouldBe` Just (PStr "Found secret_target.")
+        other -> expectationFailure ("expected RunDone, got: " <> show other)
+      artifactsExisted `shouldBe` False
+      length reqs1 `shouldBe` 3
+      -- read_stored offered exactly once in request tools
+      length (filter (== "read_stored") (reqToolNames (reqs1 !! 0))) `shouldBe` 1
+      -- Request 2 sees spilled handle for call_big_1 (without line 350) and raw output for call_small_1
+      let req2Msgs = reqMessages (reqs1 !! 1)
+          bigMsg = [c | m <- req2Msgs, get "tool_call_id" m == Just (PStr "call_big_1"), Just (PStr c) <- [get "content" m]]
+          smallMsg = [c | m <- req2Msgs, get "tool_call_id" m == Just (PStr "call_small_1"), Just (PStr c) <- [get "content" m]]
+      case bigMsg of
+        [txtBig] -> do
+          T.isInfixOf "[stored:stored:call_big_1" txtBig `shouldBe` True
+          T.isInfixOf "secret_target" txtBig `shouldBe` False
+        other -> expectationFailure ("expected 1 big tool message, got: " <> show other)
+      smallMsg `shouldBe` ["short ok"]
+      -- Request 3 sees grep match at line 350 from read_stored
+      let req3Msgs = reqMessages (reqs1 !! 2)
+          rsMsg = [c | m <- req3Msgs, get "tool_call_id" m == Just (PStr "call_rs_1"), Just (PStr c) <- [get "content" m]]
+      case rsMsg of
+        [txtRs] -> T.isInfixOf "L350: theorem secret_target : 2 + 2 = 4 := rfl" txtRs `shouldBe` True
+        other -> expectationFailure ("expected 1 read_stored tool message, got: " <> show other)
+
+      -- 3. CLM-with-store + cfgSpillStore=True: no spillReadStoredSchema before first CLM store item,
+      --    and exactly ONE read_stored schema after CLM spills S1, plus grep_pattern support on S1.
+      mirrorRef <- newIORef (Nothing :: Maybe BS.ByteString)
+      let clmBigLines =
+            [ if i == 120
+                then "lemma clm_needle : True := trivial"
+                else "clm line " <> T.pack (show i) <> " " <> T.replicate 60 "x"
+            | i <- [1 :: Int .. 200]
+            ]
+          clmBigOut = T.intercalate "\n" clmBigLines
+          clmTurn1 = chatToolResp [("clm_c1", "read_file", "{\"path\":\"Huge.lean\"}")]
+          clmTurn2 = chatToolResp [("clm_c2", "read_stored", "{\"id\":\"S1\",\"from_line\":1,\"to_line\":300,\"grep_pattern\":\"clm_needle\"}")]
+          clmTurn3 = chatTextResp "CLM grep done."
+          setupClmWithStore ag = do
+            let clmCfg = defaultClmConfig {ccBudget = 4000, ccReserve = 400, ccStore = True, ccSpill = 0.2}
+                io = MirrorIO "/tmp/context.txt" (writeIORef mirrorRef . Just . TE.encodeUtf8) (readIORef mirrorRef) (\_ -> pure ())
+                setup =
+                  ClmSetup
+                    { csConfig = clmCfg
+                    , csIO = io
+                    , csObserve = \_ -> pure ()
+                    , csSessionId = "clm-spill-test"
+                    , csLoad = pure Nothing
+                    , csSave = \_ -> pure ()
+                    , csStoreLoad = pure Nothing
+                    , csStoreSave = \_ -> pure ()
+                    , csOnSpill = \_ -> pure ()
+                    , csOnArchive = \_ _ -> pure ()
+                    , csRecall = Nothing
+                    , csOnRecall = \_ _ -> pure ()
+                    }
+            setContextStrategy ag (UseClm setup)
+      (resClm, reqsClm, clmArtifactsExisted) <-
+        runSpillCase
+          (\c -> c {cfgSpillStore = True, cfgSpillThreshold = 200})
+          setupClmWithStore
+          [clmTurn1, clmTurn2, clmTurn3]
+          (\_ _ -> pure clmBigOut)
+      case resClm of
+        RunDone r -> get "final_response" r `shouldBe` Just (PStr "CLM grep done.")
+        other -> expectationFailure ("expected CLM RunDone, got: " <> show other)
+      clmArtifactsExisted `shouldBe` False
+      length reqsClm `shouldBe` 3
+      -- Before any CLM item is stored: 0 read_stored tools (lazy CLM offer preserved, spillReadStoredSchema stripped!)
+      length (filter (== "read_stored") (reqToolNames (reqsClm !! 0))) `shouldBe` 0
+      -- After CLM spills S1: EXACTLY 1 read_stored tool (never duplicated!)
+      length (filter (== "read_stored") (reqToolNames (reqsClm !! 1))) `shouldBe` 1
+      -- Tool result was spilled by CLM (S1), not SpillStore
+      let clmReq2Msgs = reqMessages (reqsClm !! 1)
+          clmC1Msg = [c | m <- clmReq2Msgs, get "tool_call_id" m == Just (PStr "clm_c1"), Just (PStr c) <- [get "content" m]]
+      case clmC1Msg of
+        [txtC1] -> do
+          T.isInfixOf "[stored as S1:" txtC1 `shouldBe` True
+          T.isInfixOf "[stored:stored:" txtC1 `shouldBe` False
+        other -> expectationFailure ("expected 1 CLM spilled message, got: " <> show other)
+      -- read_stored with grep_pattern under CLM returns the matching line
+      let clmReq3Msgs = reqMessages (reqsClm !! 2)
+          clmRsMsg = [c | m <- clmReq3Msgs, get "tool_call_id" m == Just (PStr "clm_c2"), Just (PStr c) <- [get "content" m]]
+      case clmRsMsg of
+        [txtClmRs] -> T.isInfixOf "120: lemma clm_needle : True := trivial" txtClmRs `shouldBe` True
+        other -> expectationFailure ("expected 1 CLM read_stored message, got: " <> show other)
   where
     memoryDb _ = do
       (db, mdb) <- memorySessionDB
@@ -754,3 +889,96 @@ runHygieneConversations modCfg setupAgent convBatches toolFn = withSystemTempDir
     rs <- readIORef reqs
     pure (res, inv, evs, rs)
   pure (runs, ag)
+
+runSpillCase ::
+  (AgentConfig -> AgentConfig) ->
+  (Agent -> IO ()) ->
+  [PyVal] ->
+  (Text -> PyVal -> IO Text) ->
+  IO (AgentResult, [HttpReq], Bool)
+runSpillCase modCfg setupAgent responses toolFn = withSystemTempDirectory "fisher-spill-loop" $ \tmp0 -> do
+  tmp <- canonicalizePath tmp0
+  let home = tmp </> "home"
+      fisher = home </> ".fisher"
+      work = tmp </> "work"
+  createDirectoryIfMissing True fisher
+  createDirectoryIfMissing True work
+  uuidN <- newIORef (0 :: Int)
+  reqs <- newIORef []
+  queue <- newIORef responses
+  let sys0 = testSys home [("HOME", T.pack home), ("FISHER_TIMEZONE", "UTC")] (\_ -> pure ())
+      sys = sys0 {sysNow = pure clock0, sysSleep = \_ -> pure (), sysUuidHex = atomicModifyIORef' uuidN (\n -> (n + 1, uuidAt (n + 1)))}
+      rt = Runtime (pure clock0) (\_ -> pure ()) (pure 0)
+      respond hr =
+        if hrMethod hr == "GET"
+          then pure (Right (HttpResp 200 [] "{\"data\":[]}"))
+          else do
+            modifyIORef reqs (<> [hr])
+            q <- readIORef queue
+            case q of
+              [] -> pure (Right (HttpResp 500 [] "{\"error\":{\"message\":\"no canned response\"}}"))
+              (r : rest) -> do
+                writeIORef queue rest
+                pure (Right (HttpResp 200 [] (TE.encodeUtf8 (dumpsAscii r))))
+      tr = Transport (\hr _ -> respond hr) (\_ _ _ -> pure (Left ConnectionError))
+      mkDef nm =
+        PDict
+          [ ("type", PStr "function")
+          , ( "function"
+            , PDict
+                [ ("name", PStr nm)
+                , ("description", PStr ("test " <> nm))
+                , ("parameters", PDict [("type", PStr "object"), ("properties", PDict [])]) ] ) ]
+      runner =
+        ToolRunner
+          { trDefinitions = [mkDef "read_file", mkDef "write_file"]
+          , trPrinted = []
+          , trCall = \nm args _ _ -> toolFn nm args
+          , trEmoji = const Nothing
+          , trReadFilesSummary = \_ -> pure []
+          , trCleanup = \_ -> pure ()
+          , trSetInterrupt = \_ -> pure ()
+          , trRequirements = pure [] }
+  cache <- newModelCache
+  let env =
+        AgentEnv
+          { envSys = sys
+          , envRuntime = rt
+          , envTransport = tr
+          , envLlm = Env (sysUuidHex sys) (\_ _ -> pure "")
+          , envNowLocal = pure fixedTime
+          , envPromptNow = pure fixedTime
+          , envCwd = pure work
+          , envChoice = \_ -> pure 0
+          , envAnimate = False
+          , envDb = Nothing
+          , envTools = runner
+          , envAux = \_ -> pure (Left (AuxNoProvider ""))
+          , envAuxEnv = Nothing
+          , envMeta = MetaEnv tr (pure clock0) fisher cache (\_ -> pure ())
+          , envSkin = defaultSkin
+          , envConfig = PDict []
+          , envCallbacks = noCallbacks
+          , envWarn = \_ -> pure ()
+          , envPromptHook = pure
+          , envWriteFiles = False
+          , envLocalTool = \_ _ act -> act
+          , envInbox = pure [] }
+      cfg =
+        modCfg
+          defaultAgentConfig
+            { cfgModel = "test/model"
+            , cfgApiKey = "sk-test-1234567890"
+            , cfgBaseUrl = "http://127.0.0.1:8080/v1"
+            , cfgProvider = "custom"
+            , cfgToolDelay = 0
+            , cfgQuiet = True
+            , cfgSkipContextFiles = True
+            , cfgSkipMemory = True
+            , cfgSessionId = Just "spill-test-session" }
+  ag <- newAgent cfg env
+  setupAgent ag
+  res <- runConversation ag (runInput "Solve the spill test task.")
+  rs <- readIORef reqs
+  artExists <- doesPathExist (fisher </> "fisher" </> "artifacts")
+  pure (res, rs, artExists)

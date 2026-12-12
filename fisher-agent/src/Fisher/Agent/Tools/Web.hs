@@ -7,9 +7,15 @@
 module Fisher.Agent.Tools.Web
   ( WebEnv (..)
   , newWebEnv
+  , setWebClock
   , registerWebTools
+  , registerWebFetchTool
   , webSearch
   , webExtract
+  , webFetch
+  , webFetchTtlSeconds
+  , webFetchDefaultMaxChars
+  , preferDocUrl
   , cleanBase64Images
   , toolSchemas
   , pydanticError
@@ -18,11 +24,13 @@ module Fisher.Agent.Tools.Web
 import Control.Concurrent.Async (forConcurrently)
 import Data.FileEmbed (embedFile, makeRelativeToProject)
 import Data.IORef
+import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Encoding.Error as TEE
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import Text.Read (readMaybe)
 
 import Fisher.Agent.Types
@@ -31,7 +39,7 @@ import Fisher.LLM.Http (HttpResp (..), Timeouts (..), Transport (..))
 import Fisher.LLM.Types (HttpReq (..))
 import Fisher.Py.JsonError (jsonError)
 import Fisher.Py.Value
-import Fisher.Tools.Registry (Registry, ToolDef (..), register)
+import Fisher.Tools.Registry (Registry, ToolDef (..), Toolset (..), createCustomToolset, register)
 
 -- | The registry entries upstream's tool modules declare (schema, toolset,
 -- requirements, emoji), recorded by tools/corpus/b4.py.
@@ -48,12 +56,23 @@ data WebEnv = WebEnv
   -- ^ @AUXILIARY_WEB_EXTRACT_MODEL@, read once as upstream reads it at import
   , weClient :: IORef (Maybe Client)
   -- ^ @_firecrawl_client@: made on first use and kept
+  , weFetchCache :: IORef (M.Map (Text, Text) (Double, Text))
+  -- ^ TTL cache for 'webFetch' keyed by @(url, prompt)@
+  , weClock :: IORef (IO Double)
+  -- ^ Clock used for 'webFetch' TTL checks (overridable via 'setWebClock')
   }
 
 newWebEnv :: Transport -> (Text -> IO (Maybe Text)) -> (Double -> IO ()) -> AuxLLM -> IO Bool -> IO WebEnv
 newWebEnv tr getEnv sleep aux intr = do
   m <- getEnv "AUXILIARY_WEB_EXTRACT_MODEL"
-  WebEnv tr getEnv sleep aux intr (case T.strip <$> m of Just s | not (T.null s) -> Just s; _ -> Nothing) <$> newIORef Nothing
+  cl <- newIORef Nothing
+  cache <- newIORef M.empty
+  clk <- newIORef (realToFrac <$> getPOSIXTime)
+  pure (WebEnv tr getEnv sleep aux intr (case T.strip <$> m of Just s | not (T.null s) -> Just s; _ -> Nothing) cl cache clk)
+
+-- | Override the clock used by 'webFetch' for deterministic TTL testing.
+setWebClock :: WebEnv -> IO Double -> IO ()
+setWebClock env clk = writeIORef (weClock env) clk
 
 data Client = Client {clKey :: Maybe Text, clUrl :: Text}
 
@@ -77,6 +96,46 @@ registerWebTools reg env = do
   register reg (def "web_search" (\args -> webSearch env (fromMaybe (PStr "") (get "query" args))))
   register reg $ def "web_extract" $ \args ->
     webExtract env (case get "urls" args of Just (PList us) -> take 5 us; _ -> [])
+
+-- | Opt-in registration of @web_fetch@ in its own @"web_fetch"@ toolset
+-- (without mutating @builtinToolsets@'s @"web"@ entry or requiring
+-- @FIRECRAWL_API_KEY@).
+registerWebFetchTool :: Registry -> WebEnv -> IO ()
+registerWebFetchTool reg env = do
+  register
+    reg
+    ToolDef
+      { tdName = "web_fetch"
+      , tdToolset = "web_fetch"
+      , tdSchema = webFetchSchema
+      , tdHandler = \_ args ->
+          let url = maybe "" pyStrOf (get "url" args)
+              prompt = maybe "" pyStrOf (get "prompt" args)
+              mMax = case get "max_chars" args of
+                Just (PInt n) -> Just (fromIntegral (max 1 (min (toInteger (maxBound :: Int)) n)))
+                _ -> Nothing
+           in webFetch env url prompt mMax
+      , tdCheck = Nothing
+      , tdRequiresEnv = []
+      , tdEmoji = "\127760"
+      }
+  createCustomToolset reg "web_fetch" (Toolset "TTL-cached prompt-guided web page fetch" ["web_fetch"] [])
+
+webFetchSchema :: PyVal
+webFetchSchema =
+  PDict
+    [ ("name", PStr "web_fetch")
+    , ( "description"
+      , PStr "Fetch a web page (preferring raw .md or llms.txt when available), extract information relevant to the prompt, and cache successful results for 15 minutes." )
+    , ( "parameters"
+      , PDict
+          [ ("type", PStr "object")
+          , ( "properties"
+            , PDict
+                [ ("url", PDict [("type", PStr "string"), ("description", PStr "URL to fetch.")])
+                , ("prompt", PDict [("type", PStr "string"), ("description", PStr "What information to extract from the page.")])
+                , ("max_chars", PDict [("type", PStr "integer"), ("description", PStr "Maximum characters to return (default 12000).")]) ] )
+          , ("required", PList [PStr "url", PStr "prompt"]) ] ) ]
 
 -- ------------------------------------------------------------ the client
 
@@ -502,3 +561,231 @@ cleanBase64Images = pass False . pass True
                   then pre <> marker <> pass parens (if parens then T.drop 1 after else after)
                   else pre <> T.take 1 rest <> pass parens (T.drop 1 rest)
     isB64 c = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c `elem` ("+/=" :: String)
+
+-- ------------------------------------------------------------ web_fetch
+
+-- | 15-minute TTL for cached 'webFetch' extractions.
+webFetchTtlSeconds :: Double
+webFetchTtlSeconds = 900.0
+
+-- | Default character cap for returned 'webFetch' content.
+webFetchDefaultMaxChars :: Int
+webFetchDefaultMaxChars = 12000
+
+-- | Propose raw markdown (@.md@ / @llms.txt@) candidate URLs ahead of the
+-- original URL when applicable, leaving already-markdown, @llms.txt@, and
+-- query/fragment URLs untouched.
+preferDocUrl :: Text -> [Text]
+preferDocUrl rawUrl =
+  let url = T.strip rawUrl
+      lower = T.toLower url
+   in if T.null url
+        then []
+        else
+          if not ("http://" `T.isPrefixOf` lower || "https://" `T.isPrefixOf` lower)
+            || '?' `T.elem` url
+            || '#' `T.elem` url
+            || ".md" `T.isSuffixOf` lower
+            || ".markdown" `T.isSuffixOf` lower
+            || "/llms.txt" `T.isSuffixOf` lower
+            || "/llms-full.txt" `T.isSuffixOf` lower
+            || ".txt" `T.isSuffixOf` lower
+            then [url]
+            else
+              let (scheme, afterScheme) = T.breakOn "://" url
+                  rest = T.drop 3 afterScheme
+                  (host, path) = T.breakOn "/" rest
+                  originUrl = scheme <> "://" <> host
+               in if T.null host
+                    then [url]
+                    else
+                      if T.null path || path == "/"
+                        then [originUrl <> "/llms.txt", url]
+                        else
+                          let trimmed = T.dropWhileEnd (== '/') url
+                              base = stripHtmlExt trimmed
+                           in [base <> ".md", url]
+  where
+    stripHtmlExt t =
+      let tl = T.toLower t
+       in if ".html" `T.isSuffixOf` tl
+            then T.dropEnd 5 t
+            else
+              if ".htm" `T.isSuffixOf` tl
+                then T.dropEnd 4 t
+                else t
+
+-- | TTL-cached prompt-guided HTTP GET web fetch with @.md@/@llms.txt@
+-- preference, HTML/base64 cleaning, aux-LLM extraction with raw fallback,
+-- and strict @maxChars@ capping. HTTP/transport errors are never cached.
+webFetch :: WebEnv -> Text -> Text -> Maybe Int -> IO Text
+webFetch env rawUrl rawPrompt mMaxChars = do
+  intr <- weInterrupted env
+  if intr
+    then pure (dumpsUnicode (PDict [("error", PStr "Interrupted")]))
+    else do
+      let url = T.strip rawUrl
+          prompt = T.strip rawPrompt
+          maxChars = max 1 (fromMaybe webFetchDefaultMaxChars mMaxChars)
+      if T.null url
+        then pure (dumpsUnicode (PDict [("error", PStr "URL cannot be empty")]))
+        else
+          if T.null prompt
+            then pure (dumpsUnicode (PDict [("error", PStr "Prompt cannot be empty")]))
+            else do
+              clk <- readIORef (weClock env)
+              nowT <- clk
+              cache <- readIORef (weFetchCache env)
+              case M.lookup (url, prompt) cache of
+                Just (cachedAt, cachedJson)
+                  | nowT - cachedAt <= webFetchTtlSeconds -> pure cachedJson
+                _ -> fetchFresh env url prompt maxChars nowT
+
+fetchFresh :: WebEnv -> Text -> Text -> Int -> Double -> IO Text
+fetchFresh env url prompt maxChars nowT = do
+  fetched <- tryCandidates (preferDocUrl url) Nothing
+  case fetched of
+    Left err -> pure (dumpsUnicode (PDict [("error", PStr err)]))
+    Right rawBody -> do
+      let cleaned = cleanWebContent rawBody
+          auxBudget = max (maxChars * 4) 48000
+          auxInput = T.take auxBudget cleaned
+          sysPrompt =
+            "You extract only the information relevant to the user's prompt from the provided web document. "
+              <> "Be concise, accurate, and preserve exact code, names, and numbers."
+          usrPrompt = "URL: " <> url <> "\nPrompt: " <> prompt <> "\n\nDocument:\n" <> auxInput
+          call =
+            ( auxCall
+                "web_fetch"
+                [ PDict [("role", PStr "system"), ("content", PStr sysPrompt)]
+                , PDict [("role", PStr "user"), ("content", PStr usrPrompt)] ]
+            )
+              { axTemperature = Just 0.1
+              , axMaxTokens = Just 4096
+              , axModel = weSummaryModel env }
+      auxRes <- weAux env call
+      let (extracted, bodyText) = case auxRes of
+            Right resp -> case responseContent resp of
+              PStr s | not (T.null (T.strip s)) -> (True, T.strip s)
+              _ -> (False, cleaned)
+            Left (AuxNoProvider _) -> (False, cleaned)
+            Left (AuxFailed _) -> (False, cleaned)
+          (finalContent, truncated) = capFetchContent maxChars bodyText
+          baseFields =
+            [ ("url", PStr url)
+            , ("prompt", PStr prompt)
+            , ("content", PStr finalContent)
+            , ("extracted", PBool extracted)
+            , ("truncated", PBool truncated) ]
+          hitJson = dumpsUnicode (PDict (baseFields <> [("cached", PBool True)]))
+          missJson = dumpsUnicode (PDict (baseFields <> [("cached", PBool False)]))
+      atomicModifyIORef' (weFetchCache env) (\m -> (M.insert (url, prompt) (nowT, hitJson) m, ()))
+      pure missJson
+  where
+    headers = [("Accept", "text/markdown, text/plain;q=0.9, text/html;q=0.5")]
+    tryCandidates [] lastErr = pure (Left (fromMaybe "Failed to fetch URL" lastErr))
+    tryCandidates (cand : rest) _ = do
+      let req = HttpReq "GET" cand headers Nothing False
+      r <- tRequest (weTransport env) req (Timeouts 30 30)
+      case r of
+        Left e -> tryCandidates rest (Just (errorText e))
+        Right resp
+          | rStatus resp >= 200 && rStatus resp < 300 ->
+              let body = respText resp
+               in if T.null (T.strip body)
+                    then tryCandidates rest (Just ("Empty response from " <> cand))
+                    else pure (Right body)
+          | otherwise ->
+              tryCandidates rest (Just ("HTTP " <> tshow (rStatus resp) <> " fetching " <> cand))
+
+capFetchContent :: Int -> Text -> (Text, Bool)
+capFetchContent limit txt
+  | T.length txt <= limit = (txt, False)
+  | otherwise =
+      let suffix = "\n\n[... truncated ...]"
+          avail = limit - T.length suffix
+       in if avail > 0
+            then (T.take avail txt <> suffix, True)
+            else (T.take limit txt, True)
+
+cleanWebContent :: Text -> Text
+cleanWebContent raw =
+  let noB64 = cleanBase64Images raw
+      lower = T.toLower noB64
+      looksHtml =
+        any
+          (`T.isInfixOf` lower)
+          ["<html", "<!doctype", "<body", "<head", "<div", "<p>", "<p ", "<script", "<style", "<article", "<main", "<section", "<h1", "<h2", "<h3"]
+   in if looksHtml
+        then collapseBlankLines . decodeHtmlEntities . stripHtmlTags . stripTagBlock "style" . stripTagBlock "script" $ noB64
+        else T.strip noB64
+
+stripTagBlock :: Text -> Text -> Text
+stripTagBlock tag = go
+  where
+    openTag = T.toLower tag
+    closeTag = "/" <> openTag
+    isTagBoundary c = c == '>' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/'
+    matchesTag pat s =
+      let n = T.length pat
+          (hd, tl) = T.splitAt n s
+       in T.toLower hd == pat && maybe True (isTagBoundary . fst) (T.uncons tl)
+    go txt = case T.break (== '<') txt of
+      (pre, rest)
+        | T.null rest -> pre
+        | otherwise ->
+            let afterLt = T.drop 1 rest
+             in if matchesTag openTag afterLt
+                  then pre <> skipUntilClose afterLt
+                  else pre <> "<" <> go afterLt
+    skipUntilClose txt = case T.break (== '<') txt of
+      (_, rest)
+        | T.null rest -> ""
+        | otherwise ->
+            let afterLt = T.drop 1 rest
+             in if matchesTag closeTag afterLt
+                  then case T.break (== '>') afterLt of
+                    (_, gt) -> if T.null gt then "" else go (T.drop 1 gt)
+                  else skipUntilClose afterLt
+
+stripHtmlTags :: Text -> Text
+stripHtmlTags = go
+  where
+    blockTags =
+      [ "p", "/p", "div", "/div", "br", "br/", "li", "/li", "tr", "/tr"
+      , "h1", "/h1", "h2", "/h2", "h3", "/h3", "h4", "/h4", "h5", "/h5", "h6", "/h6"
+      , "section", "/section", "article", "/article", "header", "/header", "footer", "/footer"
+      , "pre", "/pre", "blockquote", "/blockquote", "hr", "hr/" ]
+    go txt = case T.break (== '<') txt of
+      (pre, rest)
+        | T.null rest -> pre
+        | otherwise ->
+            let afterLt = T.drop 1 rest
+             in if "!--" `T.isPrefixOf` afterLt
+                  then case T.breakOn "-->" (T.drop 3 afterLt) of
+                    (_, endC) -> if T.null endC then pre else pre <> go (T.drop 3 endC)
+                  else case T.break (== '>') afterLt of
+                    (tagBody, gt)
+                      | T.null gt -> pre <> rest
+                      | otherwise ->
+                          let tagName = T.toLower (T.takeWhile (\c -> c /= ' ' && c /= '\t' && c /= '\n' && c /= '\r') (T.stripStart tagBody))
+                              sep = if tagName `elem` blockTags then "\n" else ""
+                           in pre <> sep <> go (T.drop 1 gt)
+
+decodeHtmlEntities :: Text -> Text
+decodeHtmlEntities =
+  T.replace "&amp;" "&"
+    . T.replace "&nbsp;" " "
+    . T.replace "&apos;" "'"
+    . T.replace "&#39;" "'"
+    . T.replace "&quot;" "\""
+    . T.replace "&gt;" ">"
+    . T.replace "&lt;" "<"
+
+collapseBlankLines :: Text -> Text
+collapseBlankLines = T.strip . T.intercalate "\n" . collapse False . map T.stripEnd . T.lines
+  where
+    collapse _ [] = []
+    collapse prevBlank (l : ls)
+      | T.null (T.strip l) = if prevBlank then collapse True ls else "" : collapse True ls
+      | otherwise = l : collapse False ls

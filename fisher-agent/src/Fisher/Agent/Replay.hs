@@ -388,6 +388,8 @@ configToPy c =
     , ("log_prefix", PStr (cfgLogPrefix c)), ("log_prefix_chars", PInt (fromIntegral (cfgLogPrefixChars c))) ]
       <> [("repeat_breaker", PBool True) | cfgRepeatBreaker c]
       <> [("leaked_call_guard", PBool True) | cfgLeakedCallGuard c]
+      <> [("spill_store", PBool True) | cfgSpillStore c]
+      <> [("spill_threshold", PInt (fromIntegral (cfgSpillThreshold c))) | cfgSpillThreshold c /= 8000]
 
 -- | The settings back, with the key the caller supplies (the log keeps
 -- only a masked one).
@@ -411,7 +413,9 @@ configFromPy key v =
     , cfgSkipContextFiles = b "skip_context_files", cfgSkipMemory = b "skip_memory"
     , cfgFallback = case get "fallback" v of Just (PList [PStr p, PStr m']) -> Just (p, m'); _ -> Nothing
     , cfgLogPrefix = t "log_prefix", cfgLogPrefixChars = fromIntegral (i "log_prefix_chars")
-    , cfgRepeatBreaker = b "repeat_breaker", cfgLeakedCallGuard = b "leaked_call_guard" }
+    , cfgRepeatBreaker = b "repeat_breaker", cfgLeakedCallGuard = b "leaked_call_guard"
+    , cfgSpillStore = b "spill_store"
+    , cfgSpillThreshold = case get "spill_threshold" v of Just (PInt n) -> fromIntegral n; _ -> 8000 }
   where
     t k = maybe "" pyStrOf (get k v)
     mt k = case get k v of Just (PStr s) -> Just s; _ -> Nothing
