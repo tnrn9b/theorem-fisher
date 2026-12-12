@@ -22,6 +22,7 @@ module Fisher.Agent.Context.ClmStore
   , handleLine
   , previewOf
   , readStored
+  , readStoredGrep
   , storedRangeNote
   , noteStoredIds
   , storePromptSection
@@ -32,7 +33,7 @@ module Fisher.Agent.Context.ClmStore
 
 import Data.List (find)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Sequence as Seq
 import qualified Data.Set as S
 import Data.Text (Text)
@@ -43,6 +44,7 @@ import Fisher.Agent.Context.Budget (pathArg, prevPath, samePath, shortenWrites)
 import Fisher.Agent.Context.Mirror (Turn (..), toolCallsOf, tokens)
 import Fisher.Agent.Context.Rlm (StoredTurn (..), emptyStoreText, renderTurn)
 import Fisher.Agent.Types (commas)
+import qualified Fisher.Py.Re as Re
 import Fisher.Py.Value
 
 data ItemKind = Spilled | Archived
@@ -325,11 +327,19 @@ archiveRewritten path tr origin gone after st =
 
 -- | @read_stored(id, from_line, to_line)@: limit, store, id text, lines.
 readStored :: Integer -> Store -> Text -> Int -> Int -> Text
-readStored limit st ident from to
+readStored limit st ident from to = readStoredGrep limit st ident from to Nothing
+
+-- | @read_stored(id, from_line, to_line, grep_pattern?)@: optional
+-- case-insensitive regex filter over the requested line range. When
+-- @grep_pattern@ is 'Nothing' (or empty), behaves identically to 'readStored'.
+readStoredGrep :: Integer -> Store -> Text -> Int -> Int -> Maybe Text -> Text
+readStoredGrep limit st ident from to mGrep
   | null (sItems st) = emptyStoreText
   | otherwise = case mapMaybe pick (sItems st) of
       [] -> unknown
-      (it : _) -> slice it
+      (it : _) -> case mGrep of
+        Just pat | not (T.null pat) -> grepSlice it pat
+        _ -> slice it
   where
     wanted = parseName ident
     pick it = if Just (itId it) == wanted then Just it else Nothing
@@ -351,6 +361,27 @@ readStored limit st ident from to
                 else
                   T.intercalate "\n" kept' <> "\n... (" <> T.pack (show (to' - last')) <> " more lines; read_stored(\""
                     <> itemName (itId it) <> "\", " <> T.pack (show (last' + 1)) <> ", " <> T.pack (show to') <> ") continues)"
+      where
+        ls = wrapLines (itemBody it)
+        n = length ls
+    grepSlice it pat
+      | from < 1 || to < 1 || from > to = "(no lines: from_line must be at least 1 and not after to_line)"
+      | from > n = "(no lines: " <> itemName (itId it) <> " has " <> T.pack (show n) <> " lines)"
+      | otherwise = case Re.compile [Re.IgnoreCase] pat of
+          Left err -> "Error: invalid grep_pattern regex: " <> T.pack err
+          Right rx ->
+            let to' = min to n
+                window = take (to' - from + 1) (drop (from - 1) (zip [1 :: Int ..] ls))
+                matched = [T.pack (show lineNo) <> ": " <> l | (lineNo, l) <- window, isJust (Re.search rx l)]
+             in if null matched
+                  then "(no matches for grep_pattern \"" <> pat <> "\" in " <> itemName (itId it) <> " lines " <> T.pack (show from) <> ".." <> T.pack (show to') <> ")"
+                  else
+                    let kept = fitLines (limit `div` 4) matched
+                        kept' = if null kept then take 1 matched else kept
+                        omitted = length matched - length kept'
+                     in if omitted <= 0
+                          then T.intercalate "\n" kept'
+                          else T.intercalate "\n" kept' <> "\n... (" <> T.pack (show omitted) <> " more matches omitted)"
       where
         ls = wrapLines (itemBody it)
         n = length ls
@@ -418,7 +449,8 @@ readStoredSchema =
                   , obj
                       [ ("id", obj [("type", PStr "string"), ("description", PStr "The item, such as S7.")])
                       , ("from_line", obj [("type", PStr "integer"), ("description", PStr "First line, from 1.")])
-                      , ("to_line", obj [("type", PStr "integer"), ("description", PStr "Last line, inclusive.")]) ] )
+                      , ("to_line", obj [("type", PStr "integer"), ("description", PStr "Last line, inclusive.")])
+                      , ("grep_pattern", obj [("type", PStr "string"), ("description", PStr "Optional case-insensitive regex to filter matching lines within the range.")]) ] )
                 , ("required", PList [PStr "id", PStr "from_line", PStr "to_line"]) ] ) ] ) ]
 
 -- ------------------------------------------------------------------ persistence

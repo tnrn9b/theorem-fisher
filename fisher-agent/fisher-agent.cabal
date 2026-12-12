@@ -32,6 +32,7 @@ library
       Fisher.Agent.Context.Recall
       Fisher.Agent.Context.Rlm
       Fisher.Agent.Context.RlmModels
+      Fisher.Agent.Context.SpillStore
       Fisher.Agent.Display
       Fisher.Agent.Hygiene
       Fisher.Agent.Inbox
@@ -100,6 +101,7 @@ test-suite fisher-agent-test
       Fisher.Agent.ClmStoreScenarioSpec
       Fisher.Agent.ClmStoreSpec
       Fisher.Agent.CompressSpec
+      Fisher.Agent.Context.SpillStoreSpec
       Fisher.Agent.DisplaySpec
       Fisher.Agent.HygieneSpec
       Fisher.Agent.InboxSpec

@@ -5,6 +5,7 @@ module Fisher.Agent.Tools.Process
   ( ProcessEnv (..)
   , ProcessRegistry
   , newProcessRegistry
+  , setProcessLogDir
   , spawnLocal
   , spawnViaSandbox
   , processTool
@@ -18,7 +19,7 @@ module Fisher.Agent.Tools.Process
 import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar
 import Control.Exception (SomeException, displayException, try)
-import Control.Monad (forM_, unless, when)
+import Control.Monad (forM_, unless, void, when)
 import qualified Data.ByteString as BS
 import Data.Char (isDigit)
 import Data.IORef
@@ -73,6 +74,7 @@ data Session = Session
   , sStdin :: Maybe Handle
   , sProc :: Maybe ProcessHandle
   , sSandbox :: Maybe Sandbox
+  , sLogPath :: Maybe FilePath
   }
 
 data ProcessRegistry = ProcessRegistry
@@ -80,10 +82,14 @@ data ProcessRegistry = ProcessRegistry
   , prRunning :: MVar [Session]
   , prFinished :: MVar [Session]
   , prWatchers :: IORef [PyVal]
+  , prLogDir :: IORef (Maybe FilePath)
   }
 
 newProcessRegistry :: ProcessEnv -> IO ProcessRegistry
-newProcessRegistry env = ProcessRegistry env <$> newMVar [] <*> newMVar [] <*> newIORef []
+newProcessRegistry env = ProcessRegistry env <$> newMVar [] <*> newMVar [] <*> newIORef [] <*> newIORef Nothing
+
+setProcessLogDir :: ProcessRegistry -> Maybe FilePath -> IO ()
+setProcessLogDir pr mdir = writeIORef (prLogDir pr) mdir
 
 pendingWatchers :: ProcessRegistry -> IO [PyVal]
 pendingWatchers = readIORef . prWatchers
@@ -98,7 +104,10 @@ newSessionRecord :: ProcessRegistry -> Text -> Text -> Text -> Maybe Text -> IO 
 newSessionRecord pr command task key cwd = do
   h <- peUuidHex (prEnv pr)
   now <- peNow (prEnv pr)
-  Session ("proc_" <> T.take 12 h) command task key Nothing cwd now <$> newIORef False <*> newIORef Nothing <*> newIORef "" <*> pure Nothing <*> pure Nothing <*> pure Nothing
+  mLogDir <- readIORef (prLogDir pr)
+  let sid = "proc_" <> T.take 12 h
+      logPath = fmap (\d -> d </> T.unpack sid <> ".log") mLogDir
+  Session sid command task key Nothing cwd now <$> newIORef False <*> newIORef Nothing <*> newIORef "" <*> pure Nothing <*> pure Nothing <*> pure Nothing <*> pure logPath
 
 -- | @_prune_if_needed@ then track as running.
 track :: ProcessRegistry -> Session -> IO ()
@@ -142,7 +151,11 @@ writeCheckpoint pr = do
         | not ex ]
 
 appendOutput :: Session -> Text -> IO ()
-appendOutput s t = modifyIORef' (sOutput s) (\o -> let n = o <> t in if T.length n > maxOutput then T.takeEnd maxOutput n else n)
+appendOutput s t = do
+  modifyIORef' (sOutput s) (\o -> let n = o <> t in if T.length n > maxOutput then T.takeEnd maxOutput n else n)
+  forM_ (sLogPath s) $ \lp ->
+    unless (T.null t) $
+      void (try @SomeException (BS.appendFile lp (TE.encodeUtf8 t)))
 
 shellNoise :: [Text]
 shellNoise =
@@ -189,6 +202,8 @@ spawnLocal pr command cwd0 task key = do
       pure (Right (sId s, pid))
   where
     reader s h ph = do
+      forM_ (sLogPath s) $ \lp ->
+        void (try @SomeException (createDirectoryIfMissing True (takeDirectory lp) >> BS.appendFile lp BS.empty))
       raw <- newIORef BS.empty
       firstRef <- newIORef True
       let loop = do
@@ -249,12 +264,12 @@ spawnViaSandbox pr sb command cwd task key = do
       let pid = case [read (T.unpack l) :: Int | l <- map T.strip (T.lines (T.strip (exOutput res))), not (T.null l), T.all isDigit l] of
             (p : _) -> Just p
             [] -> Nothing
-       in pure s0 {sPid = pid, sSandbox = Just sb}
+       in pure s0 {sPid = pid, sSandbox = Just sb, sLogPath = Nothing}
     Left (e :: SomeException) -> do
       writeIORef (sExited s0) True
       writeIORef (sExit s0) (Just (-1))
       writeIORef (sOutput s0) ("Failed to start: " <> T.pack (displayException e))
-      pure s0 {sSandbox = Just sb}
+      pure s0 {sSandbox = Just sb, sLogPath = Nothing}
   track pr s
   ex <- readIORef (sExited s)
   when (not ex && pePollRemote (prEnv pr)) $ () <$ forkIO (poller s sb logPath pidPath)
@@ -321,6 +336,7 @@ poll pr i =
         [ ("session_id", PStr (sId s)), ("command", PStr (sCommand s)), ("status", statusOf ex), ("pid", maybe PNull (PInt . fromIntegral) (sPid s))
         , ("uptime_seconds", PInt (truncate (now - sStarted s))), ("output_preview", PStr (T.takeEnd 1000 out)) ]
           <> [("exit_code", maybe PNull (PInt . fromIntegral) code) | ex]
+          <> [("log_path", PStr (T.pack lp)) | Just lp <- [sLogPath s]]
 
 readLog :: ProcessRegistry -> Text -> Int -> Int -> IO PyVal
 readLog pr i offset limit =
@@ -334,7 +350,10 @@ readLog pr i offset limit =
           selected
             | offset == 0 && limit > 0 = drop (total - limit) ls
             | otherwise = take limit (drop offset ls)
-      pure (PDict [("session_id", PStr (sId s)), ("status", statusOf ex), ("output", PStr (T.intercalate "\n" selected)), ("total_lines", PInt (fromIntegral total)), ("showing", PStr (T.pack (show (length selected)) <> " lines"))])
+      pure . PDict $
+        [ ("session_id", PStr (sId s)), ("status", statusOf ex), ("output", PStr (T.intercalate "\n" selected))
+        , ("total_lines", PInt (fromIntegral total)), ("showing", PStr (T.pack (show (length selected)) <> " lines")) ]
+          <> [("log_path", PStr (T.pack lp)) | Just lp <- [sLogPath s]]
 
 -- | @str.splitlines()@ for the line breaks a shell produces.
 pyLines :: Text -> [Text]

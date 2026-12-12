@@ -184,6 +184,31 @@ spec = do
       readStored 1000 st "nonsense" 1 5 `shouldBe` "Error: no stored item nonsense (the store holds S1 to S14)."
     it "gives the empty-store text for an empty store" $
       readStored 1000 emptyStore "S1" 1 5 `shouldBe` emptyStoreText
+    it "readStoredGrep filters matching lines with 1-based line numbers while Nothing stays identical to readStored" $ do
+      -- Nothing stays byte-identical to readStored
+      readStoredGrep 1000 st1 "S1" 3 5 Nothing `shouldBe` readStored 1000 st1 "S1" 3 5
+      readStoredGrep 1000 st1 "S1" 5 3 Nothing `shouldBe` readStored 1000 st1 "S1" 5 3
+      readStoredGrep 1000 emptyStore "S1" 1 5 Nothing `shouldBe` emptyStoreText
+      -- Case-insensitive regex matching with 1-based line numbers
+      let doc = T.intercalate "\n"
+            [ "header line"
+            , "theorem foo_bar : True"
+            , "proof step"
+            , "ERROR: type mismatch"
+            , "error: unknown identifier"
+            , "done"
+            ]
+          stDoc = storeOf [doc]
+      readStoredGrep 1000 stDoc "S1" 1 10 (Just "error:") `shouldBe` "4: ERROR: type mismatch\n5: error: unknown identifier"
+      readStoredGrep 1000 stDoc "S1" 1 4 (Just "error:") `shouldBe` "4: ERROR: type mismatch"
+      -- Invalid regex reports error cleanly
+      let bad = readStoredGrep 1000 stDoc "S1" 1 10 (Just "[unclosed")
+      "Error:" `T.isPrefixOf` bad `shouldBe` True
+      -- Schema adds optional grep_pattern while keeping required unchanged
+      (get "function" readStoredSchema >>= get "parameters" >>= get "properties" >>= get "grep_pattern" >>= get "type")
+        `shouldBe` Just (PStr "string")
+      (get "function" readStoredSchema >>= get "parameters" >>= get "required")
+        `shouldBe` Just (PList [PStr "id", PStr "from_line", PStr "to_line"])
   describe "texts" $ do
     it "names the stored range of dropped turns" $ do
       storedRangeNote [9, 10, 11] `shouldBe` " The dropped turns are stored as S9 to S11."
