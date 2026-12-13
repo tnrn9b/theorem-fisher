@@ -11,6 +11,7 @@ module Fisher.Config.Set
   , applyConfigPatchesAt
   ) where
 
+import Control.Exception (IOException, displayException, try)
 import Control.Monad (forM_)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson.Key as K
@@ -177,10 +178,14 @@ applyConfigPatchesAt home patches =
     Right [] -> pure (Right (configPathIn home))
     Right _ -> do
       let cfgPath = configPathIn home
-      user <- readUserConfig cfgPath
-      case user of
-        Left e -> pure (Left e)
-        Right (exists, o) -> do
-          let updated = foldl' (\acc (p, v) -> setPath p v acc) o patches
-          writeUserConfig home cfgPath exists updated
-          pure (Right cfgPath)
+      res <- try @IOException $ do
+        user <- readUserConfig cfgPath
+        case user of
+          Left e -> pure (Left e)
+          Right (exists, o) -> do
+            let updated = foldl' (\acc (p, v) -> setPath p v acc) o patches
+            writeUserConfig home cfgPath exists updated
+            pure (Right cfgPath)
+      pure $ case res of
+        Left e -> Left ("Failed to update " <> T.pack cfgPath <> ": " <> T.pack (displayException e))
+        Right r -> r

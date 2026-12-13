@@ -12,7 +12,7 @@ module Fisher.Cli.ConfigAuto
   , configAutoCli
   ) where
 
-import Control.Exception (SomeException, try)
+import Control.Exception (IOException, SomeException, displayException, try)
 import Data.Aeson (Value (..))
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy as BL
@@ -144,82 +144,93 @@ data AutoEnv = AutoEnv
 -- | Execute @fisher config auto@ end-to-end and return the process exit code.
 runConfigAuto :: AutoEnv -> AutoOpts -> IO Int
 runConfigAuto env opts = do
-  loadDotenvIntoSys (aeSys env)
-  let silentSys = (aeSys env) {sysOut = const (pure ())}
-  rtRes <- try (resolveRuntimeProvider silentSys defaultRuntimeRequest {rrRequested = aoProvider opts})
-  case rtRes of
-    Left (e :: SomeException) ->
-      failWith ("Could not resolve a provider: " <> formatRuntimeProviderError e) []
-    Right resolved -> do
-      (mergedCfg, _) <- loadConfigAt (aeHome env)
-      let field k = maybe "" pyStrOf (get k resolved)
-          provider = field "provider"
-          baseUrl = field "base_url"
-          apiKey = field "api_key"
-          mode = fromMaybe ChatCompletions (parseApiMode (field "api_mode"))
-          model = resolveModel mergedCfg (aoModel opts)
-      provers <- aeProvers env
-      activeProj <- aeProject env
-      let snap =
-            buildAutoSnapshot
-              provider
-              model
-              (apiModeName mode)
-              baseUrl
-              provers
-              activeProj
-              mergedCfg
-              (aoGoal opts)
-          (sysPrompt, userPrompt) = buildAutoPrompt snap
-          settings =
-            defaultSettings
-              { sMode = mode
-              , sBaseUrl = baseUrl
-              , sApiKey = apiKey
-              , sModel = model
-              , sProvider = provider
-              , sMaxTokens = Just 1024
-              , sSessionId = "fisher-config-auto"
-              , sTemperature = Just 0.0
-              , sResponseFormat = if mode == ChatCompletions then Just autoResponseFormat else Nothing
-              }
-          prepareFor history =
-            prepareMessages (PrepareInput baseUrl (Just sysPrompt) Nothing [] False) history
-          llmEnv = Env (sysUuidHex (aeSys env)) (\_ _ -> pure "[image omitted]")
-          userMsg = obj [("role", str "user"), ("content", str userPrompt)]
-      tr <- aeTransport env
-      let callOnce history = callModel (aeRuntime env) tr llmEnv settings (prepareFor history)
-      firstRes <- callOnce [userMsg]
-      case firstRes of
-        Left err -> failWith (errorClass err <> ": " <> errorText err) []
-        Right (CallInvalid _) -> failWith "Model returned an invalid response (no choices / content / output)." []
-        Right (CallOk outc1 _) -> do
-          let reply1 = extractAssistantText outc1
-          case parseAndValidateProposal mergedCfg reply1 of
-            Right prop | null (apRejected prop) -> applyDecision prop
-            firstFailure -> do
-              let repairMsg = buildRepairPrompt firstFailure
-                  assistantText = if T.null (T.strip reply1) then "(empty response)" else reply1
-                  retryHistory =
-                    [ userMsg
-                    , obj [("role", str "assistant"), ("content", str assistantText)]
-                    , obj [("role", str "user"), ("content", str repairMsg)]
-                    ]
-              retryRes <- callOnce retryHistory
-              case retryRes of
-                Left err -> failWith (errorClass err <> ": " <> errorText err) []
-                Right (CallInvalid _) -> failWith "Model returned an invalid response on retry (no choices / content / output)." []
-                Right (CallOk outc2 _) -> do
-                  let reply2 = extractAssistantText outc2
-                  case parseAndValidateProposal mergedCfg reply2 of
-                    Left parseErr2 ->
-                      failWith ("Model proposal remained invalid after retry: " <> parseErr2) []
-                    Right prop2
-                      | not (null (apRejected prop2)) ->
-                          failWith
-                            "Model proposal contained rejected configuration entries after retry; no changes were written."
-                            (apRejected prop2)
-                      | otherwise -> applyDecision prop2
+  dotenvRes <- try @IOException (loadDotenvIntoSys (aeSys env))
+  case dotenvRes of
+    Left e -> failWith ("Failed to load .env: " <> T.pack (displayException e)) []
+    Right () -> do
+      let silentSys = (aeSys env) {sysOut = const (pure ())}
+      rtRes <- try @SomeException (resolveRuntimeProvider silentSys defaultRuntimeRequest {rrRequested = aoProvider opts})
+      case rtRes of
+        Left e ->
+          failWith ("Could not resolve a provider: " <> formatRuntimeProviderError e) []
+        Right resolved -> do
+          cfgRes <- try @IOException (loadConfigAt (aeHome env))
+          case cfgRes of
+            Left e ->
+              failWith ("Failed to load configuration: " <> T.pack (displayException e)) []
+            Right (mergedCfg, _) -> do
+              let field k = maybe "" pyStrOf (get k resolved)
+                  provider = field "provider"
+                  baseUrl = field "base_url"
+                  apiKey = field "api_key"
+                  mode = fromMaybe ChatCompletions (parseApiMode (field "api_mode"))
+                  model = resolveModel mergedCfg (aoModel opts)
+              provers <- aeProvers env
+              activeProj <- aeProject env
+              let snap =
+                    buildAutoSnapshot
+                      provider
+                      model
+                      (apiModeName mode)
+                      baseUrl
+                      provers
+                      activeProj
+                      mergedCfg
+                      (aoGoal opts)
+                  (sysPrompt, userPrompt) = buildAutoPrompt snap
+                  settings =
+                    defaultSettings
+                      { sMode = mode
+                      , sBaseUrl = baseUrl
+                      , sApiKey = apiKey
+                      , sModel = model
+                      , sProvider = provider
+                      , sMaxTokens = Just 1024
+                      , sSessionId = "fisher-config-auto"
+                      , sTemperature = Just 0.0
+                      , sResponseFormat = if mode == ChatCompletions then Just autoResponseFormat else Nothing
+                      }
+                  prepareFor history =
+                    prepareMessages (PrepareInput baseUrl (Just sysPrompt) Nothing [] False) history
+                  llmEnv = Env (sysUuidHex (aeSys env)) (\_ _ -> pure "[image omitted]")
+                  userMsg = obj [("role", str "user"), ("content", str userPrompt)]
+              trRes <- try @SomeException (aeTransport env)
+              case trRes of
+                Left e ->
+                  failWith ("Failed to initialize HTTP transport: " <> T.pack (displayException e)) []
+                Right tr -> do
+                  let callOnce history = callModel (aeRuntime env) tr llmEnv settings (prepareFor history)
+                  firstRes <- callOnce [userMsg]
+                  case firstRes of
+                    Left err -> failWith (errorClass err <> ": " <> errorText err) []
+                    Right (CallInvalid _) -> failWith "Model returned an invalid response (no choices / content / output)." []
+                    Right (CallOk outc1 _) -> do
+                      let reply1 = extractAssistantText outc1
+                      case parseAndValidateProposal mergedCfg reply1 of
+                        Right prop | null (apRejected prop) -> applyDecision prop
+                        firstFailure -> do
+                          let repairMsg = buildRepairPrompt firstFailure
+                              assistantText = if T.null (T.strip reply1) then "(empty response)" else reply1
+                              retryHistory =
+                                [ userMsg
+                                , obj [("role", str "assistant"), ("content", str assistantText)]
+                                , obj [("role", str "user"), ("content", str repairMsg)]
+                                ]
+                          retryRes <- callOnce retryHistory
+                          case retryRes of
+                            Left err -> failWith (errorClass err <> ": " <> errorText err) []
+                            Right (CallInvalid _) -> failWith "Model returned an invalid response on retry (no choices / content / output)." []
+                            Right (CallOk outc2 _) -> do
+                              let reply2 = extractAssistantText outc2
+                              case parseAndValidateProposal mergedCfg reply2 of
+                                Left parseErr2 ->
+                                  failWith ("Model proposal remained invalid after retry: " <> parseErr2) []
+                                Right prop2
+                                  | not (null (apRejected prop2)) ->
+                                      failWith
+                                        "Model proposal contained rejected configuration entries after retry; no changes were written."
+                                        (apRejected prop2)
+                                  | otherwise -> applyDecision prop2
   where
     renderJson :: Value -> Text
     renderJson = TE.decodeUtf8 . BL.toStrict . A.encode
@@ -327,7 +338,11 @@ resolveModel mergedCfg overrideModel =
    in fromMaybe fallback (nonEmptyText overrideModel)
 
 extractAssistantText :: Outcome -> Text
-extractAssistantText outc = maybe "" pyStrOf (get "content" (oMessage outc))
+extractAssistantText outc = case get "content" (oMessage outc) of
+  Just (PStr s) -> s
+  Just PNull -> ""
+  Just v -> pyStrOf v
+  Nothing -> ""
 
 buildRepairPrompt :: Either Text AutoProposal -> Text
 buildRepairPrompt = \case

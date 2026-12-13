@@ -622,3 +622,153 @@ spec = describe "Fisher.Cli.ConfigAuto" $ do
           rrCode res `shouldBe` 1
           rrReqs res `shouldBe` []
           T.unlines (rrErr res) `shouldSatisfy` T.isInfixOf "Could not resolve a provider"
+
+    it "returns exit 1 and emits valid error JSON under --json --yes when config.yaml target is blocked by a directory" $
+      withSystemTempDirectory "fisher-config-auto-blocked" $ \tmp -> do
+        let userHome = tmp </> "home"
+            fisherHome = userHome </> ".fisher"
+        createDirectoryIfMissing True (configPathIn fisherHome)
+        (sys, _) <- mkFakeSys userHome fisherHome [("OPENROUTER_API_KEY", "sk-or-test-key")]
+        (tr, _) <- mkScriptedTransport [chatOkResp validProposalJson]
+        outRef <- newIORef ([] :: [Text])
+        errRef <- newIORef ([] :: [Text])
+        let env =
+              AutoEnv
+                { aeSys = sys
+                , aeRuntime = testRuntime
+                , aeTransport = pure tr
+                , aeHome = fisherHome
+                , aeProvers = pure ["lean"]
+                , aeProject = pure Nothing
+                , aeInteractive = pure False
+                , aeConfirm = \_ -> pure False
+                , aeOut = \line -> modifyIORef outRef (<> [line])
+                , aeErr = \line -> modifyIORef errRef (<> [line])
+                }
+        code <- runConfigAuto env defaultAutoOpts {aoJson = True, aoYes = True}
+        outLines <- readIORef outRef
+        errLines <- readIORef errRef
+        code `shouldBe` 1
+        errLines `shouldBe` []
+        case decodeJsonText (T.unlines outLines) of
+          Left err -> expectationFailure ("expected valid error JSON, got: " <> err <> "\nraw: " <> show outLines)
+          Right (Object o) -> do
+            KM.lookup "ok" o `shouldBe` Just (Bool False)
+            KM.lookup "applied" o `shouldBe` Just (Bool False)
+            KM.lookup "rejected" o `shouldBe` Just (Array V.empty)
+            case KM.lookup "error" o of
+              Just (String e) -> T.null e `shouldBe` False
+              other -> expectationFailure ("expected non-empty error string, got: " <> show other)
+          Right other -> expectationFailure ("expected JSON object, got: " <> show other)
+
+    it "returns exit 1 and emits valid error JSON under --json when loadConfigAt or aeTransport fails" $ do
+      -- loadConfigAt IOException (aeHome is a regular file)
+      withSystemTempDirectory "fisher-config-auto-badhome" $ \tmp -> do
+        let userHome = tmp </> "home"
+            validSysHome = userHome </> ".fisher"
+            blockedHome = tmp </> "blocked-fisher-home"
+        createDirectoryIfMissing True validSysHome
+        BS.writeFile blockedHome "regular file\n"
+        (sys, _) <- mkFakeSys userHome validSysHome [("OPENROUTER_API_KEY", "sk-or-test-key")]
+        (tr, _) <- mkScriptedTransport []
+        outRef <- newIORef ([] :: [Text])
+        errRef <- newIORef ([] :: [Text])
+        let env =
+              AutoEnv
+                { aeSys = sys
+                , aeRuntime = testRuntime
+                , aeTransport = pure tr
+                , aeHome = blockedHome
+                , aeProvers = pure []
+                , aeProject = pure Nothing
+                , aeInteractive = pure False
+                , aeConfirm = \_ -> pure False
+                , aeOut = \line -> modifyIORef outRef (<> [line])
+                , aeErr = \line -> modifyIORef errRef (<> [line])
+                }
+        code <- runConfigAuto env defaultAutoOpts {aoJson = True}
+        outLines <- readIORef outRef
+        errLines <- readIORef errRef
+        code `shouldBe` 1
+        errLines `shouldBe` []
+        case decodeJsonText (T.unlines outLines) of
+          Left err -> expectationFailure ("expected valid error JSON, got: " <> err <> "\nraw: " <> show outLines)
+          Right (Object o) -> do
+            KM.lookup "ok" o `shouldBe` Just (Bool False)
+            KM.lookup "applied" o `shouldBe` Just (Bool False)
+            KM.lookup "rejected" o `shouldBe` Just (Array V.empty)
+            case KM.lookup "error" o of
+              Just (String e) -> e `shouldSatisfy` T.isInfixOf "Failed to load configuration"
+              other -> expectationFailure ("expected error string, got: " <> show other)
+          Right other -> expectationFailure ("expected JSON object, got: " <> show other)
+      -- aeTransport exception
+      withSystemTempDirectory "fisher-config-auto-badtransport" $ \tmp -> do
+        let userHome = tmp </> "home"
+            fisherHome = userHome </> ".fisher"
+        createDirectoryIfMissing True fisherHome
+        (sys, _) <- mkFakeSys userHome fisherHome [("OPENROUTER_API_KEY", "sk-or-test-key")]
+        outRef <- newIORef ([] :: [Text])
+        errRef <- newIORef ([] :: [Text])
+        let env =
+              AutoEnv
+                { aeSys = sys
+                , aeRuntime = testRuntime
+                , aeTransport = ioError (userError "tls init boom")
+                , aeHome = fisherHome
+                , aeProvers = pure []
+                , aeProject = pure Nothing
+                , aeInteractive = pure False
+                , aeConfirm = \_ -> pure False
+                , aeOut = \line -> modifyIORef outRef (<> [line])
+                , aeErr = \line -> modifyIORef errRef (<> [line])
+                }
+        code <- runConfigAuto env defaultAutoOpts {aoJson = True}
+        outLines <- readIORef outRef
+        errLines <- readIORef errRef
+        code `shouldBe` 1
+        errLines `shouldBe` []
+        case decodeJsonText (T.unlines outLines) of
+          Left err -> expectationFailure ("expected valid error JSON, got: " <> err <> "\nraw: " <> show outLines)
+          Right (Object o) -> do
+            KM.lookup "ok" o `shouldBe` Just (Bool False)
+            KM.lookup "applied" o `shouldBe` Just (Bool False)
+            KM.lookup "rejected" o `shouldBe` Just (Array V.empty)
+            case KM.lookup "error" o of
+              Just (String e) -> e `shouldSatisfy` T.isInfixOf "tls init boom"
+              other -> expectationFailure ("expected error string, got: " <> show other)
+          Right other -> expectationFailure ("expected JSON object, got: " <> show other)
+
+    it "treats null assistant content as empty text (not \"None\") when triggering repair retry" $ do
+      let nullContentPayload =
+            PDict
+              [ ("id", PStr "chatcmpl-null-1")
+              , ( "choices"
+                , PList
+                    [ PDict
+                        [ ("index", PInt 0)
+                        , ("message", PDict [("role", PStr "assistant"), ("content", PNull)])
+                        , ("finish_reason", PStr "stop")
+                        ]
+                    ]
+                )
+              ]
+          nullContentResp =
+            HttpResp 200 [("content-type", "application/json")] (TE.encodeUtf8 (dumpsAscii nullContentPayload))
+      withAutoHarness
+        [("OPENROUTER_API_KEY", "sk-or-test-key")]
+        Nothing
+        Nothing
+        [nullContentResp, chatOkResp validProposalJson]
+        False
+        False
+        defaultAutoOpts {aoYes = True}
+        $ \fisherHome res -> do
+          rrCode res `shouldBe` 0
+          length (rrReqs res) `shouldBe` 2
+          let secondBody = maybe "" dumpsUnicode (hrBody (rrReqs res !! 1))
+          secondBody `shouldSatisfy` T.isInfixOf "(empty response)"
+          secondBody `shouldNotSatisfy` T.isInfixOf "\"None\""
+          decoded <- Y.decodeFileEither (configPathIn fisherHome)
+          case decoded of
+            Left err -> expectationFailure ("failed to decode config.yaml: " <> show err)
+            Right val -> getPath ["fisher", "tool_calling"] val `shouldBe` Just (String "two_stage")

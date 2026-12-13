@@ -178,3 +178,17 @@ spec = describe "config-set.json" $ do
       r <- applyConfigPatchesAt home []
       r `shouldBe` Right cfg
       doesFileExist cfg `shouldReturn` False
+    it "returns Left cleanly on a file-blocked home path or directory-blocked config.yaml without throwing IOException" $ withTmp $ \tmp -> do
+      let blockedHome = tmp </> "regular-file-home"
+      BS.writeFile blockedHome "not a directory\n"
+      r1 <- applyConfigPatchesAt blockedHome [(["agent", "max_turns"], Number 42)]
+      case r1 of
+        Left err -> err `shouldSatisfy` T.isPrefixOf "Failed to update "
+        Right p -> expectationFailure ("expected Left on file-blocked home, got Right: " <> show p)
+      let dirHome = tmp </> "dir-blocked-home"
+          blockedCfg = dirHome </> "config.yaml"
+      createDirectoryIfMissing True blockedCfg
+      r2 <- applyConfigPatchesAt dirHome [(["agent", "max_turns"], Number 42)]
+      case r2 of
+        Left err -> err `shouldSatisfy` T.isPrefixOf "Failed to update "
+        Right p -> expectationFailure ("expected Left on directory-blocked config.yaml, got Right: " <> show p)

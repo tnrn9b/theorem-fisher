@@ -560,13 +560,15 @@ parseAndValidateProposal cfg rawText = do
 stripEnvelope :: Text -> Text
 stripEnvelope = stripCodeFence . stripLeadingThinks
   where
+    asciiLower = T.map (\c -> if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c)
+
     stripLeadingThinks t =
       let s = T.strip t
-          lower = T.toLower s
+          lower = asciiLower s
        in if "<think>" `T.isPrefixOf` lower
             then
               let afterOpen = T.drop (T.length "<think>") s
-                  afterOpenLower = T.toLower afterOpen
+                  afterOpenLower = asciiLower afterOpen
                   (beforeClose, restLower) = T.breakOn "</think>" afterOpenLower
                in if T.null restLower
                     then s

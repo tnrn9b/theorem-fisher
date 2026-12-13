@@ -196,6 +196,7 @@ spec = describe "Fisher.Config.Auto" $ do
           plainFencedRes = parseAndValidateProposal emptyCfg ("```\n" <> sampleJson <> "\n```")
           thinkRes = parseAndValidateProposal emptyCfg ("<think>\nLet me reason about settings.\n</think>\n" <> sampleJson)
           thinkFencedRes = parseAndValidateProposal emptyCfg ("<think>hmm</think>\n\n```json\n" <> sampleJson <> "\n```")
+          unicodeThinkRes = parseAndValidateProposal emptyCfg ("<THINK>\x0130stanbul \x0130\x0130 reasoning</THINK>\n" <> sampleJson)
       case rawRes of
         Left e -> expectationFailure ("raw JSON failed: " <> T.unpack e)
         Right p -> do
@@ -207,6 +208,7 @@ spec = describe "Fisher.Config.Auto" $ do
       plainFencedRes `shouldBe` rawRes
       thinkRes `shouldBe` rawRes
       thinkFencedRes `shouldBe` rawRes
+      unicodeThinkRes `shouldBe` rawRes
 
     it "enforces exact types, bounds, finite numbers, and enums across all 4 AllowedKind variants" $ do
       let payload =
