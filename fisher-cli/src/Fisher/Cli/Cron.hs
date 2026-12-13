@@ -53,6 +53,7 @@ import Fisher.Agent.StoreDB (storeSessionDB)
 import Fisher.Agent.UiHooks (endStatus, runlogGuard, runlogWarn)
 import Fisher.Cli.AgentChat (ChatDeps (..), defaultChatDeps)
 import Fisher.Cli.Native
+import Fisher.Cli.Sleep (runScheduledSleepJob)
 import Fisher.Cli.Status (sysStyle)
 import Fisher.Cron.Dt
 import Fisher.Cron.Jobs
@@ -78,10 +79,20 @@ data CronDeps = CronDeps
   , crErr :: Text -> IO ()
   -- ^ stderr (argparse errors, warnings)
   , crReplay :: Bool
+  , crSleep :: Maybe (Sys -> PyVal -> IO (Bool, Text, Text, Maybe Text))
+  -- ^ native runner for @"fisher_kind": "sleep"@ jobs (bypasses chat agent / NativeShared)
   }
 
 defaultCronDeps :: CronDeps
-defaultCronDeps = CronDeps defaultChatDeps realCronEnv tickerPid (TIO.hPutStrLn stderr) True
+defaultCronDeps =
+  CronDeps
+    { crChat = defaultChatDeps
+    , crEnv = realCronEnv
+    , crTicker = tickerPid
+    , crErr = TIO.hPutStrLn stderr
+    , crReplay = True
+    , crSleep = Just runScheduledSleepJob
+    }
 
 -- | The zone upstream's @now()@ uses: FISHER_TIMEZONE, else config.yaml's
 -- @timezone@, else the system's local time (a fixed offset, as
@@ -620,6 +631,10 @@ skillView sys name = do
 -- the error. Raises (as upstream's prompt building does) for a missing
 -- skill.
 runJob :: CronDeps -> Sys -> CronEnv -> IO NativeShared -> PyVal -> IO (Bool, Text, Text, Maybe Text)
+runJob deps sys _ _ job
+  | get "fisher_kind" job == Just (PStr "sleep") = case crSleep deps of
+      Just runSleepJob -> runSleepJob sys job
+      Nothing -> pure (False, "Sleep job runner is not configured.", "", Just "sleep runner not configured")
 runJob deps sys env shared job = do
   let jid = maybe "" pyStrOf (get "id" job)
       name = maybe "" pyStrOf (get "name" job)

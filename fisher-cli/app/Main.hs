@@ -18,6 +18,7 @@ import Fisher.Cli.Check (checkMain)
 import Fisher.Cli.Create (askOn)
 import Fisher.Cli.Scratch (scratchMain)
 import Fisher.Cli.Search (searchMain)
+import Fisher.Cli.Sleep (SleepCliOpts, sleepMain, sleepOptsParser)
 import Fisher.Cli.Learn (LearnCmd (..), learnParser)
 import Fisher.Cli.Lessons (LessonsCmd (..), lessonsParser)
 import Fisher.Cli.Runs (RunsCmd (..), runsParser)
@@ -81,6 +82,7 @@ data Command
   | Runs RunsCmd
   | Learn LearnCmd
   | Lessons LessonsCmd
+  | Sleep SleepCliOpts
   | ConfigShow
   | ConfigEdit
   | Version
@@ -114,6 +116,8 @@ subcommands = hsubparser $
     (info (Learn <$> learnParser) (progDesc "The learned search policy: stats, show, diff, reset (Fisher only)"))
   <> command "lessons"
     (info (Lessons <$> lessonsParser) (progDesc "Lessons mined from the run log: list, show, pin, unpin, drop, mine, reset (Fisher only)"))
+  <> command "sleep"
+    (info (Sleep <$> sleepOptsParser) (progDesc "Consolidate lessons, policies, and drift scorecards (or schedule overnight sleep)"))
   <> command "version" (info (pure Version) (progDesc "Show version information"))
   <> sysCommand "setup" SysSetup "Interactive setup wizard"
   <> sysCommand "model" SysModel "Select default model and provider"
@@ -233,6 +237,7 @@ run = \case
   Runs c -> runsCli c
   Learn c -> learnCli c
   Lessons c -> lessonsCli c
+  Sleep opts -> sleepMain opts
   ConfigShow -> configShowCli
   ConfigEdit -> configEditCli
   Version -> versionCli

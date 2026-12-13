@@ -54,6 +54,7 @@ library
       Fisher.Cli.Setup
       Fisher.Cli.SetupCommon
       Fisher.Cli.SetupTools
+      Fisher.Cli.Sleep
       Fisher.Cli.Status
       Fisher.Cli.Subcommands
       Fisher.Cli.ToolsCheck
@@ -182,6 +183,7 @@ test-suite fisher-cli-test
       Fisher.Cli.RunsSpec
       Fisher.Cli.ScratchSpec
       Fisher.Cli.SearchSpec
+      Fisher.Cli.SleepCliSpec
       Fisher.Cli.WatchSpec
       Fisher.ClmCliSpec
       Fisher.ClmSetupSpec
