@@ -697,6 +697,39 @@ export interface ForensicsSearchResponse {
   count: number;
 }
 
+export interface UploadedDoc {
+  name: string;
+  ext: string;
+  path: string;
+  size: number;
+  preview?: string | null;
+  suggestedCommand: string;
+}
+
+async function postBinaryJson<T>(url: string, file: File): Promise<T> {
+  const r = await fetch(url, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+  });
+  const text = await r.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!r.ok) {
+    const msg =
+      data && typeof data === "object" && "error" in data && typeof (data as { error?: unknown }).error === "string"
+        ? (data as { error: string }).error
+        : text || `HTTP ${r.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
 function runlogQuery(f: RunlogFilters): string {
   const q = new URLSearchParams();
   if (f.kind) q.set("kind", f.kind);
@@ -760,6 +793,9 @@ export const api = {
     postJson<ForensicsLoadResponse>(`/api/forensics/load${reload ? "?reload=1" : ""}`, { path }),
   forensicsUpload: (files: { path: string; content: string }[], name?: string) =>
     postJson<ForensicsLoadResponse>("/api/forensics/upload", name ? { name, files } : { files }),
+  forensicsUploadDoc: (file: File) =>
+    postBinaryJson<UploadedDoc>(`/api/forensics/upload-doc?name=${encodeURIComponent(file.name)}`, file),
+  forensicsUploads: () => getJson<{ uploads: UploadedDoc[] }>("/api/forensics/uploads"),
   forensicsSubgraph: (
     path: string,
     focus: string[],

@@ -149,7 +149,7 @@ runUi c = bracket (bindUi (ucPort c)) (close . snd) $ \(port, sock) -> do
     bracket (newCreateEnv live) stopCreates $ \creates ->
     -- and the Settings page's Claude Code login
     bracket (newClaudeAuthEnv (ucHome c)) stopClaudeLogins $ \claude -> do
-    forensics <- newForensicsEnv
+    forensics <- newForensicsEnv (ucHome c)
     tok <- newToken
     let url = uiUrl port tok
     putStrLn ("Fisher UI: " <> T.unpack url)

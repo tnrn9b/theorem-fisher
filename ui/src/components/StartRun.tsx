@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, ended, type RunView } from "../api";
 import css from "./components.module.css";
@@ -26,6 +26,8 @@ export default function StartRun({
   const [run, setRun] = useState<RunView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const docInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!tag) return;
@@ -71,8 +73,32 @@ export default function StartRun({
     if (tag) api.stopTag(tag).catch(() => undefined);
   };
 
+  const attachDoc = async (file: File) => {
+    setError(null);
+    setUploading(true);
+    try {
+      const doc = await api.forensicsUploadDoc(file);
+      setCommand(doc.suggestedCommand);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUploading(false);
+      if (docInputRef.current) docInputRef.current.value = "";
+    }
+  };
+
   return (
     <form className={css.startRun} onSubmit={submit} aria-label="Start a run">
+      <input
+        ref={docInputRef}
+        type="file"
+        accept=".pdf,.tex,.md,.txt,.rst"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void attachDoc(f);
+        }}
+      />
       <label>
         Project directory
         <input
@@ -93,7 +119,15 @@ export default function StartRun({
         Command
         <input value={command} onChange={(e) => setCommand(e.target.value)} required spellCheck={false} />
       </label>
-      <button type="submit" disabled={busy}>
+      <button
+        type="button"
+        disabled={busy || uploading}
+        title="Upload a PDF, TeX, Markdown, or text document to prefill /autoformalize"
+        onClick={() => docInputRef.current?.click()}
+      >
+        {uploading ? "Uploading..." : "Attach doc"}
+      </button>
+      <button type="submit" disabled={busy || uploading}>
         Start
       </button>
       {busy && tag && !run?.session && (

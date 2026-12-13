@@ -120,7 +120,7 @@ serveOn want =
          bracket (newSearchEnv live root) stopSearches $ \search ->
           bracket (newCreateEnv live) stopCreates $ \creates ->
           bracket ((\c -> c {caClaude = pure (Just claude)}) <$> newClaudeAuthEnv (fxHome fx)) stopClaudeLogins $ \claudeEnv -> do
-          forensics <- newForensicsEnv
+          forensics <- newForensicsEnv (fxHome fx)
           putStrLn ("Fisher UI fixture: " <> T.unpack (uiUrl port (gToken gate)))
           putStrLn ("Search project: " <> proj)
           hFlush stdout

@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
+  ended,
   type ForensicsLoadResponse,
   type ForensicsNode,
   type ForensicsNodeDetail,
   type ForensicsPathResult,
   type ForensicsSubgraph,
+  type RunView,
+  type UploadedDoc,
 } from "../api";
 import { DeclarationGraph, NamespaceGraph } from "../components/ForensicsGraph";
 import css from "./forensics.module.css";
@@ -36,7 +39,20 @@ function flagExplanation(flag: string, aliasTargets: string[]): string {
   }
 }
 
+const DOC_EXTS = [".pdf", ".tex", ".md", ".txt", ".rst"];
+function isDocFile(name: string): boolean {
+  const lower = name.toLowerCase();
+  return DOC_EXTS.some((ext) => lower.endsWith(ext));
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export default function Forensics() {
+  const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const [pathInput, setPathInput] = useState(params.get("path") ?? "");
   const [loadedPath, setLoadedPath] = useState<string | null>(null);
@@ -47,6 +63,18 @@ export default function Forensics() {
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Uploaded document for autoformalization
+  const [stagedDoc, setStagedDoc] = useState<UploadedDoc | null>(null);
+  const [recentDocs, setRecentDocs] = useState<UploadedDoc[]>([]);
+  const [projects, setProjects] = useState<string[]>([]);
+  const [afProject, setAfProject] = useState("");
+  const [afWorkflow, setAfWorkflow] = useState<"/autoformalize" | "/formalize" | "/draft">("/autoformalize");
+  const [afNotes, setAfNotes] = useState("");
+  const [afBusy, setAfBusy] = useState(false);
+  const [afTag, setAfTag] = useState<string | null>(null);
+  const [afRun, setAfRun] = useState<RunView | null>(null);
+  const [afError, setAfError] = useState<string | null>(null);
 
   // View mode & slice controls
   const [mode, setMode] = useState<ViewMode>("cone");
@@ -109,17 +137,25 @@ export default function Forensics() {
   async function doUploadFiles(fileList: FileList | File[]) {
     const all = Array.from(fileList);
     if (all.length === 0) return;
-    const leanFiles = all.filter((f) => f.name.endsWith(".lean"));
-    if (leanFiles.length === 0) {
-      setError("Please select or drop at least one .lean file.");
+    const leanFiles = all.filter((f) => f.name.toLowerCase().endsWith(".lean"));
+    const docFiles = all.filter((f) => isDocFile(f.name));
+    if (leanFiles.length === 0 && docFiles.length === 0) {
+      setError("Unsupported file type. Drop .lean files for forensics, or .pdf / .tex / .md / .txt / .rst documents to autoformalize.");
       return;
     }
     setLoading(true);
     setError(null);
+    setAfError(null);
     try {
+      if (docFiles.length > 0 && leanFiles.length === 0) {
+        const doc = await api.forensicsUploadDoc(docFiles[0]);
+        setStagedDoc(doc);
+        setRecentDocs((prev) => [doc, ...prev.filter((d) => d.path !== doc.path)].slice(0, 12));
+        return;
+      }
       const payload = await Promise.all(
         leanFiles.map(async (f) => ({
-          path: (f.webkitRelativePath && f.webkitRelativePath.endsWith(".lean") ? f.webkitRelativePath : f.name),
+          path: f.webkitRelativePath && f.webkitRelativePath.endsWith(".lean") ? f.webkitRelativePath : f.name,
           content: await f.text(),
         })),
       );
@@ -139,11 +175,37 @@ export default function Forensics() {
       setFocusId(firstFocus);
       setSelectedId(firstFocus);
       setPathResult(null);
+      if (docFiles.length > 0) {
+        const doc = await api.forensicsUploadDoc(docFiles[0]);
+        setStagedDoc(doc);
+        setRecentDocs((prev) => [doc, ...prev.filter((d) => d.path !== doc.path)].slice(0, 12));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  async function startAutoformalize() {
+    if (!stagedDoc) return;
+    const proj = afProject.trim();
+    if (!proj) {
+      setAfError("Enter a Lean project directory (or create one via New project).");
+      return;
+    }
+    setAfError(null);
+    setAfRun(null);
+    setAfBusy(true);
+    const extra = afNotes.trim();
+    const cmd = `${afWorkflow} ${stagedDoc.path}${extra ? ` ${extra}` : ""}`;
+    try {
+      const r = await api.start(proj, cmd);
+      setAfTag(r.tag);
+    } catch (e) {
+      setAfError(e instanceof Error ? e.message : String(e));
+      setAfBusy(false);
     }
   }
 
@@ -176,14 +238,53 @@ export default function Forensics() {
     }
   }
 
-  // Auto-load if ?path=... is present in URL
+  // Auto-load ?path=... plus fetch known projects and recent uploaded docs
   useEffect(() => {
     const initialPath = params.get("path");
     if (initialPath && !loadedPath) {
       void doLoad(initialPath, false, params.get("focus"));
     }
+    api
+      .sessions()
+      .then((rows) => {
+        const ps = [...new Set(rows.map((s) => s.project).filter((p): p is string => Boolean(p)))].sort();
+        setProjects(ps);
+        if (ps.length > 0) setAfProject((cur) => cur || ps[0]);
+      })
+      .catch(() => {});
+    api
+      .forensicsUploads()
+      .then((r) => setRecentDocs(r.uploads))
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Poll started autoformalization run until its session appears
+  useEffect(() => {
+    if (!afTag) return;
+    let alive = true;
+    let timer: number | undefined;
+    const poll = () =>
+      api.tag(afTag).then(
+        (r) => {
+          if (!alive) return;
+          setAfRun(r);
+          if (r.session) navigate(`/live/${encodeURIComponent(r.session)}`);
+          else if (ended(r.status)) setAfBusy(false);
+          else timer = window.setTimeout(poll, 500);
+        },
+        (e: Error) => {
+          if (!alive) return;
+          setAfError(e.message);
+          setAfBusy(false);
+        },
+      );
+    poll();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [afTag, navigate]);
 
   // Fetch focused subgraph whenever cone controls change
   useEffect(() => {
@@ -311,21 +412,23 @@ export default function Forensics() {
     >
       {dragging && (
         <div className={css.dropOverlay} data-testid="forensics-drop-overlay">
-          <div className={css.dropOverlayCard}>Drop .lean file(s) to analyze</div>
+          <div className={css.dropOverlayCard}>
+            Drop .lean files for forensics, or .pdf / .tex / .md / .txt documents to autoformalize
+          </div>
         </div>
       )}
 
-      <h1>Proof Forensics</h1>
+      <h1>Proof Forensics &amp; Autoformalize</h1>
       <p className="muted" style={{ marginTop: 0 }}>
-        Inspect how Lean 4 definitions, lemmas, and theorems actually connect — separating{" "}
-        <strong>statement</strong> claims from <strong>body/proof</strong> dependencies and surfacing
-        integrity flags offline.
+        Inspect how Lean 4 definitions, lemmas, and theorems actually connect — or upload a paper/notes
+        (<code>.pdf</code>, <code>.tex</code>, <code>.md</code>, <code>.txt</code>) to launch{" "}
+        <code>/autoformalize</code>.
       </p>
 
       <input
         ref={fileInputRef}
         type="file"
-        accept=".lean"
+        accept=".lean,.pdf,.tex,.md,.txt,.rst"
         multiple
         className={css.hiddenInput}
         data-testid="forensics-file-input"
@@ -359,7 +462,7 @@ export default function Forensics() {
           data-testid="forensics-upload-btn"
           onClick={() => fileInputRef.current?.click()}
         >
-          Upload .lean
+          Upload file(s)
         </button>
         {loadedPath && !isUploaded && (
           <button
@@ -375,26 +478,145 @@ export default function Forensics() {
 
       {error && <div className={css.error}>{error}</div>}
 
-      {!summary && !loading && (
-        <div
-          className={`${css.dropZone} ${dragging ? css.dropZoneActive : ""}`}
-          role="button"
-          tabIndex={0}
-          data-testid="forensics-dropzone"
-          onClick={() => fileInputRef.current?.click()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              fileInputRef.current?.click();
-            }
-          }}
-        >
-          <div className={css.dropZoneTitle}>Drag &amp; drop Lean 4 file(s) here, or click to upload</div>
-          <div className={css.dropZoneHint}>
-            Supports single standalone <code>.lean</code> files or multiple <code>.lean</code> files at once — analyzed
-            in memory without needing a Lean toolchain.
+      {stagedDoc && (
+        <section className={css.docCard} data-testid="forensics-autoformalize-card">
+          <div className={css.docCardHead}>
+            <div>
+              <span className={css.docTitle}>{stagedDoc.name}</span>{" "}
+              <span className="muted" style={{ fontSize: "0.78rem" }}>
+                ({formatBytes(stagedDoc.size)} · saved for autoformalization)
+              </span>
+            </div>
+            <button type="button" className={css.btn} onClick={() => setStagedDoc(null)}>
+              Dismiss
+            </button>
           </div>
-        </div>
+
+          <div className="muted" style={{ fontSize: "0.76rem", overflowWrap: "anywhere" }}>
+            Path: <code>{stagedDoc.path}</code>
+          </div>
+
+          {stagedDoc.preview && <pre className={css.docPreview}>{stagedDoc.preview}</pre>}
+
+          <div className={css.docForm}>
+            <label className={css.docField}>
+              Target Lean project directory
+              <input
+                type="text"
+                list="forensics-projects"
+                className={css.input}
+                placeholder="/path/to/lean-project"
+                value={afProject}
+                onChange={(e) => setAfProject(e.target.value)}
+              />
+              <datalist id="forensics-projects">
+                {projects.map((p) => (
+                  <option key={p} value={p} />
+                ))}
+              </datalist>
+            </label>
+
+            <label className={css.docFieldSmall}>
+              Workflow
+              <select
+                className={css.select}
+                value={afWorkflow}
+                onChange={(e) => setAfWorkflow(e.target.value as "/autoformalize" | "/formalize" | "/draft")}
+              >
+                <option value="/autoformalize">/autoformalize (autonomous)</option>
+                <option value="/formalize">/formalize (interactive)</option>
+                <option value="/draft">/draft (skeleton only)</option>
+              </select>
+            </label>
+
+            <label className={css.docField}>
+              Optional focus / instructions
+              <input
+                type="text"
+                className={css.input}
+                placeholder="e.g. Formalize Theorem 2.1 and Lemma 2.2"
+                value={afNotes}
+                onChange={(e) => setAfNotes(e.target.value)}
+              />
+            </label>
+
+            <button
+              type="button"
+              className={`${css.btn} ${css.btnPrimary}`}
+              disabled={afBusy}
+              data-testid="forensics-start-autoformalize"
+              onClick={() => void startAutoformalize()}
+            >
+              {afBusy ? "Starting…" : "Start Autoformalization"}
+            </button>
+          </div>
+
+          <div className="muted" style={{ fontSize: "0.76rem" }}>
+            Need a fresh Lean project first? <Link to="/new">Create a new project</Link>.
+          </div>
+
+          {afBusy && afTag && !afRun?.session && (
+            <div className="muted" style={{ fontSize: "0.78rem" }}>
+              Starting run <code>{afTag}</code>…{" "}
+              <button type="button" className={css.linkChip} onClick={() => void api.stopTag(afTag).catch(() => {})}>
+                Cancel
+              </button>
+            </div>
+          )}
+
+          {afRun && !afRun.session && ended(afRun.status) && (
+            <div className={css.error}>
+              Run ended ({afRun.status}) before starting a session.{afRun.log ? ` Log: ${afRun.log}` : ""}
+            </div>
+          )}
+
+          {afError && <div className={css.error}>{afError}</div>}
+        </section>
+      )}
+
+      {!summary && !stagedDoc && !loading && (
+        <>
+          <div
+            className={`${css.dropZone} ${dragging ? css.dropZoneActive : ""}`}
+            role="button"
+            tabIndex={0}
+            data-testid="forensics-dropzone"
+            onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+          >
+            <div className={css.dropZoneTitle}>
+              Drag &amp; drop Lean 4 files or documents here, or click to upload
+            </div>
+            <div className={css.dropZoneHint}>
+              Drop <code>.lean</code> file(s) to inspect their proof dependency graph, or drop{" "}
+              <code>.pdf</code>, <code>.tex</code>, <code>.md</code>, <code>.txt</code>, or <code>.rst</code>{" "}
+              documents to launch <code>/autoformalize</code>.
+            </div>
+          </div>
+
+          {recentDocs.length > 0 && (
+            <div className={css.recentDocs}>
+              <strong>Recent uploaded documents for autoformalization:</strong>
+              <div className={css.recentDocsList}>
+                {recentDocs.slice(0, 8).map((d) => (
+                  <button
+                    key={d.path}
+                    type="button"
+                    className={css.linkChip}
+                    onClick={() => setStagedDoc(d)}
+                  >
+                    {d.name} ({formatBytes(d.size)})
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {summary && (
