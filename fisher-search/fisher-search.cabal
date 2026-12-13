@@ -23,6 +23,7 @@ library
       Fisher.Learn.Mine
       Fisher.Learn.Mistakes
       Fisher.Learn.Policy
+      Fisher.Learn.Sleep
       Fisher.Learn.Stats
       Fisher.Role.Agent
       Fisher.Role.AtcGate
@@ -105,6 +106,7 @@ test-suite fisher-search-test
       Fisher.Learn.MineSpec
       Fisher.Learn.MistakesSpec
       Fisher.Learn.PolicySpec
+      Fisher.Learn.SleepSpec
       Fisher.Learn.StatsSpec
       Fisher.Role.AgentSpec
       Fisher.Role.AtcGateSpec

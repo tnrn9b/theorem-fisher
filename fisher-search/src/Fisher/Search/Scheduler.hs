@@ -66,6 +66,7 @@ module Fisher.Search.Scheduler
   , partialStart
   , keptPartial
   , pickLaunch
+  , orderGoalsBy
   , goalBackends
   , goalTiers
   , goalTactics
@@ -84,7 +85,7 @@ import Data.Char (isDigit)
 import Data.List (elemIndex, intersperse, nub, sortOn)
 import qualified Data.Map.Strict as Map
 import Control.Applicative ((<|>))
-import Data.Maybe (fromMaybe, isJust, listToMaybe, maybeToList)
+import Data.Maybe (fromMaybe, isJust, listToMaybe, mapMaybe, maybeToList)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -136,6 +137,9 @@ data SearchConfig = SearchConfig
   -- the policy's lower one ('gpAttemptSecs'): a goal whose budget is
   -- below it logs a 'PolicyApplied' of knob @attempt_secs@ at its first
   -- launch. The scheduler itself times no attempt.
+  , scGoalOrder :: [Text]
+  -- ^ optional priority ordering of open goal names; listed goals are
+  -- worked first, followed by any remaining open goals in file order
   }
   deriving (Eq, Show)
 
@@ -143,7 +147,20 @@ defaultSearchConfig :: SearchConfig
 defaultSearchConfig = SearchConfig
   { scBackends = ["claude-code", nativeBackend], scSlots = 4, scMaxAttempts = 3, scBudget = 7200, scParallelPerGoal = True
   , scTiers = [], scControl = False, scUntiered = [], scGoalPolicy = Map.empty, scPolicyLogged = True
-  , scAttemptSecs = Nothing }
+  , scAttemptSecs = Nothing, scGoalOrder = [] }
+
+-- | Order declarations by a priority list of goal names: declarations whose
+-- 'dName' appears in @prio@ come first (in @prio@'s order, deduplicated,
+-- ignoring unknown names), followed by all remaining declarations in their
+-- original order.
+orderGoalsBy :: [Text] -> [Decl] -> [Decl]
+orderGoalsBy [] decls = decls
+orderGoalsBy prio decls =
+  let byName = Map.fromListWith (\_ first -> first) [(dName d, d) | d <- decls]
+      chosen = mapMaybe (`Map.lookup` byName) (nub prio)
+      chosenSet = Set.fromList (map dName chosen)
+      rest = [d | d <- decls, not (Set.member (dName d) chosenSet)]
+   in chosen <> rest
 
 -- | The arms of a knob for a goal: the policy's that are configured, in
 -- its order, once each; the configured arms when none is.
@@ -484,7 +501,7 @@ keptPartial g start rp old
 -- budget is spent.
 runSearch :: SearchConfig -> SearchEnv -> Text -> IO (Either Text SearchReport)
 runSearch cfg env base0 = do
-  let order = map dName (openGoals base0)
+  let order = map dName (orderGoalsBy (scGoalOrder cfg) (openGoals base0))
       orch = seOrch env
   types0 <- goalTypes (seLean env) (seRoot env) (seRel env) base0 order
   case types0 of

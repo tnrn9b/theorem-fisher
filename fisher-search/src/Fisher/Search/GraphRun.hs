@@ -86,7 +86,7 @@ import Fisher.Search.Retrieval
 import Fisher.Search.Review (SplitVerdict (..))
 import Fisher.Search.Scheduler
   ( AttemptRecord (..), plainRecord, AttemptResult (..), AttemptSpec (..), AutoEnv (..), AutoTrack (..), Event (..), SearchEnv (..)
-  , autoStep, keptPartial, noAutoTrack, partialStart, priceCancelled, runToEnd, stallNote, trackRan )
+  , autoStep, keptPartial, noAutoTrack, orderGoalsBy, partialStart, priceCancelled, runToEnd, stallNote, trackRan )
 import Fisher.Search.Sketch
 import Fisher.Search.Split (Message)
 import Fisher.Search.Verify
@@ -107,12 +107,16 @@ data GraphConfig = GraphConfig
   -- ^ the compute controller is on
   , gcStructuredBoard :: Bool
   -- ^ append a runtime-stamped @"proof_results"@ table to worker and planner briefs
+  , gcGoalOrder :: [Text]
+  -- ^ optional priority ordering of initial root open goal names; listed
+  -- roots come first, followed by any remaining open goals in file order
   }
   deriving (Eq, Show)
 
 defaultGraphConfig :: GraphConfig
 defaultGraphConfig = GraphConfig
-  { gcSlots = 4, gcMaxDepth = 3, gcMaxSplits = 2, gcCapUsd = 25, gcBudget = 7200, gcTiers = [], gcControl = False, gcStructuredBoard = False }
+  { gcSlots = 4, gcMaxDepth = 3, gcMaxSplits = 2, gcCapUsd = 25, gcBudget = 7200, gcTiers = [], gcControl = False, gcStructuredBoard = False
+  , gcGoalOrder = [] }
 
 -- | The planner's and the verifier's model: the last tier when tiers are
 -- set, else the model given (@--model@).
@@ -366,7 +370,7 @@ runGraph = runGraphWithGate Nothing
 runGraphWithGate :: Maybe AskGate -> GraphConfig -> GraphEnv -> Text -> IO (Either Text GraphReport)
 runGraphWithGate mGate cfg env base0 = do
   let se = geSearch env
-      order = map dName (openGoals base0)
+      order = map dName (orderGoalsBy (gcGoalOrder cfg) (openGoals base0))
   types0 <- goalTypes (seLean se) (seRoot se) (seRel se) base0 order
   case types0 of
     Left e -> pure (Left e)

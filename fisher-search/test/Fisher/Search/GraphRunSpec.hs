@@ -76,7 +76,24 @@ judge leanRun original final goal = withSystemTempDirectory "judge" $ \root -> d
       NotSpliced e -> pure (C.Rejected (T.pack (show e)))
 
 spec :: Spec
-spec = runGraphSpec >> controllerSpec >> failureNoteSpec
+spec = runGraphSpec >> controllerSpec >> failureNoteSpec >> goalOrderSpec
+
+goalOrderSpec :: Spec
+goalOrderSpec = describe "priority goal ordering" $ do
+  it "orderGoalsBy prioritizes listed goals, deduplicates, ignores unknowns, and preserves remaining order" $ do
+    let mkDecl n = Decl n False 0 0 0 1 ("theorem " <> n <> " : True := by") "sorry"
+        decls = [mkDecl "a", mkDecl "b", mkDecl "c"]
+    map dName (orderGoalsBy ["b", "z"] decls) `shouldBe` ["b", "a", "c"]
+    map dName (orderGoalsBy ["c", "c", "a", "missing"] decls) `shouldBe` ["c", "a", "b"]
+    map dName (orderGoalsBy [] decls) `shouldBe` ["a", "b", "c"]
+
+  it "runGraph adds and launches roots in gcGoalOrder priority while still closing remaining roots" $ do
+    let c = cfg {gcSlots = 1, gcGoalOrder = ["r2", "nonexistent"]}
+    o <- runG c twoRoots [("r1", [ok]), ("r2", [ok])] []
+    grClosedRoots (oRep o) `shouldBe` 2
+    take 2 (oEvents o) `shouldBe` [NodeAdded 0 1 "r2" 0, NodeAdded 0 2 "r1" 0]
+    let launches = [t | t <- tags o, "launch " `T.isPrefixOf` t]
+    launches `shouldBe` ["launch r2", "launch r1"]
 
 -- | A failure line's note keeps the bytes of the whole note put on one line,
 -- whatever constructor takes its rest.
