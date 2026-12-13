@@ -107,6 +107,9 @@ module Fisher.Cli.Search
   , nativeSearchDefaults
   , parseRun
   , checkGraph
+  , graphAllowedFor
+  , applyStagePlanToRunArgs
+  , runSingleSearchStage
   , withBrief
   , askResult
   , judgeAskResult
@@ -238,7 +241,7 @@ import Data.Aeson.Encode.Pretty (encodePretty)
 import Data.Aeson.Types (Pair)
 import Data.IORef
 import Data.List (isPrefixOf, nub)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Scientific (toRealFloat)
 import System.Environment (getArgs)
 import qualified Data.Text.IO as TIO
@@ -262,21 +265,37 @@ import Numeric (showFFloat)
 
 import Fisher.Cli.Drift (lookupEnvOrDotenv, withDriftScorer)
 import Fisher.Cli.Launch (liveInputs)
+import Fisher.Cli.WakeSleep
+  ( WakeSleepHooks (..)
+  , WakeSleepOpts (..)
+  , WakeStageResult (..)
+  , campaignApplyAllowed
+  , defaultWakeSleepOpts
+  , renderCampaignLines
+  , runWakeSleepCampaign
+  )
 import Fisher.Cli.Watch
 import Fisher.Cli.Mine (lessonsConfigOn, lessonsEventFrom, lessonsJudgeOn, lessonsWarn, mineEnvFor, withLessons)
 import Fisher.Cli.Rlm (liveModelFor)
 import Fisher.Cli.SearchLsp (openLsp)
 import Fisher.LLM.Auth.Config (loadConfigPy, modelConfig)
+import Fisher.LLM.Auth.Env (loadDotenvIntoSys)
+import Fisher.LLM.Auth.Error (formatRuntimeProviderError)
+import Fisher.LLM.Auth.Resolve (defaultRuntimeRequest, resolveRuntimeProvider)
 import Fisher.LLM.Auth.Sha256 (sha256Hex)
-import Fisher.LLM.Http (Transport, tlsTransport)
-import Fisher.LLM.Normalize (Usage (..))
+import Fisher.LLM.Client (CallResult (..), callModel)
+import Fisher.LLM.Errors (errorClass, errorText)
+import Fisher.LLM.Http (Transport, systemRuntime, tlsTransport)
+import Fisher.LLM.Normalize (Usage (..), oMessage)
+import Fisher.LLM.Prepare (PrepareInput (..), prepareMessages)
 import Fisher.LLM.Sys (Sys (..))
 import Fisher.LLM.SysIO (newSysIO)
 import Fisher.LLM.Types (ToolCallingMode (..), parseToolCallingMode, toolCallingModeName)
+import qualified Fisher.LLM.Types as LlmTypes
 import Fisher.Config (getPath, loadConfigAt, nativeProviderName)
 import Fisher.Paths (fisherDirName, getFisherHome)
 import Fisher.Project (InitOptions (..), defaultInitOptions, initializeProject)
-import Fisher.Py.Value (PyVal (..), get)
+import Fisher.Py.Value (PyVal (..), get, obj, pyStrOf)
 import Fisher.RLM.Types (Model, ModelError (..), Reply (..))
 import Fisher.Role (PromptPart, Role (..), partText)
 import Fisher.Role.Agent (AskGate)
@@ -304,11 +323,13 @@ import Fisher.Agent.UiHooks (runlogGuard, runlogWarn)
 import Fisher.Learn.Drift (loadSearchEpisode, scoreEpisodeWith, summarizeEpisodes)
 import Fisher.Learn.Policy (Defaults (..), GoalPolicy (..), Policy (..), computePolicy, exploreNow, policyDiff, policyFor, policyPath, readPolicy, writePolicy)
 import Fisher.Learn.Mine (judgeCostEstimate, mineReportJson, mineRunWithGate)
+import Fisher.Learn.Sleep (SleepEnv (..), SleepOpts (..), SleepReport (..), defaultSleepOpts, renderSleepReportLines, runSleep)
 import Fisher.Search.GraphJobs (Ask)
 import Fisher.Learn.Stats (Level (..), Stats (..), loadStats, shapeAttempts)
-import Fisher.Runlog (Capture (..), GoalRow (..), NewRun (..), RunEnd (..), RunKind (..), RunRow (..), Runlog, closeRunlog, endRun, event, getRun, openRunlog, projectKeyOf, recordPolicyChange, runlogPath, startRun, upsertGoal)
+import Fisher.Runlog (Capture (..), GoalRow (..), NewRun (..), RunEnd (..), RunKind (..), RunRow (..), Runlog, closeRunlog, endRun, event, getRun, openRunlog, projectKeyOf, recordPolicyChange, runlogPath, startRun, upsertGoal, withRunlog)
 import Fisher.Search.Outcome (outcomeClass)
 import Fisher.Search.Shape (renderShape, shapeOf)
+import Fisher.Search.StagePlan (StageContext (..), StageMode (..), StagePlan (..), planNextStage, renderStageMode, stagePlanResponseSchema)
 import Fisher.Search.Stream (StreamEvent (..), streamEvents)
 import Fisher.Search.Controller (StallRule (..), Stop (..), StopReason (..), defaultStallRule, stopReasonText)
 import Fisher.Search.Graph (Graph (..), Node (..), NodeId)
@@ -514,6 +535,22 @@ data RunArgs = RunArgs
   -- ^ @--stall-rde FLOAT@: RDE threshold for drift-guided stall escalation
   , raToolCalling :: Maybe ToolCallingMode
   -- ^ @--tool-calling monolithic|two_stage@: force tool-calling mode for native workers
+  , raWakeSleep :: Bool
+  -- ^ @--wake-sleep@: multi-stage Wake -> Sleep -> Plan campaign loop
+  , raCycles :: Int
+  -- ^ @--cycles N@: maximum Wake/Sleep cycles (default 3)
+  , raStageMinutes :: Maybe Int
+  -- ^ @--stage-minutes M@: per-stage budget override in minutes
+  , raMaxIdleCycles :: Int
+  -- ^ @--max-idle-cycles K@: stop after K consecutive zero-close stages (default 2)
+  , raPlanLlm :: Bool
+  -- ^ @--plan-llm@: opt-in LLM stage planner over the deterministic heuristic
+  , raWakeSleepFlags :: Bool
+  -- ^ one of @--cycles@, @--stage-minutes@, @--max-idle-cycles@, or @--plan-llm@ was given
+  , raCapUsdGiven :: Bool
+  -- ^ @--cap-usd@ was on the command line
+  , raFocusGoals :: Maybe [T.Text]
+  -- ^ optional priority goal ordering from a 'StagePlan'
   }
   deriving (Eq, Show)
 
@@ -525,6 +562,7 @@ defaultRunArgs = RunArgs Nothing ["claude-code", nativeBackend] 4 7200 1200 40 3
                          False True True True Nothing Nothing False
                          False False False False Nothing Nothing Nothing False
                          Map.empty Nothing True False False False True False Nothing Nothing
+                         False 3 Nothing 2 False False False Nothing
 
 runUsage :: IO a
 runUsage = do
@@ -548,6 +586,8 @@ runUsageText = unlines
     , "                          [--max-turns 40] [--native-decide] [--allow AXIOM]... [--out DIR] [--apply]"
     , "                          [--tiers M1,M2,...] [--no-cascade] [--stall-turns 8] [--stall-dollars 1.50] [--stall-rde FLOAT]"
     , "                          [--no-early-stop]"
+    , "       fisher search FILE --wake-sleep [--cycles 3] [--stage-minutes M] [--max-idle-cycles 2] [--plan-llm]"
+    , "                          [flat and/or --graph options; writes campaign.json, stage-NN/, and base.lean]"
     , "       both take [--auto | --no-auto] [--no-repair] [--no-disprove] [--auto-tactics A,B,...] [--auto-seconds 60]"
     , "                 [--repair-seconds 120] [--auto-warmup-seconds 600]"
     , "                 [--no-retrieval] [--no-library] [--facts N] [--facts-chars N] [--library-dir DIR]"
@@ -588,7 +628,12 @@ parseRun args a = case args of
   "--graph" : r -> parseRun r a {raGraph = True}
   "--max-depth" : v : r | [(n, "")] <- reads v, n >= 0 -> parseRun r a {raMaxDepth = n, raGraphFlags = True, raMaxDepthGiven = True}
   "--max-splits" : v : r | [(n, "")] <- reads v, n >= 0 -> parseRun r a {raMaxSplits = n, raGraphFlags = True, raMaxSplitsGiven = True}
-  "--cap-usd" : v : r | [(x, "")] <- reads v, x > 0 -> parseRun r a {raCapUsd = x, raGraphFlags = True}
+  "--cap-usd" : v : r | [(x, "")] <- reads v, x > 0, not (isNaN x), not (isInfinite x) -> parseRun r a {raCapUsd = x, raGraphFlags = True, raCapUsdGiven = True}
+  "--wake-sleep" : r -> parseRun r a {raWakeSleep = True}
+  "--cycles" : v : r | [(n, "")] <- reads v, n > 0 -> parseRun r a {raCycles = n, raWakeSleepFlags = True}
+  "--stage-minutes" : v : r | [(n, "")] <- reads v, n > 0 -> parseRun r a {raStageMinutes = Just n, raWakeSleepFlags = True}
+  "--max-idle-cycles" : v : r | [(n, "")] <- reads v, n > 0 -> parseRun r a {raMaxIdleCycles = n, raWakeSleepFlags = True}
+  "--plan-llm" : r -> parseRun r a {raPlanLlm = True, raWakeSleepFlags = True}
   "--curiosity" : v : r | Right lvl <- parseDial (T.pack v) -> parseRun r a {raCuriosity = Just lvl}
   "--parallelism" : v : r | Right lvl <- parseDial (T.pack v) -> parseRun r a {raParallelism = Just lvl}
   "--independence" : v : r | Right lvl <- parseDial (T.pack v) -> parseRun r a {raIndependence = Just lvl}
@@ -818,7 +863,8 @@ searchConfigFor ra0 c =
         { scBackends = raBackends ra, scSlots = raSlots ra, scMaxAttempts = raMaxAttempts ra, scBudget = raBudget ra
         , scParallelPerGoal = raParallelPerGoal ra, scTiers = cTiers c, scControl = cControl c
         , scUntiered = filter (not . isNative) (raBackends ra)
-        , scGoalPolicy = Map.empty, scPolicyLogged = True, scAttemptSecs = Just (raAttemptSecs ra) }
+        , scGoalPolicy = Map.empty, scPolicyLogged = True, scAttemptSecs = Just (raAttemptSecs ra)
+        , scGoalOrder = fromMaybe [] (raFocusGoals ra) }
 
 -- | The lemma-graph search's settings, applying behavior dial defaults
 -- where no explicit override flag was given.
@@ -834,7 +880,41 @@ graphConfigFor ra0 c =
         , gcTiers = cTiers c
         , gcControl = cControl c
         , gcStructuredBoard = raStructuredBoard ra
+        , gcGoalOrder = fromMaybe [] (raFocusGoals ra)
         }
+
+-- | Whether a @--wake-sleep@ campaign may escalate to @--graph@ mode without
+-- overriding explicit user CLI flags: allowed iff neither @--one-per-goal@
+-- nor explicit non-native @--backends@ was passed.
+graphAllowedFor :: RunArgs -> Bool
+graphAllowedFor ra =
+  not (raOnePerGoalGiven ra)
+    && (not (raBackendsGiven ra) || (not (null (raBackends ra)) && all isNative (raBackends ra)))
+
+-- | Apply a 'StagePlan' onto base 'RunArgs' while strictly preserving
+-- explicit user CLI overrides (@--parallel@, @--max-depth@, @--max-splits@,
+-- @--parallelism@, @--independence@, @--atc-gate@, @--stall-rde@,
+-- @--backends@, @--one-per-goal@).
+applyStagePlanToRunArgs :: RunArgs -> StagePlan -> RunArgs
+applyStagePlanToRunArgs base plan =
+  let stageGraph = spMode plan == StageGraph && graphAllowedFor base
+      backends' =
+        if stageGraph
+          then [nativeBackend]
+          else raBackends base
+      ra' =
+        base
+          { raBudget = fromIntegral (max 1 (spStageMinutes plan) * 60)
+          , raGraph = stageGraph
+          , raBackends = backends'
+          , raCuriosity = if stageGraph then raCuriosity base <|> Just (bdCuriosity (spDials plan)) else raCuriosity base
+          , raParallelism = if raSlotsGiven base then raParallelism base else raParallelism base <|> Just (bdParallelism (spDials plan))
+          , raIndependence = raIndependence base <|> Just (bdIndependence (spDials plan))
+          , raAtcGate = raAtcGate base <|> spAtcGate plan
+          , raStallRde = raStallRde base <|> spStallRde plan
+          , raFocusGoals = if null (spFocusGoals plan) then Nothing else Just (spFocusGoals plan)
+          }
+   in applyDialDefaults ra'
 
 -- | The automation's settings, or Nothing with @--no-auto@ (today's search).
 autoConfig :: RunArgs -> Maybe AutoConfig
@@ -1249,24 +1329,39 @@ checkGraph :: RunArgs -> Either T.Text RunArgs
 checkGraph ra
   | b : _ <- filter (`notElem` knownBackends) (raBackends ra <> maybe [] pure (raSingle ra)) =
       Left ("unknown backend `" <> b <> "`; the backends are: " <> T.intercalate ", " knownBackends)
+  | raWakeSleepFlags ra && not (raWakeSleep ra) =
+      Left "--cycles, --stage-minutes, --max-idle-cycles and --plan-llm need --wake-sleep"
+  | raWakeSleep ra, bad@(_ : _) <- wakeSleepRefused =
+      Left ("--wake-sleep does not take " <> T.intercalate ", " bad)
   | isJust (raReplay ra), bad@(_ : _) <- replayRefused =
       Left ("--replay does not take " <> T.intercalate ", " bad <> ": a replay writes nothing and replays the flat search only")
   | isJust (raRecord ra) && raGraph ra = Left "--record does not take --graph: only the flat search is recorded"
   | isJust (raTiers ra) && Map.member Worker (raRoleModels ra) =
       Left "--worker-model cannot be combined with --tiers"
   | not (raGraph ra) =
-      if raGraphFlags ra
-        then Left "--max-depth, --max-splits and --cap-usd need --graph"
-        else if raStructuredBoard ra
-          then Left "--structured-board needs --graph"
-          else if isJust (raCuriosity ra)
-            then Left "--curiosity needs --graph"
-            else if Map.member Planner (raRoleModels ra) || Map.member Verifier (raRoleModels ra)
-              then Left "--planner-model and --verifier-model need --graph"
-              else Right (applyDialDefaults ra)
+      if raWakeSleep ra
+        then Right (applyDialDefaults ra)
+        else if raGraphFlags ra
+          then Left "--max-depth, --max-splits and --cap-usd need --graph"
+          else if raStructuredBoard ra
+            then Left "--structured-board needs --graph"
+            else if isJust (raCuriosity ra)
+              then Left "--curiosity needs --graph"
+              else if Map.member Planner (raRoleModels ra) || Map.member Verifier (raRoleModels ra)
+                then Left "--planner-model and --verifier-model need --graph"
+                else Right (applyDialDefaults ra)
   | raSingle ra /= Nothing || raOnePerGoalGiven ra = Left "--graph does not take --single or --one-per-goal"
   | otherwise = (\bs -> applyDialDefaults ra {raBackends = bs}) <$> graphBackends (if raBackendsGiven ra then Just (raBackends ra) else Nothing)
   where
+    wakeSleepRefused =
+      [ f
+      | (f, True) <-
+          [ ("--single", isJust (raSingle ra))
+          , ("--replay", isJust (raReplay ra))
+          , ("--record", isJust (raRecord ra))
+          , ("--print-facts", raPrintFacts ra)
+          ]
+      ]
     replayRefused =
       [f | (f, True) <- [("--apply", raApply ra), ("--graph", raGraph ra), ("--out", isJust (raOut ra)), ("--record", isJust (raRecord ra))]]
 
@@ -1304,22 +1399,239 @@ runMain ra0 file0 = do
   termToException
   file <- makeAbsolute file0
   root <- lakeRoot file >>= maybe (hPutStrLn stderr ("no lakefile above " <> file) >> exitWith (ExitFailure 2)) pure
-  let rel = makeRelative root file
   onDisk <- readUtf8 file
+  stamp <- formatTime defaultTimeLocale "%Y%m%d-%H%M%S" <$> getZonedTime
+  home <- getHomeDirectory
+  outDir <- searchRunDir home stamp (raOut ra0)
+  if raWakeSleep ra0
+    then wakeSleepMain ra0 file root onDisk outDir
+    else void (runSingleSearchStage True ra0 file root onDisk outDir)
+
+-- | Multi-stage @fisher search FILE --wake-sleep@ campaign driver.
+-- Runs Wake -> Sleep -> Plan cycles via 'runWakeSleepCampaign', carries
+-- Stage @(k - 1)@'s kernel-verified @base.lean@ forward to Stage @k@, delegates
+-- lesson mining and policy refresh exclusively to in-campaign 'runSleep', and
+-- guards @--apply@ with 'campaignApplyAllowed' before writing back over @FILE@.
+wakeSleepMain :: RunArgs -> FilePath -> FilePath -> T.Text -> FilePath -> IO ()
+wakeSleepMain ra0 file root onDisk campaignDir = do
+  liLive <- liveInputs
+  let cfg = liConfig liLive
+      fisherHome = mFisherHome (liMachine liLive)
+      raBase = nativeSearchDefaults cfg (Map.toList (liBaseEnv liLive)) ra0
+      configTiers = searchTiersConfig cfg
+      effectiveTiers = fromMaybe configTiers (raTiers raBase)
+      capOpt =
+        if raCapUsdGiven raBase || raGraph raBase
+          then Just (raCapUsd raBase)
+          else Nothing
+      wsOpts =
+        defaultWakeSleepOpts
+          { wsCycles = raCycles raBase
+          , wsStageMinutes = raStageMinutes raBase
+          , wsMaxIdleCycles = raMaxIdleCycles raBase
+          , wsPlanLlm = raPlanLlm raBase
+          , wsTotalBudgetSecs = raBudget raBase
+          , wsCapUsd = capOpt
+          , wsInitialMode = if raGraph raBase then StageGraph else StageFlat
+          , wsInitialDials = effectiveDials raBase
+          , wsGraphAllowed = graphAllowedFor raBase
+          }
+  spentRef <- newIORef (0.0 :: Double)
+  lastStageArgsRef <- newIORef raBase
+  let runWake k plan stageDir currentBase = do
+        spentSoFar <- readIORef spentRef
+        let stageRa0 = (applyStagePlanToRunArgs raBase plan) {raApply = False, raWakeSleep = False}
+            stageRa = case capOpt of
+              Just totalCap -> stageRa0 {raCapUsd = max 0.01 (totalCap - spentSoFar)}
+              Nothing -> stageRa0
+        writeIORef lastStageArgsRef stageRa
+        sayOut
+          ( "=== wake-sleep stage "
+              <> T.pack (show k)
+              <> "/"
+              <> T.pack (show (wsCycles wsOpts))
+              <> " ["
+              <> renderStageMode (spMode plan)
+              <> ", "
+              <> T.pack (show (spStageMinutes plan))
+              <> "m, "
+              <> spSource plan
+              <> "] ==="
+          )
+        sayOut ("plan: " <> spRationale plan)
+        res <- runSingleSearchStage False stageRa file root currentBase stageDir
+        modifyIORef' spentRef (+ max 0 (wsrSpentUsd res))
+        pure res
+
+      runSleepStage _k res = do
+        stageRa <- readIORef lastStageArgsRef
+        let lessonsOn = lessonsEnabled stageRa cfg
+            learnOn = learnEnabled stageRa cfg
+            projKey = projectKeyOf root
+            casc = cascadeFor stageRa configTiers
+            judgeModelOpt = case Map.lookup Judge (raRoleModels stageRa) of
+              Just jm -> Just jm
+              Nothing
+                | Map.member Worker (raRoleModels stageRa) && isNothing (raTiers stageRa) ->
+                    plannerModel effectiveTiers (raModel stageRa)
+                | otherwise -> plannerModel (cTiers casc) (cModel casc)
+        r <- try @SomeException $ do
+          mJudge <- if lessonsOn && lessonsJudgeOn cfg then liveJudgeModel judgeModelOpt else pure Nothing
+          withRunlog (runlogPath fisherHome) $ \rl ->
+            withOptionalAtcGate stageRa cfg fisherHome tlsTransport (lookupEnvOrDotenv fisherHome) $ \mGate ->
+              withDriftScorer fisherHome cfg False tlsTransport (lookupEnvOrDotenv fisherHome) $ \enc mOps _ -> do
+                let senv =
+                      SleepEnv
+                        { seRunlog = rl
+                        , seHome = fisherHome
+                        , seConfig = cfg
+                        , seNow = clockNow
+                        , seDefaults = savedDefaults cfg
+                        , seJudge = mJudge
+                        , seAskGate = atcAskGate <$> mGate
+                        , seEncoder = enc
+                        , seRoleOps = mOps
+                        }
+                    sopts =
+                      defaultSleepOpts
+                        { slSince = Nothing
+                        , slRunId = Just (wsrRunId res)
+                        , slDryRun = False
+                        , slUseJudge = lessonsJudgeOn cfg
+                        , slMineLessons = lessonsOn
+                        , slUpdatePolicy = learnOn
+                        }
+                rep <- runSleep senv sopts [(projKey, root)]
+                mapM_ sayOut (renderSleepReportLines rep)
+                pure (listToMaybe (srProjects rep))
+        case r of
+          Right mSummary -> pure mSummary
+          Left e
+            | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
+            | otherwise -> do
+                hPutStrLn stderr ("fisher: wake-sleep: sleep consolidation failed: " <> take 300 (displayException e))
+                pure Nothing
+
+      planStage ctx =
+        if raPlanLlm raBase && not (null (scHistory ctx))
+          then planNextStage (Just (callStagePlanLlm raBase effectiveTiers)) ctx
+          else planNextStage Nothing ctx
+
+      hooks =
+        WakeSleepHooks
+          { wshRunWake = runWake
+          , wshRunSleep = runSleepStage
+          , wshPlanNext = planStage
+          , wshClockNow = clockNow
+          , wshOnStage = \_ -> pure ()
+          }
+
+  rep <- runWakeSleepCampaign hooks wsOpts file campaignDir onDisk
+  mapM_ sayOut (renderCampaignLines rep)
+  when (raApply raBase) $ do
+    finalBase <- readUtf8 (campaignDir </> "base.lean")
+    if campaignApplyAllowed onDisk finalBase
+      then do
+        BS.writeFile file (TE.encodeUtf8 finalBase)
+        sayOut ("applied campaign merged file to " <> T.pack file)
+      else do
+        let origNames = Set.fromList (map dName (declarations onDisk))
+            extraOpen = [dName d | d <- openGoals finalBase, not (Set.member (dName d) origNames)]
+        sayOut
+          ( "not applied: "
+              <> T.pack (show (length extraOpen))
+              <> " synthetic split lemma(s) still contain sorry; merged file "
+              <> T.pack (campaignDir </> "base.lean")
+          )
+
+stagePlanResponseFormat :: PyVal
+stagePlanResponseFormat =
+  obj
+    [ ("type", PStr "json_schema")
+    , ( "json_schema"
+      , obj
+          [ ("name", PStr "fisher_stage_plan")
+          , ("strict", PBool False)
+          , ("schema", stagePlanResponseSchema)
+          ]
+      )
+    ]
+
+-- | Single schema-guided LLM call for @--wake-sleep --plan-llm@, routed
+-- through 'prepareMessages' and 'callModel'. Any failure returns 'Left' so
+-- 'planNextStage' falls back cleanly to 'heuristicStagePlan'.
+callStagePlanLlm :: RunArgs -> [T.Text] -> T.Text -> T.Text -> IO (Either T.Text T.Text)
+callStagePlanLlm ra effectiveTiers sysPrompt userPrompt = do
+  home <- getHomeDirectory
+  gh <- getFisherHome
+  sys0 <- newSysIO home gh
+  let sys = sys0 {sysOut = \_ -> pure ()}
+  void (try @IOException (loadDotenvIntoSys sys))
+  resolvedE <- try @SomeException (resolveRuntimeProvider sys defaultRuntimeRequest)
+  case resolvedE of
+    Left e
+      | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
+      | otherwise -> pure (Left ("provider resolution failed: " <> formatRuntimeProviderError e))
+    Right resolved -> do
+      defModel <- configuredModel <$> loadConfigPy sys
+      let field k = maybe "" pyStrOf (get k resolved)
+          provider = field "provider"
+          baseUrl = field "base_url"
+          apiKey = field "api_key"
+          mode = fromMaybe LlmTypes.ChatCompletions (LlmTypes.parseApiMode (field "api_mode"))
+          modelName = resolveRoleModel (raRoleModels ra) effectiveTiers (raModel ra) defModel Planner
+          settings =
+            LlmTypes.defaultSettings
+              { LlmTypes.sMode = mode
+              , LlmTypes.sBaseUrl = baseUrl
+              , LlmTypes.sApiKey = apiKey
+              , LlmTypes.sModel = modelName
+              , LlmTypes.sProvider = provider
+              , LlmTypes.sMaxTokens = Just 1024
+              , LlmTypes.sSessionId = "fisher-wake-sleep-plan"
+              , LlmTypes.sTemperature = Just 0.0
+              , LlmTypes.sResponseFormat =
+                  if mode == LlmTypes.ChatCompletions
+                    then Just stagePlanResponseFormat
+                    else Nothing
+              }
+          msgs =
+            prepareMessages
+              (PrepareInput baseUrl (Just sysPrompt) Nothing [] False)
+              [obj [("role", PStr "user"), ("content", PStr userPrompt)]]
+          llmEnv = LlmTypes.Env (sysUuidHex sys) (\_ _ -> pure "[image omitted]")
+      tr <- tlsTransport
+      res <- callModel systemRuntime tr llmEnv settings msgs
+      pure $ case res of
+        Left err -> Left (errorClass err <> ": " <> errorText err)
+        Right (CallInvalid _) -> Left "model returned an invalid response"
+        Right (CallOk outc _) ->
+          let content = case get "content" (oMessage outc) of
+                Just (PStr s) -> s
+                Just PNull -> ""
+                Just v -> pyStrOf v
+                Nothing -> ""
+           in Right content
+
+-- | Execute one complete search stage (flat swarm or lemma graph) into
+-- @runDir@, starting from @initialBase@. When @runTrailingMine@ is 'True'
+-- (normal @fisher search@), runs trailing lesson mining after the stage;
+-- when 'False' (a Wake stage inside @--wake-sleep@), defers mining to
+-- in-campaign Sleep consolidation.
+runSingleSearchStage :: Bool -> RunArgs -> FilePath -> FilePath -> T.Text -> FilePath -> IO WakeStageResult
+runSingleSearchStage runTrailingMine ra0 file root initialBase runDir = do
+  let rel = makeRelative root file
   liLive <- liveInputs
   -- the smt arm, decided once: every stage sees the same base text and
   -- tactics
   let effective = nativeSearchDefaults (liConfig liLive) (Map.toList (liBaseEnv liLive)) ra0
-  smt <- smtSetup (liConfig liLive) root effective onDisk
+  smt <- smtSetup (liConfig liLive) root effective initialBase
   mapM_ (hPutStrLn stderr . T.unpack) (ssWarning smt)
   mapM_ (hPutStrLn stderr . T.unpack) (ssSolverWarning smt)
   let ra = ssArgs smt
       original = ssBase smt
       smtOut = smtOutput (ssInserted smt) original
-  stamp <- formatTime defaultTimeLocale "%Y%m%d-%H%M%S" <$> getZonedTime
-  home <- getHomeDirectory
-  runDir <- searchRunDir home stamp (raOut ra)
-  let baseWs = runDir </> "base"
+      baseWs = runDir </> "base"
   createDirectoryIfMissing True runDir
   makeWorkspace root baseWs rel original
   -- with lessons off every attempt (and its plan) is told so
@@ -1514,17 +1826,29 @@ runMain ra0 file0 = do
             Just _ -> \(ran, during) ->
               autoStateJson (offAtStart <|> ("--single runs no automation" <$ raSingle ra)) ran during
                 <> either (const []) (maybe [] (\(_, w) -> ["auto_warmup_s" .= (fromIntegral (round (w * 10) :: Int) / 10 :: Double)])) started
-      ( withOptionalAtcGate ra (liConfig li0) (mFisherHome m) tlsTransport (lookupEnvOrDotenv (mFisherHome m)) $ \mGate ->
-          let mineAfter = mineSearchWithGate (atcAskGate <$> mGate) ra casc (liConfig li0) (mFisherHome m) root slog lessonsOn
-           in if raGraph ra
-                then graphMain ra effectiveTiers mGate casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) (void . persistGraphTaskSnapshot ra runDir slog) finish mineAfter driftAfter smtOut
-                else swarmMain ra mGate file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape )
-        `finally` mapM_ (lspClose . aeLsp) (seAuto env1)
+      (written, elapsedSecs, spentUsd) <-
+        ( withOptionalAtcGate ra (liConfig li0) (mFisherHome m) tlsTransport (lookupEnvOrDotenv (mFisherHome m)) $ \mGate ->
+            let mineAfter =
+                  if runTrailingMine
+                    then mineSearchWithGate (atcAskGate <$> mGate) ra casc (liConfig li0) (mFisherHome m) root slog lessonsOn
+                    else pure (object ["enabled" .= False, "reason" .= ("deferred to wake-sleep consolidation" :: T.Text)])
+             in if raGraph ra
+                  then graphMain ra effectiveTiers mGate casc file root rel runDir eventsH env1 offAtStart retrievalEvents autoExtra learnV original (searchLogGraphEvent slog) (searchLogRoleEvent slog) (void . persistGraphTaskSnapshot ra runDir slog) finish mineAfter driftAfter smtOut
+                  else swarmMain ra mGate file root rel runDir eventsH logE env1 cfg offAtStart retrievalEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape )
+          `finally` mapM_ (lspClose . aeLsp) (seAuto env1)
+      pure
+        WakeStageResult
+          { wsrRunId = parentId
+          , wsrStageDir = runDir
+          , wsrBaseText = written
+          , wsrElapsedSecs = elapsedSecs
+          , wsrSpentUsd = spentUsd
+          }
     ) `onException` cancelled `finally` closeSearchLog slog
 
 swarmMain :: RunArgs -> Maybe RoleDriftGate -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> (Event -> IO ()) -> SearchEnv -> SearchConfig -> Maybe T.Text
           -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> [(T.Text, T.Text)] -> Finish -> IO A.Value -> IO [Pair]
-          -> (T.Text -> (T.Text, [Pair])) -> IO () -> IO ()
+          -> (T.Text -> (T.Text, [Pair])) -> IO () -> IO (T.Text, Double, Double)
 swarmMain ra mGate file root rel runDir eventsH logE env0 cfg offAtStart startEvents autoExtra learnV original stmts finish mineAfter driftAfter smtOut writeTape = do
   r <- swarmSearch ra logE env0 cfg offAtStart startEvents original
   hClose eventsH
@@ -1533,8 +1857,8 @@ swarmMain ra mGate file root rel runDir eventsH logE env0 cfg offAtStart startEv
     Right rep -> do
       -- the search returned its report: its tape, with --record
       writeTape
-      finish (srAttempts rep) (goalRows stmts rep) (searchOutcome rep)
-        (knownSum (map arCost (srAttempts rep)))
+      let totalCost = knownSum (map arCost (srAttempts rep))
+      finish (srAttempts rep) (goalRows stmts rep) (searchOutcome rep) totalCost
       let (written, smtPairs) = smtOut (srBase rep)
           extra lessonsV =
             [ "file" .= rel, "project" .= root, "mode" .= maybe ("swarm" :: T.Text) ("single " <>) (raSingle ra)
@@ -1551,6 +1875,7 @@ swarmMain ra mGate file root rel runDir eventsH logE env0 cfg offAtStart startEv
             BL8.writeFile (runDir </> "report.json") (encodePretty (reportJson (extra lv <> dp <> p2) rep)))
       mapM_ TIO.putStrLn $ swarmReportLines rep $ "; report " <> T.pack (runDir </> "report.json")
         <> (if raApply ra then "; written to " <> T.pack file else "; merged file " <> T.pack (runDir </> "base.lean"))
+      pure (written, srElapsed rep, fromMaybe 0 totalCost)
 
 -- | The flat search on its env: the automation's off reason and the
 -- start's events logged, then the search (the baseline with @--single@).
@@ -1795,7 +2120,7 @@ persistGraphTaskSnapshot ra runDir sl rep = do
 -- beside the attempts'.
 graphMain :: RunArgs -> [T.Text] -> Maybe RoleDriftGate -> Cascade -> FilePath -> FilePath -> FilePath -> FilePath -> Handle -> SearchEnv -> Maybe T.Text
           -> [Event] -> ((Bool, Maybe T.Text) -> [Pair]) -> A.Value -> T.Text -> (GraphEvent -> IO ()) -> (Role -> T.Text -> A.Value -> IO ()) -> (GraphReport -> IO ()) -> Finish -> IO A.Value -> IO [Pair]
-          -> (T.Text -> (T.Text, [Pair])) -> IO ()
+          -> (T.Text -> (T.Text, [Pair])) -> IO (T.Text, Double, Double)
 graphMain ra effectiveTiers mGate casc file root rel runDir eventsH env0 offAtStart startEvents autoExtra learnV original toRunlog toRoleEvent persistTasks finish mineAfter driftAfter smtOut = do
   home <- getHomeDirectory
   gh <- getFisherHome
@@ -1885,11 +2210,13 @@ graphMain ra effectiveTiers mGate casc file root rel runDir eventsH env0 offAtSt
       mapM_ (mapM_ TIO.putStrLn . graphTree g) (gRoots g)
       when (raApply ra && not applied) $
         TIO.putStrLn ("not applied: " <> T.pack (show (length left)) <> " lemmas from splits are still sorry; merged file " <> merged)
+      let spentUsd = sum (Map.elems (grDollars rep))
       TIO.putStrLn $ T.pack (show (grClosedRoots rep)) <> " of " <> T.pack (show (length (gRoots g))) <> " goals closed in "
-        <> T.pack (show (round (grElapsed rep) :: Int)) <> " s, $" <> T.pack (showFFloat (Just 2) (sum (Map.elems (grDollars rep))) "")
+        <> T.pack (show (round (grElapsed rep) :: Int)) <> " s, $" <> T.pack (showFFloat (Just 2) spentUsd "")
         <> maybe "" (\w -> " (stopped: " <> w <> ")") (grStopped rep)
         <> "; report " <> T.pack (runDir </> "report.json")
         <> (if applied then "; written to " <> T.pack file else if raApply ra then "" else "; merged file " <> merged)
+      pure (written, grElapsed rep, spentUsd)
 
 -- | Whether opt-in role-drift reporting on @report.json@ is enabled:
 -- either @--drift@ or @fisher.drift.enabled: true@ in @config.yaml@.

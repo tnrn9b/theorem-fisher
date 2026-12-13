@@ -436,6 +436,7 @@ spec = do
   driftSearchSpec
   dialsAndTaskSnapshotSpec
   phase2Spec
+  wakeSleepFlagsSpec
   smtSpec
   recordSpec
 
@@ -2041,3 +2042,68 @@ phase2Spec = describe "Phase 2: per-role models, --atc-gate, and worker loop hyg
     parseStopReason "dollars" `shouldBe` StallDollars
     parseStopReason "turns" `shouldBe` StallTurns
     parseStopReason "other" `shouldBe` StallTurns
+
+wakeSleepFlagsSpec :: Spec
+wakeSleepFlagsSpec = describe "--wake-sleep flags and compatibility" $ do
+  it "parses --wake-sleep, --cycles, --stage-minutes, --max-idle-cycles, --plan-llm and rejects invalid/non-positive values" $ do
+    let defRa = ok ["F.lean"]
+    (raWakeSleep defRa, raCycles defRa, raStageMinutes defRa, raMaxIdleCycles defRa, raPlanLlm defRa, raCapUsdGiven defRa)
+      `shouldBe` (False, 3, Nothing, 2, False, False)
+
+    let wsRa = ok ["F.lean", "--wake-sleep", "--cycles", "4", "--stage-minutes", "15", "--max-idle-cycles", "2", "--plan-llm"]
+    (raWakeSleep wsRa, raCycles wsRa, raStageMinutes wsRa, raMaxIdleCycles wsRa, raPlanLlm wsRa)
+      `shouldBe` (True, 4, Just 15, 2, True)
+
+    -- non-positive or non-numeric values are usage errors
+    run ["F.lean", "--wake-sleep", "--cycles", "0"] `shouldBe` Nothing
+    run ["F.lean", "--wake-sleep", "--cycles", "-1"] `shouldBe` Nothing
+    run ["F.lean", "--wake-sleep", "--cycles", "abc"] `shouldBe` Nothing
+    run ["F.lean", "--wake-sleep", "--stage-minutes", "0"] `shouldBe` Nothing
+    run ["F.lean", "--wake-sleep", "--stage-minutes", "-5"] `shouldBe` Nothing
+    run ["F.lean", "--wake-sleep", "--max-idle-cycles", "0"] `shouldBe` Nothing
+    run ["F.lean", "--wake-sleep", "--max-idle-cycles", "nope"] `shouldBe` Nothing
+
+    -- usage text documents the wake-sleep flags
+    mapM_ (\f -> runUsageText `shouldSatisfy` isInfixOf f)
+      ["--wake-sleep", "--cycles", "--stage-minutes", "--max-idle-cycles", "--plan-llm"]
+
+  it "refuses wake-sleep flags without --wake-sleep and refuses --wake-sleep with --single/--replay/--record/--print-facts" $ do
+    run ["F.lean", "--cycles", "4"] `shouldSatisfy` maybe False (either (const True) (const False))
+    run ["F.lean", "--stage-minutes", "15"] `shouldSatisfy` maybe False (either (const True) (const False))
+    run ["F.lean", "--max-idle-cycles", "2"] `shouldSatisfy` maybe False (either (const True) (const False))
+    run ["F.lean", "--plan-llm"] `shouldSatisfy` maybe False (either (const True) (const False))
+
+    run ["F.lean", "--wake-sleep", "--single", "fisher"] `shouldSatisfy` maybe False (either (const True) (const False))
+    run ["F.lean", "--wake-sleep", "--replay", "tape.json"] `shouldSatisfy` maybe False (either (const True) (const False))
+    run ["F.lean", "--wake-sleep", "--record", "tape.json"] `shouldSatisfy` maybe False (either (const True) (const False))
+    run ["F.lean", "--wake-sleep", "--print-facts"] `shouldSatisfy` maybe False (either (const True) (const False))
+
+  it "allows graph-capable flags with --wake-sleep even when --graph is omitted, while preserving flat-search refusals" $ do
+    let ra =
+          ok
+            [ "F.lean"
+            , "--wake-sleep"
+            , "--cap-usd", "12.5"
+            , "--max-depth", "4"
+            , "--max-splits", "3"
+            , "--curiosity", "high"
+            , "--planner-model", "m/plan"
+            , "--verifier-model", "m/verif"
+            , "--structured-board"
+            ]
+    raGraph ra `shouldBe` False
+    raWakeSleep ra `shouldBe` True
+    raCapUsd ra `shouldBe` 12.5
+    raCapUsdGiven ra `shouldBe` True
+    raMaxDepth ra `shouldBe` 4
+    raMaxSplits ra `shouldBe` 3
+    raCuriosity ra `shouldBe` Just DialHigh
+    raStructuredBoard ra `shouldBe` True
+    Map.lookup Planner (raRoleModels ra) `shouldBe` Just "m/plan"
+    Map.lookup Verifier (raRoleModels ra) `shouldBe` Just "m/verif"
+
+    -- Flat search without --wake-sleep still refuses all of these with exact messages
+    run ["F.lean", "--cap-usd", "10"] `shouldBe` Just (Left "--max-depth, --max-splits and --cap-usd need --graph")
+    run ["F.lean", "--curiosity", "high"] `shouldBe` Just (Left "--curiosity needs --graph")
+    run ["F.lean", "--structured-board"] `shouldBe` Just (Left "--structured-board needs --graph")
+    run ["F.lean", "--planner-model", "m/p"] `shouldBe` Just (Left "--planner-model and --verifier-model need --graph")
