@@ -24,6 +24,7 @@ library
       Fisher.Cli.Check
       Fisher.Cli.ClaudeLogin
       Fisher.Cli.Clm
+      Fisher.Cli.ConfigAuto
       Fisher.Cli.ConfigCmd
       Fisher.Cli.ConfigShow
       Fisher.Cli.Create
@@ -172,6 +173,7 @@ test-suite fisher-cli-test
       Fisher.Cli.AgentChatSpec
       Fisher.Cli.CheckLiveSpec
       Fisher.Cli.ClaudeLoginSpec
+      Fisher.Cli.ConfigAutoSpec
       Fisher.Cli.CreateSpec
       Fisher.Cli.LaunchSpec
       Fisher.Cli.LearnSpec

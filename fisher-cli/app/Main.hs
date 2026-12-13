@@ -12,6 +12,7 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (hFlush, hGetEcho, hIsTerminalDevice, hSetEcho, stderr, stdin, stdout)
 import System.IO.Error (isEOFError)
 
+import Fisher.Cli.ConfigAuto (AutoOpts (..), autoOptsParser, configAutoCli)
 import Fisher.Cli.ConfigCmd
 import Fisher.Cli.Check (checkMain)
 import Fisher.Cli.Create (askOn)
@@ -67,6 +68,7 @@ data Command
   | ConfigCheck
   | ConfigMigrate
   | ConfigSet String String
+  | ConfigAuto AutoOpts
   | Plan [String]
   | Launch [String]
   | Chat [String]
@@ -165,7 +167,9 @@ subcommands = hsubparser $
             <> command "check" (info (pure ConfigCheck) (progDesc "Show the config version and keys"))
             <> command "migrate" (info (pure ConfigMigrate) (progDesc "Bring config.yaml up to the current version"))
             <> command "set" (info (ConfigSet <$> strArgument (metavar "KEY") <*> strArgument (metavar "VALUE"))
-                                   (progDesc "Set a value: credentials go to .env, the rest to config.yaml")) ))
+                                   (progDesc "Set a value: credentials go to .env, the rest to config.yaml"))
+            <> command "auto" (info (ConfigAuto <$> autoOptsParser)
+                                    (progDesc "Let the model recommend safe config.yaml settings for your setup")) ))
           (progDesc "Configuration commands"))
 
 -- | Prompts on the terminal. End of input reads as an empty answer, as
@@ -216,6 +220,7 @@ run = \case
     setConfigValueAt home (T.pack key) (T.pack val) >>= \case
       Right line -> TIO.putStrLn line
       Left e -> TIO.hPutStrLn stderr e >> exitWith (ExitFailure 1)
+  ConfigAuto opts -> configAutoCli opts
   Plan args -> planCommand args
   Launch args -> launchCommand args
   Chat args -> chatCommand args
