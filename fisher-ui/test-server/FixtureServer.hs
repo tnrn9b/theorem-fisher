@@ -38,6 +38,7 @@ import System.Posix.Files (setFileMode)
 
 import Fisher.UI.Access (Gate (..))
 import Fisher.UI.Api.ClaudeAuth (ClaudeAuthEnv (..), claudeAuthApi, newClaudeAuthEnv, stopClaudeLogins)
+import Fisher.UI.Api.Forensics (forensicsApi, newForensicsEnv)
 import Fisher.UI.Api.Live (LiveEnv (..), newLiveEnv, stopRuns)
 import Fisher.UI.Api.Runs (stopGates)
 import Fisher.UI.Db (UiEnv (..))
@@ -119,7 +120,8 @@ serveOn want =
          bracket (newSearchEnv live root) stopSearches $ \search ->
           bracket (newCreateEnv live) stopCreates $ \creates ->
           bracket ((\c -> c {caClaude = pure (Just claude)}) <$> newClaudeAuthEnv (fxHome fx)) stopClaudeLogins $ \claudeEnv -> do
+          forensics <- newForensicsEnv
           putStrLn ("Fisher UI fixture: " <> T.unpack (uiUrl port (gToken gate)))
           putStrLn ("Search project: " <> proj)
           hFlush stdout
-          runSettingsSocket (setHost "127.0.0.1" (setPort port defaultSettings)) sock (serve gate {gPort = port} (claudeAuthApi claudeEnv : allApis live search creates))
+          runSettingsSocket (setHost "127.0.0.1" (setPort port defaultSettings)) sock (serve gate {gPort = port} (forensicsApi forensics : claudeAuthApi claudeEnv : allApis live search creates))

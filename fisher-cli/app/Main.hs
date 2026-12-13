@@ -16,6 +16,7 @@ import Fisher.Cli.ConfigAuto (AutoOpts (..), autoOptsParser, configAutoCli)
 import Fisher.Cli.ConfigCmd
 import Fisher.Cli.Check (checkMain)
 import Fisher.Cli.Create (askOn)
+import Fisher.Cli.Forensics (ForensicsCliOpts, forensicsMain, forensicsOptsParser)
 import Fisher.Cli.Scratch (scratchMain)
 import Fisher.Cli.Search (searchMain)
 import Fisher.Cli.Sleep (SleepCliOpts, sleepMain, sleepOptsParser)
@@ -83,6 +84,7 @@ data Command
   | Learn LearnCmd
   | Lessons LessonsCmd
   | Sleep SleepCliOpts
+  | Forensics ForensicsCliOpts
   | ConfigShow
   | ConfigEdit
   | Version
@@ -118,6 +120,8 @@ subcommands = hsubparser $
     (info (Lessons <$> lessonsParser) (progDesc "Lessons mined from the run log: list, show, pin, unpin, drop, mine, reset (Fisher only)"))
   <> command "sleep"
     (info (Sleep <$> sleepOptsParser) (progDesc "Consolidate lessons, policies, and drift scorecards (or schedule overnight sleep)"))
+  <> command "forensics"
+    (info (Forensics <$> forensicsOptsParser) (progDesc "Inspect proof dependencies, integrity flags, trust cones, and export graphs (DOT/Mermaid/JSON)"))
   <> command "version" (info (pure Version) (progDesc "Show version information"))
   <> sysCommand "setup" SysSetup "Interactive setup wizard"
   <> sysCommand "model" SysModel "Select default model and provider"
@@ -238,6 +242,7 @@ run = \case
   Learn c -> learnCli c
   Lessons c -> lessonsCli c
   Sleep opts -> sleepMain opts
+  Forensics opts -> forensicsMain opts
   ConfigShow -> configShowCli
   ConfigEdit -> configEditCli
   Version -> versionCli

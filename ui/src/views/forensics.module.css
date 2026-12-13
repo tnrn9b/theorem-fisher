@@ -1,0 +1,507 @@
+.page {
+  max-width: 112rem;
+  margin: 0 auto;
+  padding: 0.75rem 1rem 2rem;
+}
+
+.loaderBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.65rem 0.85rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin-bottom: 0.75rem;
+}
+
+.pathInput {
+  flex: 1 1 24rem;
+  font: inherit;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.85rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.btn {
+  font: inherit;
+  font-size: 0.82rem;
+  padding: 0.32rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.btnPrimary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.summaryStrip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.1rem;
+  align-items: center;
+  padding: 0.45rem 0.85rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 0.82rem;
+  margin-bottom: 0.75rem;
+}
+
+.fileFlagsBanner {
+  padding: 0.55rem 0.85rem;
+  border: 1px solid var(--bad);
+  border-left: 4px solid var(--bad);
+  border-radius: 6px;
+  background: rgba(176, 65, 46, 0.08);
+  margin-bottom: 0.75rem;
+  font-size: 0.82rem;
+}
+
+.fileFlagsBanner ul {
+  margin: 0.3rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.fileFlagsBanner code {
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+.workbench {
+  display: grid;
+  grid-template-columns: 19rem minmax(24rem, 1fr) 24rem;
+  gap: 0.75rem;
+  align-items: start;
+}
+
+@media (max-width: 1180px) {
+  .workbench {
+    grid-template-columns: 1fr;
+  }
+}
+
+.panel {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  padding: 0.65rem;
+}
+
+.modeTabs {
+  display: flex;
+  gap: 0.35rem;
+  margin-bottom: 0.6rem;
+}
+
+.modeTab {
+  flex: 1;
+  font: inherit;
+  font-size: 0.78rem;
+  padding: 0.3rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.modeTabActive {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.filterRow {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-bottom: 0.55rem;
+}
+
+.filterInline {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.input,
+.select {
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 0.28rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  min-width: 0;
+  flex: 1;
+}
+
+.declList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 36rem;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.declItem {
+  padding: 0.38rem 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  cursor: pointer;
+  font-size: 0.78rem;
+}
+
+.declItem:hover {
+  border-color: var(--accent);
+}
+
+.declItemActive {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.declItemTitle {
+  font-family: ui-monospace, Menlo, monospace;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.declItemMeta {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+  margin-top: 0.12rem;
+}
+
+.controlsBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  margin-bottom: 0.55rem;
+  font-size: 0.8rem;
+}
+
+.controlsBar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--muted);
+}
+
+.canvasWrap {
+  height: 40rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.emptyCanvas {
+  height: 22rem;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+  padding: 1rem;
+  text-align: center;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-top: 0.45rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+  align-items: center;
+}
+
+.legendSwatchStmt {
+  display: inline-block;
+  width: 1.4rem;
+  border-top: 2px solid #2f6db5;
+  vertical-align: middle;
+  margin-right: 0.3rem;
+}
+
+.legendSwatchBody {
+  display: inline-block;
+  width: 1.4rem;
+  border-top: 2px dashed #c27803;
+  vertical-align: middle;
+  margin-right: 0.3rem;
+}
+
+/* ReactFlow Node Cards */
+.declNode {
+  width: 248px;
+  box-sizing: border-box;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--muted);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 0.76rem;
+}
+
+.kindTheorem {
+  border-left-color: #2f6db5;
+}
+
+.kindDef {
+  border-left-color: #2d7a3e;
+}
+
+.kindAxiom {
+  border-left-color: #b0412e;
+}
+
+.kindType {
+  border-left-color: #7c5cbf;
+}
+
+.declFocused {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.declSelected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(47, 109, 181, 0.35);
+}
+
+.nsNode {
+  width: 236px;
+  box-sizing: border-box;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--fg);
+  font-size: 0.78rem;
+}
+
+.nsFlagged {
+  border-left-color: #c27803;
+}
+
+.nsStats {
+  display: flex;
+  gap: 0.55rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+  margin-top: 0.2rem;
+}
+
+.nodeHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.68rem;
+  color: var(--muted);
+  margin-bottom: 0.1rem;
+}
+
+.kindPill {
+  text-transform: uppercase;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.lineNum {
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+.nodeTitle {
+  font-family: ui-monospace, Menlo, monospace;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodeSub {
+  font-size: 0.69rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flagRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.22rem;
+  margin-top: 0.24rem;
+}
+
+.flagChip {
+  display: inline-block;
+  padding: 0.04rem 0.38rem;
+  border-radius: 999px;
+  font-size: 0.67rem;
+  font-weight: 600;
+  border: 1px solid var(--line);
+}
+
+.flagCritical {
+  border-color: var(--bad);
+  color: var(--bad);
+  background: rgba(176, 65, 46, 0.1);
+}
+
+.flagWarn {
+  border-color: #c27803;
+  color: #b4690e;
+  background: rgba(194, 120, 3, 0.12);
+}
+
+.flagInfo {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(47, 109, 181, 0.1);
+}
+
+/* Inspector Drawer */
+.inspector {
+  max-height: 48rem;
+  overflow: auto;
+  font-size: 0.8rem;
+}
+
+.inspector h3 {
+  margin: 0.85rem 0 0.3rem;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.inspectorTitle {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.9rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  margin: 0 0 0.25rem;
+}
+
+.actionRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0.5rem 0;
+}
+
+.trustCard {
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  font-size: 0.76rem;
+}
+
+.trustLine {
+  margin: 0.18rem 0;
+}
+
+.chipList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem;
+}
+
+.linkChip {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.72rem;
+  padding: 0.14rem 0.42rem;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.linkChip:hover {
+  border-color: var(--accent);
+}
+
+.sourceBox {
+  margin: 0.3rem 0 0;
+  padding: 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg);
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.72rem;
+  overflow: auto;
+  max-height: 18rem;
+  line-height: 1.4;
+}
+
+.sourceLine {
+  display: flex;
+  gap: 0.6rem;
+  white-space: pre;
+}
+
+.sourceLn {
+  color: var(--muted);
+  user-select: none;
+  min-width: 3.2rem;
+  text-align: right;
+}
+
+.pathBox {
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  margin-bottom: 0.55rem;
+  font-size: 0.8rem;
+}
+
+.pathStep {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 0.76rem;
+  margin: 0.2rem 0;
+}
+
+.error {
+  color: var(--bad);
+  font-size: 0.84rem;
+  margin: 0.4rem 0;
+}

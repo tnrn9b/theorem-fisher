@@ -39,6 +39,9 @@ module Fisher.Search.Index
   , privateKey
   , scanText
   , scanTextWith
+  , maskSource
+  , statementEnd
+  , identsIn
   ) where
 
 import Control.Exception (IOException, onException, try)

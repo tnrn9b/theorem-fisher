@@ -37,6 +37,7 @@ library
       Fisher.Search.Disprove
       Fisher.Search.DualRetrieval
       Fisher.Search.Facts
+      Fisher.Search.Forensics
       Fisher.Search.Graph
       Fisher.Search.GraphJobs
       Fisher.Search.GraphRun
@@ -121,6 +122,7 @@ test-suite fisher-search-test
       Fisher.Search.FactsSpec
       Fisher.Search.FakeLean
       Fisher.Search.FakeLsp
+      Fisher.Search.ForensicsSpec
       Fisher.Search.Golden
       Fisher.Search.GraphAutoSpec
       Fisher.Search.GraphHarness

@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -17,6 +17,7 @@ library
       Fisher.UI.Access
       Fisher.UI.Api.ClaudeAuth
       Fisher.UI.Api.Context
+      Fisher.UI.Api.Forensics
       Fisher.UI.Api.Live
       Fisher.UI.Api.Runlog
       Fisher.UI.Api.Runs
@@ -131,6 +132,7 @@ test-suite fisher-ui-test
       Fisher.UI.DiffSpec
       Fisher.UI.FakeFisher
       Fisher.UI.Fixture
+      Fisher.UI.ForensicsSpec
       Fisher.UI.LedgerReadSpec
       Fisher.UI.LiveSpec
       Fisher.UI.PruneSpec

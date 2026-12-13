@@ -567,6 +567,136 @@ export interface LessonsView {
   global: Lesson[];
 }
 
+export interface ForensicsFileFlag {
+  file: string;
+  line: number;
+  kind: "exit" | "max_heartbeats_zero" | "print_axioms" | "unsafe_attr" | "skipped";
+  text: string;
+}
+
+export type ForensicsFlag = "sorry" | "axiom" | "native_decide" | "unsafe" | "classical" | "alias_def";
+export type ForensicsEdgeKind = "statement" | "body";
+
+export interface ForensicsNode {
+  id: string;
+  name: string;
+  shortName: string;
+  namespace: string;
+  kind: string;
+  file: string;
+  module: string;
+  startLine: number;
+  endLine: number;
+  private: boolean;
+  statement: string;
+  bodyPreview: string;
+  statementUses: string[];
+  bodyUses: string[];
+  usedBy: string[];
+  inDegree: number;
+  outDegree: number;
+  flags: ForensicsFlag[];
+  aliasTargets: string[];
+}
+
+export interface ForensicsEdge {
+  from: string;
+  to: string;
+  kind: ForensicsEdgeKind;
+}
+
+export interface ForensicsNamespaceNode {
+  name: string;
+  declCount: number;
+  theoremCount: number;
+  defCount: number;
+  flaggedCount: number;
+  flags: Record<string, number>;
+  topDecls: string[];
+}
+
+export interface ForensicsNamespaceEdge {
+  from: string;
+  to: string;
+  statementCount: number;
+  bodyCount: number;
+}
+
+export interface ForensicsNamespaceOverview {
+  nodes: ForensicsNamespaceNode[];
+  edges: ForensicsNamespaceEdge[];
+}
+
+export interface ForensicsSummary {
+  prover: string;
+  root: string;
+  isSingleFile: boolean;
+  fileCount: number;
+  nodeCount: number;
+  edgeCount: number;
+  statementEdgeCount: number;
+  bodyEdgeCount: number;
+  kindCounts: Record<string, number>;
+  flagCounts: Record<string, number>;
+  fileFlags: ForensicsFileFlag[];
+  headlines: ForensicsNode[];
+  flaggedNodes: ForensicsNode[];
+}
+
+export interface ForensicsLoadResponse {
+  summary: ForensicsSummary;
+  overview: ForensicsNamespaceOverview;
+}
+
+export interface ForensicsSubgraph {
+  focus: string[];
+  nodes: ForensicsNode[];
+  edges: ForensicsEdge[];
+  truncated: boolean;
+  totalReachable: number;
+}
+
+export interface ForensicsPathStep {
+  from: string;
+  to: string;
+  kind: ForensicsEdgeKind;
+  reverse: boolean;
+}
+
+export interface ForensicsPathResult {
+  from: string;
+  to: string;
+  found: boolean;
+  directed: boolean;
+  steps: ForensicsPathStep[];
+  nodes: ForensicsNode[];
+}
+
+export interface ForensicsTrustCone {
+  target: string;
+  reachableCount: number;
+  axioms: string[];
+  sorries: string[];
+  unsafes: string[];
+  nativeDecides: string[];
+  classicals: string[];
+  aliasDefs: { id: string; targets: string[] }[];
+}
+
+export interface ForensicsNodeDetail {
+  node: ForensicsNode;
+  source: { line: number; text: string }[];
+  statementTargets: ForensicsNode[];
+  bodyTargets: ForensicsNode[];
+  callers: ForensicsNode[];
+  trust: ForensicsTrustCone;
+}
+
+export interface ForensicsSearchResponse {
+  results: ForensicsNode[];
+  count: number;
+}
+
 function runlogQuery(f: RunlogFilters): string {
   const q = new URLSearchParams();
   if (f.kind) q.set("kind", f.kind);
@@ -626,6 +756,58 @@ export const api = {
     getJson<LessonsView>(`/api/lessons${project ? `?project=${encodeURIComponent(project)}` : ""}`),
   lessonAction: (id: number, action: LessonAction, project?: string) =>
     postJson<Lesson>("/api/lessons", project ? { id, action, project } : { id, action }),
+  forensicsLoad: (path: string, reload = false) =>
+    postJson<ForensicsLoadResponse>(`/api/forensics/load${reload ? "?reload=1" : ""}`, { path }),
+  forensicsSubgraph: (
+    path: string,
+    focus: string[],
+    opts: { dir?: "backward" | "forward" | "both"; depth?: number; edgeKind?: "all" | "statement" | "body"; limit?: number } = {},
+  ) => {
+    const q = new URLSearchParams({ path, focus: focus.join(",") });
+    if (opts.dir) q.set("dir", opts.dir);
+    if (opts.depth !== undefined) q.set("depth", String(opts.depth));
+    if (opts.edgeKind) q.set("edgeKind", opts.edgeKind);
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    return getJson<ForensicsSubgraph>(`/api/forensics/subgraph?${q.toString()}`);
+  },
+  forensicsPath: (
+    path: string,
+    from: string,
+    to: string,
+    opts: { edgeKind?: "all" | "statement" | "body"; undirected?: boolean } = {},
+  ) => {
+    const q = new URLSearchParams({ path, from, to });
+    if (opts.edgeKind) q.set("edgeKind", opts.edgeKind);
+    if (opts.undirected) q.set("undirected", "1");
+    return getJson<ForensicsPathResult>(`/api/forensics/path?${q.toString()}`);
+  },
+  forensicsNode: (path: string, id: string) =>
+    getJson<ForensicsNodeDetail>(`/api/forensics/node?${new URLSearchParams({ path, id }).toString()}`),
+  forensicsSearch: (
+    path: string,
+    opts: { q?: string; kind?: string; flag?: string; namespace?: string; limit?: number } = {},
+  ) => {
+    const q = new URLSearchParams({ path });
+    if (opts.q) q.set("q", opts.q);
+    if (opts.kind) q.set("kind", opts.kind);
+    if (opts.flag) q.set("flag", opts.flag);
+    if (opts.namespace) q.set("namespace", opts.namespace);
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    return getJson<ForensicsSearchResponse>(`/api/forensics/search?${q.toString()}`);
+  },
+  forensicsExport: (
+    path: string,
+    focus: string[],
+    format: "mermaid" | "dot" | "json",
+    opts: { dir?: "backward" | "forward" | "both"; depth?: number; edgeKind?: "all" | "statement" | "body"; limit?: number } = {},
+  ) => {
+    const q = new URLSearchParams({ path, focus: focus.join(","), format });
+    if (opts.dir) q.set("dir", opts.dir);
+    if (opts.depth !== undefined) q.set("depth", String(opts.depth));
+    if (opts.edgeKind) q.set("edgeKind", opts.edgeKind);
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    return getJson<{ format: string; content: string }>(`/api/forensics/export?${q.toString()}`);
+  },
 };
 
 /** The statuses of a run that has ended. */
