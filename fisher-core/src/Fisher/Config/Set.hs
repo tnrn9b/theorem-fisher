@@ -8,6 +8,7 @@ module Fisher.Config.Set
   , Coerced (..)
   , coerceValue
   , setConfigValueAt
+  , applyConfigPatchesAt
   ) where
 
 import Control.Monad (forM_)
@@ -15,6 +16,7 @@ import Data.Aeson (Value (..))
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import Data.Char (isDigit)
+import Data.List (foldl')
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Scientific (fromFloatDigits)
@@ -103,6 +105,32 @@ setPath (k : ks) v o =
         _ -> KM.empty
    in KM.insert (K.fromText k) (Object (setPath ks v inner)) o
 
+readUserConfig :: FilePath -> IO (Either Text (Bool, KM.KeyMap Value))
+readUserConfig cfgPath = do
+  exists <- doesFileExist cfgPath
+  if not exists
+    then pure (Right (False, KM.empty))
+    else do
+      decoded <- Y.decodeFileEither cfgPath
+      pure $ case decoded of
+        Left _ -> Right (True, KM.empty)
+        Right (Object o) -> Right (True, o)
+        Right v | not (pyTruthy v) -> Right (True, KM.empty)
+        Right _ -> Left (T.pack cfgPath <> " does not hold a mapping; nothing was changed.")
+
+writeUserConfig :: FilePath -> FilePath -> Bool -> KM.KeyMap Value -> IO ()
+writeUserConfig home cfgPath exists updated = do
+  ensureFisherHomeAt home
+  order <- keyOrderOfFile cfgPath
+  -- Fisher only: a temporary file renamed over it, never a
+  -- half-written config.yaml. As upstream's plain write: through a
+  -- link to the file it names (the link stays), and the file's mode
+  -- kept (a new file gets 0600, as save_config leaves it)
+  target <- if exists then canonicalizePath cfgPath else pure cfgPath
+  mode <- if exists then Just . (.&. 0o7777) . fileMode <$> getFileStatus target else pure Nothing
+  atomicWriteFile ".config_.tmp" target (encodeOrdered [order] (Object updated))
+  maybe (secureFile target) (setFileMode target) mode
+
 -- | Returns the confirmation line, or why nothing was written. Upstream
 -- crashes on a config.yaml that is not a mapping; Fisher refuses and leaves
 -- the file alone.
@@ -113,28 +141,46 @@ setConfigValueAt home key value = case setTarget key of
     pure (Right ("✓ Set " <> key <> " in " <> T.pack (envPathIn home)))
   ToConfig path -> do
     let cfgPath = configPathIn home
-    exists <- doesFileExist cfgPath
-    user <- if not exists then pure (Right KM.empty) else do
-      decoded <- Y.decodeFileEither cfgPath
-      pure $ case decoded of
-        Left _ -> Right KM.empty
-        Right (Object o) -> Right o
-        Right v | not (pyTruthy v) -> Right KM.empty
-        Right _ -> Left (T.pack cfgPath <> " does not hold a mapping; nothing was changed.")
+    user <- readUserConfig cfgPath
     case user of
       Left e -> pure (Left e)
-      Right o -> do
+      Right (exists, o) -> do
         let c = coerceValue value
             v = toValue c
-        ensureFisherHomeAt home
-        order <- keyOrderOfFile cfgPath
-        -- Fisher only: a temporary file renamed over it, never a
-        -- half-written config.yaml. As upstream's plain write: through a
-        -- link to the file it names (the link stays), and the file's mode
-        -- kept (a new file gets 0600, as save_config leaves it)
-        target <- if exists then canonicalizePath cfgPath else pure cfgPath
-        mode <- if exists then Just . (.&. 0o7777) . fileMode <$> getFileStatus target else pure Nothing
-        atomicWriteFile ".config_.tmp" target (encodeOrdered [order] (Object (setPath path v o)))
-        maybe (secureFile target) (setFileMode target) mode
+        writeUserConfig home cfgPath exists (setPath path v o)
         forM_ (lookup key configToEnv) $ \envName -> saveEnvValueAt home envName (render c)
         pure (Right ("✓ Set " <> T.intercalate "." path <> " = " <> render c <> " in " <> T.pack cfgPath))
+
+validatePatchPath :: [Text] -> Either Text [Text]
+validatePatchPath path
+  | null path = Left "Empty configuration key path."
+  | any T.null path = Left ("Configuration key path contains an empty segment: " <> T.intercalate "." path)
+  | otherwise =
+      let dotted = T.intercalate "." path
+          isEnvSeg s = case setTarget s of
+            ToEnv _ -> True
+            ToConfig _ -> False
+       in case setTarget dotted of
+            ToEnv name -> Left ("Refusing to write credential/env key " <> name <> " to config.yaml.")
+            ToConfig p
+              | p /= path -> Left ("Invalid configuration key path: " <> dotted)
+              | any isEnvSeg path -> Left ("Refusing to write credential/env key " <> dotted <> " to config.yaml.")
+              | otherwise -> Right path
+
+-- | Atomically apply a batch of @(path, value)@ patches to @config.yaml@ in
+-- @home@. Validates every path upfront before touching disk, refusing empty
+-- paths, empty segments, dotted segments, or credential\/@.env@ targets.
+applyConfigPatchesAt :: FilePath -> [([Text], Value)] -> IO (Either Text FilePath)
+applyConfigPatchesAt home patches =
+  case traverse (validatePatchPath . fst) patches of
+    Left err -> pure (Left err)
+    Right [] -> pure (Right (configPathIn home))
+    Right _ -> do
+      let cfgPath = configPathIn home
+      user <- readUserConfig cfgPath
+      case user of
+        Left e -> pure (Left e)
+        Right (exists, o) -> do
+          let updated = foldl' (\acc (p, v) -> setPath p v acc) o patches
+          writeUserConfig home cfgPath exists updated
+          pure (Right cfgPath)

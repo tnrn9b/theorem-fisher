@@ -2,8 +2,10 @@
 module Fisher.ConfigSetSpec (spec) where
 
 import Control.Monad (forM_)
-import Data.Aeson (Value)
+import Data.Aeson (Value (..))
 import qualified Data.ByteString as BS
+import Data.Either (isLeft)
+import Data.Scientific (fromFloatDigits)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -63,3 +65,116 @@ spec = describe "config-set.json" $ do
       pathIsSymbolicLink cfg `shouldReturn` True
       saved <- Y.decodeFileThrow real :: IO Value
       saved `shouldBe` Y.object ["model" Y..= ("a" :: Text), "fisher" Y..= Y.object ["context" Y..= ("clm" :: Text)]]
+  describe "applyConfigPatchesAt" $ do
+    it "atomically writes multiple nested paths into a new config.yaml with mode 0600" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          cfg = home </> "config.yaml"
+          patches =
+            [ (["fisher", "tool_calling"], String "two_stage")
+            , (["agent", "max_turns"], Number 120)
+            , (["fisher", "drift", "gate", "tau"], Number (fromFloatDigits (0.5 :: Double)))
+            ]
+      r <- applyConfigPatchesAt home patches
+      r `shouldBe` Right cfg
+      ((.&. 0o777) . fileMode <$> getFileStatus cfg) `shouldReturn` 0o600
+      saved <- Y.decodeFileThrow cfg :: IO Value
+      saved `shouldBe` Y.object
+        [ "fisher" Y..= Y.object
+            [ "tool_calling" Y..= ("two_stage" :: Text)
+            , "drift" Y..= Y.object
+                [ "gate" Y..= Y.object
+                    [ "tau" Y..= (0.5 :: Double) ]
+                ]
+            ]
+        , "agent" Y..= Y.object
+            [ "max_turns" Y..= (120 :: Int) ]
+        ]
+    it "updates an existing config.yaml preserving unrelated keys, key order, and file mode" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          cfg = home </> "config.yaml"
+      createDirectoryIfMissing True home
+      BS.writeFile cfg "zeta: keep\nalpha: first\n"
+      setFileMode cfg 0o644
+      r <- applyConfigPatchesAt home
+        [ (["fisher", "tool_calling"], String "two_stage")
+        , (["agent", "max_turns"], Number 60)
+        ]
+      r `shouldBe` Right cfg
+      ((.&. 0o777) . fileMode <$> getFileStatus cfg) `shouldReturn` 0o644
+      raw <- TIO.readFile cfg
+      let zetaIdx = fst (T.breakOn "zeta:" raw)
+          alphaIdx = fst (T.breakOn "alpha:" raw)
+      T.length zetaIdx `shouldSatisfy` (< T.length alphaIdx)
+      saved <- Y.decodeFileThrow cfg :: IO Value
+      saved `shouldBe` Y.object
+        [ "zeta" Y..= ("keep" :: Text)
+        , "alpha" Y..= ("first" :: Text)
+        , "fisher" Y..= Y.object ["tool_calling" Y..= ("two_stage" :: Text)]
+        , "agent" Y..= Y.object ["max_turns" Y..= (60 :: Int)]
+        ]
+    it "writes through a symlink to the target file and keeps the symlink" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          real = tmp </> "dotfiles" </> "fisher.yaml"
+          cfg = home </> "config.yaml"
+      createDirectoryIfMissing True home
+      createDirectoryIfMissing True (tmp </> "dotfiles")
+      BS.writeFile real "model: a\n"
+      createFileLink real cfg
+      r <- applyConfigPatchesAt home [(["fisher", "tool_calling"], String "two_stage")]
+      r `shouldBe` Right cfg
+      pathIsSymbolicLink cfg `shouldReturn` True
+      saved <- Y.decodeFileThrow real :: IO Value
+      saved `shouldBe` Y.object
+        [ "model" Y..= ("a" :: Text)
+        , "fisher" Y..= Y.object ["tool_calling" Y..= ("two_stage" :: Text)]
+        ]
+    it "refuses empty paths, empty segments, dotted segments, and credential targets without touching config.yaml" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          cfg = home </> "config.yaml"
+          original = "model: untouched\n"
+      createDirectoryIfMissing True home
+      BS.writeFile cfg original
+      let badPaths =
+            [ []
+            , [""]
+            , ["fisher", ""]
+            , ["fisher.context"]
+            , ["OPENAI_API_KEY"]
+            , ["my_api_key"]
+            , ["auth_token"]
+            , ["nested", "FAL_KEY"]
+            , ["nested", "auth_token"]
+            ]
+      forM_ badPaths $ \bad -> do
+        -- Mix a valid patch before the bad patch to verify upfront validation and zero partial writes
+        r <- applyConfigPatchesAt home
+          [ (["agent", "max_turns"], Number 42)
+          , (bad, String "secret")
+          ]
+        r `shouldSatisfy` isLeft
+        BS.readFile cfg `shouldReturn` original
+        doesFileExist (home </> ".env") `shouldReturn` False
+    it "refuses a non-mapping config.yaml and leaves it untouched" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          cfg = home </> "config.yaml"
+          original = "- one\n- two\n"
+      createDirectoryIfMissing True home
+      BS.writeFile cfg original
+      r <- applyConfigPatchesAt home [(["agent", "max_turns"], Number 42)]
+      r `shouldSatisfy` isLeft
+      BS.readFile cfg `shouldReturn` original
+    it "succeeds cleanly on an empty patch list without corrupting an existing config.yaml" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          cfg = home </> "config.yaml"
+          original = "# user comment\nmodel: untouched\n"
+      createDirectoryIfMissing True home
+      BS.writeFile cfg original
+      r <- applyConfigPatchesAt home []
+      r `shouldBe` Right cfg
+      BS.readFile cfg `shouldReturn` original
+    it "succeeds cleanly on an empty patch list without creating a missing config.yaml" $ withTmp $ \tmp -> do
+      let home = tmp </> "fisher-home"
+          cfg = home </> "config.yaml"
+      r <- applyConfigPatchesAt home []
+      r `shouldBe` Right cfg
+      doesFileExist cfg `shouldReturn` False
