@@ -55,6 +55,7 @@ library
       Fisher.Search.Sketch
       Fisher.Search.Splice
       Fisher.Search.Split
+      Fisher.Search.StagePlan
       Fisher.Search.Stream
       Fisher.Search.Tape
       Fisher.Search.Verify
@@ -156,6 +157,7 @@ test-suite fisher-search-test
       Fisher.Search.SketchSpec
       Fisher.Search.SpliceSpec
       Fisher.Search.SplitSpec
+      Fisher.Search.StagePlanSpec
       Fisher.Search.StreamSpec
       Fisher.Search.WhiteboardSpec
       Fisher.Task.EngineSpec
