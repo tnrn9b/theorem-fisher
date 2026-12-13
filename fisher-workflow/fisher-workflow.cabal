@@ -1,6 +1,6 @@
 cabal-version: 2.2
 
--- This file has been generated from package.yaml by hpack version 0.39.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -71,6 +71,7 @@ test-suite fisher-workflow-test
   main-is: Spec.hs
   other-modules:
       Fisher.A2Fixture
+      Fisher.AntigravityBackendSpec
       Fisher.FisherBackendSpec
       Fisher.Golden
       Fisher.HeadlessLaunchSpec

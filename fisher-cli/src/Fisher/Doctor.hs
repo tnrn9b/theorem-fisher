@@ -27,7 +27,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import System.Info (os)
-import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesPathExist, getCurrentDirectory)
+import System.Directory (canonicalizePath, createDirectoryIfMissing, doesDirectoryExist, doesFileExist, doesPathExist, getCurrentDirectory)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
@@ -272,6 +272,23 @@ checkManagedWorkflowsWith de line issue fixed = do
               | otherwise -> do
                   failed st o "Codex API-key auth" "(not found)"
                   issue "Save `OPENAI_API_KEY`, or switch `fisher.autoformalize.auth_mode` back to `auto` or `login`"
+        Antigravity -> do
+          whichIn path "agy" >>= \case
+            Just p -> ok st o "Antigravity CLI" (paren (T.pack p))
+            Nothing -> do
+              failed st o "Antigravity CLI" "(install Google Antigravity CLI so `agy` is on PATH)"
+              issue "Install Google Antigravity CLI (`agy`) for managed Lean workflows"
+          hasAgyCfg <-
+            (||)
+              <$> doesDirectoryExist (realHome </> ".gemini" </> "antigravity")
+              <*> doesDirectoryExist (realHome </> ".gemini" </> "config")
+          if hasAgyCfg
+            then ok st o "Antigravity config" "(~/.gemini detected)"
+            else warn st o "Antigravity config" "(run `agy` once to sign in)"
+          hasPlugin <- doesFileExist (realHome </> ".gemini" </> "config" </> "plugins" </> "theorem-fisher" </> "plugin.json")
+          if hasPlugin
+            then ok st o "Antigravity plugin" "(theorem-fisher installed)"
+            else warn st o "Antigravity plugin" "(optional: run `fisher antigravity install`)"
   where
     tryProject :: IO Project -> IO (Either ProjectError Project)
     tryProject = try

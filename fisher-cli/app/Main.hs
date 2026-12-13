@@ -12,6 +12,7 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (hFlush, hGetEcho, hIsTerminalDevice, hSetEcho, stderr, stdin, stdout)
 import System.IO.Error (isEOFError)
 
+import Fisher.Cli.Antigravity (AntigravityCmd, antigravityMain, antigravityParser)
 import Fisher.Cli.ConfigAuto (AutoOpts (..), autoOptsParser, configAutoCli)
 import Fisher.Cli.ConfigCmd
 import Fisher.Cli.Check (checkMain)
@@ -85,6 +86,7 @@ data Command
   | Lessons LessonsCmd
   | Sleep SleepCliOpts
   | Forensics ForensicsCliOpts
+  | AntigravityCmd' AntigravityCmd
   | ConfigShow
   | ConfigEdit
   | Version
@@ -122,6 +124,8 @@ subcommands = hsubparser $
     (info (Sleep <$> sleepOptsParser) (progDesc "Consolidate lessons, policies, and drift scorecards (or schedule overnight sleep)"))
   <> command "forensics"
     (info (Forensics <$> forensicsOptsParser) (progDesc "Inspect proof dependencies, integrity flags, trust cones, and export graphs (DOT/Mermaid/JSON)"))
+  <> command "antigravity"
+    (info (AntigravityCmd' <$> antigravityParser) (progDesc "Manage Google Antigravity integration (status, install, uninstall)"))
   <> command "version" (info (pure Version) (progDesc "Show version information"))
   <> sysCommand "setup" SysSetup "Interactive setup wizard"
   <> sysCommand "model" SysModel "Select default model and provider"
@@ -243,6 +247,7 @@ run = \case
   Lessons c -> lessonsCli c
   Sleep opts -> sleepMain opts
   Forensics opts -> forensicsMain opts
+  AntigravityCmd' c -> antigravityMain c
   ConfigShow -> configShowCli
   ConfigEdit -> configEditCli
   Version -> versionCli

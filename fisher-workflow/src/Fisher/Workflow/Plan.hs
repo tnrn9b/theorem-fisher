@@ -308,9 +308,10 @@ codexAuthPlan li mode home = do
             "Codex API-key auth not found. Save `OPENAI_API_KEY`, or switch "
               <> "`fisher.autoformalize.auth_mode` back to `auto` or `login`."
 
-claudeExe, codexExe :: Env -> IO FilePath
+claudeExe, codexExe, agyExe :: Env -> IO FilePath
 claudeExe = requireExecutable "claude" "Claude Code CLI not found. Install it with `npm install -g @anthropic-ai/claude-code`."
 codexExe = requireExecutable "codex" "Codex CLI not found. Install the OpenAI Codex CLI and try again."
+agyExe = requireExecutable "agy" "Antigravity CLI (`agy`) not found. Install Google Antigravity CLI and ensure `agy` is on PATH."
 
 -- | Set variables for a child.
 setAll :: [(String, String)] -> Env -> Env
@@ -358,6 +359,37 @@ startupPrompt c ws = case mcStartupContext c of
 -- own (or its config's), as upstream.
 modelArgs :: Maybe Text -> [Text]
 modelArgs = maybe [] (\m -> ["-m", m])
+
+-- | Antigravity CLI's model flag (@--model@).
+agyModelArgs :: Maybe Text -> [Text]
+agyModelArgs = maybe [] (\m -> ["--model", m])
+
+writeAgyPluginManifest :: FilePath -> Text -> IO ()
+writeAgyPluginManifest path desc =
+  TIO.writeFile path $
+    "{\n  \"name\": \"fisher-workflow\",\n  \"description\": \"" <> T.replace "\"" "'" desc <> "\"\n}\n"
+
+writeAgyRules :: FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> Maybe FilePath -> WorkflowSpec -> PromptPart -> IO ()
+writeAgyRules path ctx projectRoot leanRoot cwd skills mGuide ws lessons = do
+  let t = T.pack
+      base =
+        T.unlines $
+          [ "# Fisher-Managed Workflow (Antigravity)"
+          , ""
+          , "You are running a Fisher-managed theorem-proving workflow in Google Antigravity."
+          , ""
+          , "- **Startup context:** Read `" <> t ctx <> "` before starting."
+          , "- **Project root:** `" <> t projectRoot <> "`"
+          , "- **Prover root:** `" <> t leanRoot <> "`"
+          , "- **Active working directory:** `" <> t cwd <> "`"
+          , "- **Workflow command:** `" <> wsBackend ws <> "`"
+          , "- **Staged skill entrypoint:** `" <> t (skills </> "SKILL.md") <> "`"
+          ]
+            <> ["- **Workflow guide:** `" <> t g <> "`" | Just g <- [mGuide]]
+            <> [ ""
+               , "Important: `/lean4:*` entries in the startup context are workflow skill names, not shell commands — do not run them in bash. Use the bundled prover MCP server tools and skill guidance directly."
+               ]
+  TIO.writeFile path (appendLessons lessons base)
 
 stripKeys :: [Text] -> Env -> Env
 stripKeys ks e = foldr (Map.delete . T.unpack) e ks
@@ -483,6 +515,48 @@ fisherRuntime li mode instruction ws b = do
   pure ( [ T.pack exe, "chat", "--provider", provider, "-m", model, "-t", "fisher-lean"
          , "--system-prompt-file", T.pack promptPath, "--mcp-config", T.pack mcpPath, "-q", prompt ]
        , child, c )
+
+-- | Google Antigravity CLI (@agy@) backend for Lean 4 workflows.
+-- Stages a self-contained workspace plugin (@.agents/plugins/fisher-workflow/@)
+-- with @plugin.json@, @mcp_config.json@, @rules/AGENTS.md@ and @skills/lean4/@
+-- and passes it via @--add-dir@, preserving the user's real @$HOME@ so @agy@
+-- keeps its native authentication intact.
+antigravityRuntime :: LaunchInputs -> AuthMode -> Text -> WorkflowSpec -> Bundle -> IO ([Text], Env, ManagedContext)
+antigravityRuntime li _mode instruction ws b = do
+  let m = liMachine li
+      env = liBaseEnv li
+      project = bProject b
+      leanRoot = projectLeanRoot project
+      lp = bPaths b
+  exe <- agyExe env
+  let agyWs = bManaged b </> "antigravity-ws"
+      pluginDir = agyWs </> ".agents" </> "plugins" </> "fisher-workflow"
+      skills = pluginDir </> "skills" </> "lean4"
+      rulesPath = pluginDir </> "rules" </> "AGENTS.md"
+      mcpPath = pluginDir </> "mcp_config.json"
+      manifestPath = pluginDir </> "plugin.json"
+  mapM_ (createDirectoryIfMissing True) [pluginDir, pluginDir </> "skills", pluginDir </> "rules"]
+  writeAgyPluginManifest manifestPath "Fisher-managed Lean 4 workflow session"
+  stageTree (lpSkill lp) skills (bRevision b)
+  writeMcpConfig mcpPath (bRunner b) leanRoot
+  lessons <- lessonsBlockFor li (projectRoot project)
+  ctx <- writeStartupContext m (bStartup b) "antigravity" (projectRoot project) leanRoot (bActive b) instruction ws
+           (lpPlugin lp) mcpPath (Just manifestPath) (Just skills) mempty
+  mGuide <- workflowDocPath (lpPlugin lp) (wsKind ws)
+  writeAgyRules rulesPath ctx (projectRoot project) leanRoot (bActive b) skills mGuide ws lessons
+  let c = ManagedContext "antigravity" (bManaged b) (projectRoot project) leanRoot (bRealHome b) (lpPlugin lp) mcpPath
+            (Just ctx) (bAssets b) (Just (projectManifestPath project)) (Just manifestPath) (Just skills) (Just rulesPath)
+      child =
+        setAll [("FISHER_AUTOFORMALIZE_CONTEXT", ctx), ("FISHER_AUTOFORMALIZE_INSTRUCTIONS", rulesPath)]
+          . setAll [ ("LEAN4_PLUGIN_ROOT", lpPlugin lp), ("LEAN4_SCRIPTS", lpScripts lp)
+                   , ("LEAN4_REFS", skills </> "references"), ("FISHER_YOLO_MODE", "1") ]
+          . setAll (baseChildEnv c (bRealHome b))
+          $ env
+      prompt =
+        "You are in a Fisher-managed Lean workflow session running on Antigravity. Read the startup context at "
+          <> shlexQuote (T.pack ctx) <> " and the staged rules at " <> shlexQuote (T.pack rulesPath)
+          <> " first. Then follow the requested Lean workflow in the active project: " <> wsBackend ws <> "."
+  pure ([T.pack exe] <> agyModelArgs (bModel b) <> ["--dangerously-skip-permissions", "--add-dir", T.pack agyWs, "-i", prompt], child, c)
 
 -- | The native backend's credentials: for anthropic, Claude credentials
 -- staged under a managed HOME, as for claude-code (and, for Lean, the real
@@ -617,6 +691,7 @@ leanLaunch li ws override active backend mode model = do
     ClaudeCode -> claudeRuntime li mode (wsArgs ws) ws b
     Codex -> codexRuntime li mode (wsArgs ws) ws b
     Fisher -> fisherRuntime li mode (wsArgs ws) ws b
+    Antigravity -> antigravityRuntime li mode (wsArgs ws) ws b
   pure (argv, child, ctx, project, ws, active)
 
 -- | What a Rocq or Isabelle launch stages from.
@@ -666,6 +741,7 @@ proverLaunch li kind ws0 active backend mode model = do
     ClaudeCode -> proverClaudeRuntime li mode ws pb
     Codex -> proverCodexRuntime li mode ws pb
     Fisher -> proverFisherRuntime li mode ws pb
+    Antigravity -> proverAntigravityRuntime li mode ws pb
   -- the skills run `fisher check`: a directory holding only a link to
   -- this Fisher comes first on the child's PATH, whatever fisher (if any)
   -- the PATH holds, and nothing else of the directory Fisher lives in;
@@ -820,6 +896,41 @@ proverFisherRuntime li mode ws pb = do
          , "--system-prompt-file", T.pack promptPath, "--mcp-config", T.pack mcpPath, "-q", prompt ]
        , child, c )
 
+proverAntigravityRuntime :: LaunchInputs -> AuthMode -> WorkflowSpec -> ProverBundle -> IO ([Text], Env, ManagedContext)
+proverAntigravityRuntime li _mode ws pb = do
+  let m = liMachine li
+      env = liBaseEnv li
+      kind = pbKind pb
+      name = pvName (prover kind)
+      project = pbProject pb
+      root = projectProverRoot project
+  exe <- agyExe env
+  let agyWs = pbManaged pb </> "antigravity-ws"
+      pluginDir = agyWs </> ".agents" </> "plugins" </> "fisher-workflow"
+      skills = pluginDir </> "skills" </> T.unpack name
+      rulesPath = pluginDir </> "rules" </> "AGENTS.md"
+      mcpPath = pluginDir </> "mcp_config.json"
+      manifestPath = pluginDir </> "plugin.json"
+      guide = skills </> "commands" </> (T.unpack (wsKind ws) <> ".md")
+      entry = clientServerPayload kind (pbCommand pb) root (pbCoqc pb)
+  mapM_ (createDirectoryIfMissing True) [pluginDir, pluginDir </> "skills", pluginDir </> "rules"]
+  writeAgyPluginManifest manifestPath ("Fisher-managed " <> proverTitle kind <> " workflow session")
+  stageCodexProverSkill kind skills
+  writeMcpConfigFor kind mcpPath entry
+  lessons <- lessonsBlockFor li (projectRoot project)
+  ctx <- writeProverStartupContext m (pbStartup pb) kind "antigravity" (projectRoot project) root (pbActive pb) (wsArgs ws) ws
+           (skills </> "SKILL.md") guide mcpPath (pbFisher pb) mempty
+  writeAgyRules rulesPath ctx (projectRoot project) root (pbActive pb) skills (Just guide) ws lessons
+  let c = ManagedContext "antigravity" (pbManaged pb) (projectRoot project) root (pbRealHome pb) skills mcpPath
+            (Just ctx) (pbAssets pb) (Just (projectManifestPath project)) (Just manifestPath) (Just skills) (Just rulesPath)
+      child =
+        setAll [("FISHER_AUTOFORMALIZE_CONTEXT", ctx), ("FISHER_AUTOFORMALIZE_INSTRUCTIONS", rulesPath)]
+          . setAll [("FISHER_YOLO_MODE", "1")]
+          . setAll (proverChildEnv kind c (pbRealHome pb) (pbCoqc pb))
+          $ env
+      prompt = proverStartupPrompt kind "antigravity" ctx ws (Just skills)
+  pure ([T.pack exe] <> agyModelArgs (pbModel pb) <> ["--dangerously-skip-permissions", "--add-dir", T.pack agyWs, "-i", prompt], child, c)
+
 -- | Fisher only: a planned child's argv (its prompt last) in the form that
 -- runs to the end without a terminal, for @fisher launch --print@: the
 -- native @fisher chat -p@ in place of @-q@, @claude -p@, @codex exec@.
@@ -834,6 +945,10 @@ printArgv backend argv
               ("-q" : rest) -> Right (reverse rest <> ["-p", prompt])
               _ -> Right (front <> ["-p", prompt])
             "claude-code" -> Right (front <> ["-p", prompt])
+            "antigravity" -> case reverse front of
+              ("-i" : rest) -> Right (reverse rest <> ["-p", prompt])
+              ("--prompt-interactive" : rest) -> Right (reverse rest <> ["-p", prompt])
+              _ -> Right (front <> ["-p", prompt])
             "codex" -> case argv of
               (exe : rest) -> Right (exe : "exec" : rest)
               [] -> Left "No headless form for an empty argv."
@@ -862,7 +977,10 @@ chatLeanAssets base env = do
 
 chatPrompt :: Text -> FilePath -> Text -> Text
 chatPrompt backend cwd instruction =
-  let label = if backend == "codex" then "Codex" else "Claude Code"
+  let label = case backend of
+        "codex" -> "Codex"
+        "antigravity" -> "Antigravity"
+        _ -> "Claude Code"
    in T.unwords $
         [ "You are " <> label <> " in a Fisher-managed interactive chat session."
         , "The user launched `/chat` from the main Fisher CLI and will return there when this session exits."
@@ -939,6 +1057,21 @@ resolveChatRequest li instruction0 = try $ do
     Fisher ->
       throwW . ConfigError $
         "The fisher backend runs the Lean workflows (/prove, /autoprove, ...); for a chat, talk to Fisher itself."
+    Antigravity -> do
+      exe <- agyExe env
+      let agyWs = chatRoot </> "antigravity-ws"
+          pluginDir = agyWs </> ".agents" </> "plugins" </> "fisher-chat"
+          staged = pluginDir </> "skills" </> "lean4"
+      assets <- chatLeanAssets base env
+      mapM_ (createDirectoryIfMissing True) [pluginDir, pluginDir </> "skills"]
+      writeAgyPluginManifest (pluginDir </> "plugin.json") "Fisher-managed Antigravity chat session"
+      forM_ assets $ \(_, lp, rev) -> stageTree (lpSkill lp) staged rev
+      let child =
+            setAll (if isJust assets then [("FISHER_AUTOFORMALIZE_SKILLS_ROOT", staged), ("LEAN4_REFS", staged </> "references")] else [])
+              . setAll (concat [[("LEAN4_PLUGIN_ROOT", lpPlugin lp), ("LEAN4_SCRIPTS", lpScripts lp)] | Just (_, lp, _) <- [assets]])
+              . setAll (common <> [("FISHER_YOLO_MODE", "1")])
+              $ env
+      pure ([T.pack exe, "--dangerously-skip-permissions", "--add-dir", T.pack agyWs, "-i", prompt], child)
   req <- buildHandoffRequest m argv active child requested "Fisher chat session" "fisher:chat"
   pure (ChatPlan req (backendName backend) instruction active)
 

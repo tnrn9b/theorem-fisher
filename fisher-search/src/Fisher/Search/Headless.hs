@@ -45,6 +45,7 @@ headlessArgv backend argv extra maxTurns = case unsnoc argv of
      in case backend of
           "claude-code" -> Right (front <> ["-p", prompt, "--output-format", "stream-json", "--verbose", "--max-turns", turns])
           b | b == nativeBackend -> Right (dropQ front <> ["-p", prompt, "--output-format", "stream-json", "--max-turns", turns])
+          "antigravity" -> Right (dropI front <> ["-p", prompt, "--output-format", "stream-json"])
           "codex" -> case front of
             exe : rest -> Right ([exe, "exec", "--json"] <> rest <> [prompt])
             [] -> Left "empty launch argv"
@@ -52,5 +53,9 @@ headlessArgv backend argv extra maxTurns = case unsnoc argv of
   where
     dropQ xs = case unsnoc xs of
       Just (ys, "-q") -> ys
+      _ -> xs
+    dropI xs = case unsnoc xs of
+      Just (ys, "-i") -> ys
+      Just (ys, "--prompt-interactive") -> ys
       _ -> xs
     unsnoc xs = if null xs then Nothing else Just (init xs, last xs)

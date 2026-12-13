@@ -1,0 +1,6 @@
+{
+  "name": "theorem-fisher",
+  "description": "Lean 4, Rocq, and Isabelle theorem proving, parallel proof-search swarms, proof forensics, and autoformalization powered by Theorem Fisher.",
+  "author": "Tom Reynolds",
+  "repository": "https://github.com/tnrn9b/theorem-fisher"
+}
