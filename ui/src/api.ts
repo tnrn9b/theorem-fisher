@@ -758,6 +758,8 @@ export const api = {
     postJson<Lesson>("/api/lessons", project ? { id, action, project } : { id, action }),
   forensicsLoad: (path: string, reload = false) =>
     postJson<ForensicsLoadResponse>(`/api/forensics/load${reload ? "?reload=1" : ""}`, { path }),
+  forensicsUpload: (files: { path: string; content: string }[], name?: string) =>
+    postJson<ForensicsLoadResponse>("/api/forensics/upload", name ? { name, files } : { files }),
   forensicsSubgraph: (
     path: string,
     focus: string[],

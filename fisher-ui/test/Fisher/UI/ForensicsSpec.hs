@@ -119,3 +119,64 @@ spec = describe "/api/forensics/*" $ do
       statusCode (simpleStatus rBad) `shouldBe` 422
       BS.length (BL.toStrict (simpleBody rBad)) `shouldSatisfy` (> 0)
       BC.null (BL.toStrict (simpleBody rBad)) `shouldBe` False
+
+  it "uploads single and multi-file Lean payloads in memory, queries them, and rejects bad filenames" $ do
+    env <- newForensicsEnv
+    let app = serve gate [forensicsApi env]
+        authHeaders =
+          [ ("Host", "127.0.0.1:8732")
+          , ("Cookie", "fisher_ui_8732=" <> TE.encodeUtf8 (gToken gate))
+          , ("Origin", "http://127.0.0.1:8732")
+          ]
+        doGet rawPath =
+          runSession
+            (request (setPath defaultRequest {requestMethod = methodGet, requestHeaderHost = Just "127.0.0.1:8732", requestHeaders = authHeaders} rawPath))
+            app
+        doPost rawPath body =
+          runSession
+            ( srequest
+                ( SRequest
+                    (setPath defaultRequest {requestMethod = methodPost, requestHeaderHost = Just "127.0.0.1:8732", requestHeaders = ("Content-Type", "application/json") : authHeaders} rawPath)
+                    body
+                )
+            )
+            app
+        decodeJson bs = case A.eitherDecode bs of
+          Right v -> pure v
+          Left e -> expectationFailure ("invalid JSON: " <> e) >> pure A.Null
+
+    -- 1. Multi-file upload resolves cross-file dependencies in memory
+    let payload =
+          A.object
+            [ "files"
+                A..= [ A.object ["path" A..= ("Base.lean" :: T.Text), "content" A..= ("namespace Up\ndef basePred : Prop := True\nend Up\n" :: T.Text)]
+                     , A.object ["path" A..= ("Main.lean" :: T.Text), "content" A..= ("import Base\nnamespace Up\ndef aliasPred : Prop := basePred\ntheorem topThm : aliasPred := by\n  sorry\nend Up\n" :: T.Text)]
+                     ]
+            ]
+    rUp <- doPost "/api/forensics/upload" (A.encode payload)
+    statusCode (simpleStatus rUp) `shouldBe` 200
+    vUp <- decodeJson (simpleBody rUp)
+    key "nodeCount" (key "summary" vUp) `shouldBe` A.Number 3
+    key "fileCount" (key "summary" vUp) `shouldBe` A.Number 2
+    uploadKey <- case key "root" (key "summary" vUp) of
+      A.String t | "upload:" `T.isPrefixOf` t -> pure t
+      other -> expectationFailure ("expected upload: root, got " <> show other) >> pure ""
+
+    -- 2. Subsequent GET /subgraph and /path work seamlessly with upload:... handle
+    let qUp = urlEncode True (TE.encodeUtf8 uploadKey)
+    rPath <- doGet ("/api/forensics/path?path=" <> qUp <> "&from=topThm&to=basePred")
+    statusCode (simpleStatus rPath) `shouldBe` 200
+    vPath <- decodeJson (simpleBody rPath)
+    key "found" vPath `shouldBe` A.Bool True
+    length (arr (key "steps" vPath)) `shouldBe` 2
+
+    -- 3. Rejects non-.lean files and path traversal
+    rNonLean <- doPost "/api/forensics/upload" (A.encode (A.object ["name" A..= ("notes.txt" :: T.Text), "content" A..= ("hello" :: T.Text)]))
+    statusCode (simpleStatus rNonLean) `shouldBe` 400
+
+    rTrav <- doPost "/api/forensics/upload" (A.encode (A.object ["name" A..= ("../escape.lean" :: T.Text), "content" A..= ("def x := 1" :: T.Text)]))
+    statusCode (simpleStatus rTrav) `shouldBe` 400
+
+    -- 4. Unknown upload handle returns 422 cleanly without touching disk
+    rExpired <- doGet "/api/forensics/overview?path=upload:999/gone.lean"
+    statusCode (simpleStatus rExpired) `shouldBe` 422

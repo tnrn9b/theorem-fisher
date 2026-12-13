@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   api,
@@ -40,9 +40,13 @@ export default function Forensics() {
   const [params, setParams] = useSearchParams();
   const [pathInput, setPathInput] = useState(params.get("path") ?? "");
   const [loadedPath, setLoadedPath] = useState<string | null>(null);
+  const [uploadLabel, setUploadLabel] = useState<string | null>(null);
   const [loaded, setLoaded] = useState<ForensicsLoadResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // View mode & slice controls
   const [mode, setMode] = useState<ViewMode>("cone");
@@ -83,6 +87,7 @@ export default function Forensics() {
       const res = await api.forensicsLoad(trimmed, reload);
       setLoaded(res);
       setLoadedPath(res.summary.root);
+      setUploadLabel(null);
       setPathInput(res.summary.root);
       setParams((prev) => {
         const next = new URLSearchParams(prev);
@@ -98,6 +103,76 @@ export default function Forensics() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function doUploadFiles(fileList: FileList | File[]) {
+    const all = Array.from(fileList);
+    if (all.length === 0) return;
+    const leanFiles = all.filter((f) => f.name.endsWith(".lean"));
+    if (leanFiles.length === 0) {
+      setError("Please select or drop at least one .lean file.");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const payload = await Promise.all(
+        leanFiles.map(async (f) => ({
+          path: (f.webkitRelativePath && f.webkitRelativePath.endsWith(".lean") ? f.webkitRelativePath : f.name),
+          content: await f.text(),
+        })),
+      );
+      const label = leanFiles.length === 1 ? leanFiles[0].name : `${leanFiles.length} uploaded .lean files`;
+      const res = await api.forensicsUpload(payload, label);
+      setLoaded(res);
+      setLoadedPath(res.summary.root);
+      setUploadLabel(label);
+      setParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("path");
+        next.delete("focus");
+        return next;
+      });
+      setSearchHits(res.summary.headlines);
+      const firstFocus = res.summary.headlines[0]?.id ?? null;
+      setFocusId(firstFocus);
+      setSelectedId(firstFocus);
+      setPathResult(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  function onDragEnter(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  }
+
+  function onDragOver(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function onDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  }
+
+  function onDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void doUploadFiles(e.dataTransfer.files);
     }
   }
 
@@ -215,22 +290,49 @@ export default function Forensics() {
     setSelectedId(id);
     setParams((prev) => {
       const next = new URLSearchParams(prev);
-      if (loadedPath) next.set("path", loadedPath);
-      next.set("focus", id);
+      if (loadedPath && !loadedPath.startsWith("upload:")) {
+        next.set("path", loadedPath);
+        next.set("focus", id);
+      }
       return next;
     });
   }
 
   const summary = loaded?.summary;
+  const isUploaded = Boolean(loadedPath?.startsWith("upload:"));
 
   return (
-    <div className={css.page}>
+    <div
+      className={css.page}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {dragging && (
+        <div className={css.dropOverlay} data-testid="forensics-drop-overlay">
+          <div className={css.dropOverlayCard}>Drop .lean file(s) to analyze</div>
+        </div>
+      )}
+
       <h1>Proof Forensics</h1>
       <p className="muted" style={{ marginTop: 0 }}>
         Inspect how Lean 4 definitions, lemmas, and theorems actually connect — separating{" "}
         <strong>statement</strong> claims from <strong>body/proof</strong> dependencies and surfacing
         integrity flags offline.
       </p>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".lean"
+        multiple
+        className={css.hiddenInput}
+        data-testid="forensics-file-input"
+        onChange={(e) => {
+          if (e.target.files) void doUploadFiles(e.target.files);
+        }}
+      />
 
       <form
         className={css.loaderBar}
@@ -248,9 +350,18 @@ export default function Forensics() {
           aria-label="Lean file or project directory path"
         />
         <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={loading}>
-          {loading ? "Analyzing…" : "Analyze"}
+          {loading ? "Analyzing…" : "Analyze path"}
         </button>
-        {loadedPath && (
+        <button
+          type="button"
+          className={css.btn}
+          disabled={loading}
+          data-testid="forensics-upload-btn"
+          onClick={() => fileInputRef.current?.click()}
+        >
+          Upload .lean
+        </button>
+        {loadedPath && !isUploaded && (
           <button
             type="button"
             className={css.btn}
@@ -264,9 +375,32 @@ export default function Forensics() {
 
       {error && <div className={css.error}>{error}</div>}
 
+      {!summary && !loading && (
+        <div
+          className={`${css.dropZone} ${dragging ? css.dropZoneActive : ""}`}
+          role="button"
+          tabIndex={0}
+          data-testid="forensics-dropzone"
+          onClick={() => fileInputRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
+        >
+          <div className={css.dropZoneTitle}>Drag &amp; drop Lean 4 file(s) here, or click to upload</div>
+          <div className={css.dropZoneHint}>
+            Supports single standalone <code>.lean</code> files or multiple <code>.lean</code> files at once — analyzed
+            in memory without needing a Lean toolchain.
+          </div>
+        </div>
+      )}
+
       {summary && (
         <>
           <div className={css.summaryStrip} data-testid="forensics-summary">
+            {uploadLabel && <span className={css.uploadBadge}>Uploaded: {uploadLabel}</span>}
             <span>
               <strong>{summary.nodeCount.toLocaleString()}</strong> declarations across{" "}
               <strong>{summary.fileCount}</strong> file{summary.fileCount === 1 ? "" : "s"}
