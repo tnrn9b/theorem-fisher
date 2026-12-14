@@ -84,6 +84,11 @@ isSecret n =
 strategies :: [Text]
 strategies = ["compress", "clm", "rlm"]
 
+-- | The per-role search model keys under @fisher.search.roles.*@.
+roleModelKeys :: [Text]
+roleModelKeys =
+  ["coordinator", "planner", "worker", "helper", "verifier", "retriever", "summarizer", "judge"]
+
 -- | One settings write at a time.
 writeLock :: MVar ()
 writeLock = unsafePerformIO (newMVar ())
@@ -102,6 +107,7 @@ data Current = Current
   , cModel :: Text
   , cAuto :: Text
   , cStrategy :: Text
+  , cRoleModels :: Map.Map Text Text
   , cWarnings :: [Text]
   }
 
@@ -123,7 +129,12 @@ current home = do
       auto = case getPath ["fisher", "autoformalize", "model"] cfg of
         Just (A.String t) -> T.strip t
         _ -> ""
-  pure (Current provider model auto strategy warnings)
+      roleModels =
+        Map.fromList
+          [ (rk, fromMaybe "" (text ["fisher", "search", "roles", rk]))
+          | rk <- roleModelKeys
+          ]
+  pure (Current provider model auto strategy roleModels warnings)
 
 -- | The GET body.
 settingsView :: FilePath -> IO A.Value
@@ -143,6 +154,7 @@ settingsView home = do
       [ "provider" A..= cProvider c
       , "model" A..= cModel c
       , "autoformalizeModel" A..= cAuto c
+      , "roleModels" A..= A.object [K.fromText rk A..= Map.findWithDefault "" rk (cRoleModels c) | rk <- roleModelKeys]
       , "contextStrategy" A..= cStrategy c
       , "strategies" A..= strategies
       , "auto" A..= A.object
@@ -205,11 +217,26 @@ post home r =
             Just A.Null -> Right []
             Just (A.Array xs) -> Right (foldr (:) [] xs)
             Just _ -> Left "keys is a list of {name, value}"
+          roleModelsIn = case KM.lookup "roleModels" o of
+            Nothing -> Right []
+            Just A.Null -> Right []
+            Just (A.Object rmObj) ->
+              traverse parseRolePair (KM.toList rmObj)
+            Just _ -> Left "roleModels must be an object mapping role names to model strings"
+          parseRolePair (k, v) =
+            let rk = K.toText k
+             in if rk `notElem` roleModelKeys
+                  then Left ("unknown role model key: " <> rk)
+                  else case v of
+                    A.String t -> (,) rk <$> configText True ("roleModels." <> rk) t
+                    A.Null -> Right (rk, "")
+                    _ -> Left ("roleModels." <> rk <> " is not text")
           (errs, given) = partitionEithers [either Left (Right . (,) k) e | (k, Just e) <- fields]
-      case (errs, keysIn >>= traverse keyWrite) of
-        (e : _, _) -> pure (bad badRequest400 e)
-        (_, Left e) -> pure (bad badRequest400 e)
-        (_, Right keys) -> do
+      case (errs, keysIn >>= traverse keyWrite, roleModelsIn) of
+        (e : _, _, _) -> pure (bad badRequest400 e)
+        (_, Left e, _) -> pure (bad badRequest400 e)
+        (_, _, Left e) -> pure (bad badRequest400 e)
+        (_, Right keys, Right roleUpdates) -> do
           let new k = lookup (k :: Text) given
               changed k old = maybe False (/= old) (new k)
               model = fromMaybe (cModel c) (new "model")
@@ -220,6 +247,10 @@ post home r =
                   <> [ ("model.provider", p) | changed "provider" (cProvider c), Just p <- [new "provider"] ]
                   <> [ ("fisher.autoformalize.model", a) | changed "autoformalizeModel" (cAuto c), Just a <- [new "autoformalizeModel"] ]
                   <> [ ("fisher.context", s) | changed "contextStrategy" (cStrategy c), Just s <- [new "contextStrategy"] ]
+                  <> [ ("fisher.search.roles." <> rk, mv)
+                     | (rk, mv) <- roleUpdates
+                     , mv /= Map.findWithDefault "" rk (cRoleModels c)
+                     ]
           ok <- if null writes then pure True else userFileIsMapping home
           if not ok
             then pure (bad conflict409 "config.yaml does not hold a mapping; fix it with fisher config edit")

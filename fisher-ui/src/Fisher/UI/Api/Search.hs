@@ -639,7 +639,21 @@ start env r = do
       | Just p <- textField "project" o, Just f <- textField "file" o -> do
           let graph = fromMaybe False (boolField "graph" o)
               auto = fromMaybe True (boolField "auto" o)
-              flags = Flags graph auto (fromMaybe True (boolField "retrieval" o)) (fromMaybe True (boolField "library" o))
+              optModel k = case textField k o of
+                Just t ->
+                  let s = T.strip t
+                   in if T.null s || T.any (`elem` ("\r\n\0" :: String)) s then Nothing else Just s
+                Nothing -> Nothing
+              flags =
+                Flags
+                  graph
+                  auto
+                  (fromMaybe True (boolField "retrieval" o))
+                  (fromMaybe True (boolField "library" o))
+                  (optModel "plannerModel")
+                  (optModel "workerModel")
+                  (optModel "verifierModel")
+                  (optModel "coordinatorModel")
               project = T.unpack p
           isDir <- doesDirectoryExist project
           if not (isAbsolute project) || not isDir
@@ -667,13 +681,29 @@ start env r = do
       | otherwise = launch env proj rel flags
 
 -- | A search run's choices: the lemma graph, the automation, the facts
--- (retrieval) and the lemma library.
-data Flags = Flags { fGraph :: Bool, fAuto :: Bool, fRetrieval :: Bool, fLibrary :: Bool }
+-- (retrieval), the lemma library, and optional per-role model overrides.
+data Flags = Flags
+  { fGraph :: Bool
+  , fAuto :: Bool
+  , fRetrieval :: Bool
+  , fLibrary :: Bool
+  , fPlannerModel :: Maybe Text
+  , fWorkerModel :: Maybe Text
+  , fVerifierModel :: Maybe Text
+  , fCoordinatorModel :: Maybe Text
+  }
 
 -- | The flags of @fisher search@ for them (none for the defaults).
 flagArgs :: Flags -> [String]
 flagArgs f =
-  ["--graph" | fGraph f] <> ["--no-auto" | not (fAuto f)] <> ["--no-retrieval" | not (fRetrieval f)] <> ["--no-library" | not (fLibrary f)]
+  ["--graph" | fGraph f]
+    <> ["--no-auto" | not (fAuto f)]
+    <> ["--no-retrieval" | not (fRetrieval f)]
+    <> ["--no-library" | not (fLibrary f)]
+    <> concat [["--planner-model", T.unpack m] | fGraph f, Just m <- [fPlannerModel f]]
+    <> concat [["--worker-model", T.unpack m] | Just m <- [fWorkerModel f]]
+    <> concat [["--verifier-model", T.unpack m] | fGraph f, Just m <- [fVerifierModel f]]
+    <> concat [["--coordinator-model", T.unpack m] | Just m <- [fCoordinatorModel f]]
 
 -- | The directory of a lakefile at or above the file's (as fisher search
 -- finds its project).

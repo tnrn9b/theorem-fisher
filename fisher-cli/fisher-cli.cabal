@@ -185,6 +185,7 @@ test-suite fisher-cli-test
       Fisher.Cli.LearnSpec
       Fisher.Cli.LessonsSpec
       Fisher.Cli.ProverChatSpec
+      Fisher.Cli.RoleModelsConfigSpec
       Fisher.Cli.RunsSpec
       Fisher.Cli.ScratchSpec
       Fisher.Cli.SearchSpec

@@ -27,19 +27,28 @@ function StartSearch({ projects }: { projects: string[] }) {
   const [auto, setAuto] = useState(true);
   const [retrieval, setRetrieval] = useState(true);
   const [library, setLibrary] = useState(true);
+  const [plannerModel, setPlannerModel] = useState("");
+  const [workerModel, setWorkerModel] = useState("");
+  const [verifierModel, setVerifierModel] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
-    api.startSearch(project.trim(), file.trim(), graph, auto, retrieval, library).then(
-      (r) => nav(`/search/${encodeURIComponent(r.run)}`),
-      (err: Error) => {
-        setBusy(false);
-        setError(err.message);
-      },
-    );
+    api
+      .startSearch(project.trim(), file.trim(), graph, auto, retrieval, library, {
+        plannerModel: graph ? plannerModel.trim() : "",
+        workerModel: workerModel.trim(),
+        verifierModel: graph ? verifierModel.trim() : "",
+      })
+      .then(
+        (r) => nav(`/search/${encodeURIComponent(r.run)}`),
+        (err: Error) => {
+          setBusy(false);
+          setError(err.message);
+        },
+      );
   };
   return (
     <form className={bcss.startSearch} onSubmit={submit} aria-label="Start a search">
@@ -72,6 +81,37 @@ function StartSearch({ projects }: { projects: string[] }) {
         <input type="checkbox" checked={library} onChange={(e) => setLibrary(e.target.checked)} />
         Library
       </label>
+      <label className={bcss.grow} title="Optional execution/worker model override (--worker-model)">
+        Execution / worker model
+        <input
+          type="text"
+          value={workerModel}
+          onChange={(e) => setWorkerModel(e.target.value)}
+          placeholder="Settings default"
+        />
+      </label>
+      {graph && (
+        <>
+          <label className={bcss.grow} title="Optional orchestration/planner model override (--planner-model)">
+            Orchestration / planner model
+            <input
+              type="text"
+              value={plannerModel}
+              onChange={(e) => setPlannerModel(e.target.value)}
+              placeholder="Settings default"
+            />
+          </label>
+          <label className={bcss.grow} title="Optional verifier model override (--verifier-model)">
+            Verifier model
+            <input
+              type="text"
+              value={verifierModel}
+              onChange={(e) => setVerifierModel(e.target.value)}
+              placeholder="Settings default"
+            />
+          </label>
+        </>
+      )}
       <button type="submit" disabled={busy}>
         {busy ? "Starting..." : "Start search"}
       </button>

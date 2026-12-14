@@ -363,10 +363,22 @@ export interface KeyRow {
   last4: string | null;
 }
 
+export interface RoleModels {
+  coordinator?: string;
+  planner?: string;
+  worker?: string;
+  helper?: string;
+  verifier?: string;
+  retriever?: string;
+  summarizer?: string;
+  judge?: string;
+}
+
 export interface Settings {
   provider: string;
   model: string;
   autoformalizeModel: string;
+  roleModels?: RoleModels;
   contextStrategy: string;
   strategies: string[];
   auto: { tactics: string[]; seconds: number; repair: boolean; disprove: boolean; settable: boolean };
@@ -381,6 +393,7 @@ export interface SettingsWrite {
   provider?: string;
   model?: string;
   autoformalizeModel?: string;
+  roleModels?: RoleModels;
   contextStrategy?: string;
   keys?: { name: string; value: string }[];
 }
@@ -762,8 +775,27 @@ export const api = {
     postJson<HandBack>(`${sid(id)}/handback`, { path, text, base }),
   searches: () => getJson<SearchRow[]>("/api/search"),
   search: (id: string) => getJson<SearchDetail>(rid(id)),
-  startSearch: (project: string, file: string, graph: boolean, auto: boolean, retrieval = true, library = true) =>
-    postJson<{ run: string }>("/api/search", { project, file, graph, auto, retrieval, library }),
+  startSearch: (
+    project: string,
+    file: string,
+    graph: boolean,
+    auto: boolean,
+    retrieval = true,
+    library = true,
+    roles?: { plannerModel?: string; workerModel?: string; verifierModel?: string; coordinatorModel?: string },
+  ) =>
+    postJson<{ run: string }>("/api/search", {
+      project,
+      file,
+      graph,
+      auto,
+      retrieval,
+      library,
+      ...(roles?.plannerModel ? { plannerModel: roles.plannerModel } : {}),
+      ...(roles?.workerModel ? { workerModel: roles.workerModel } : {}),
+      ...(roles?.verifierModel ? { verifierModel: roles.verifierModel } : {}),
+      ...(roles?.coordinatorModel ? { coordinatorModel: roles.coordinatorModel } : {}),
+    }),
   stopSearch: (id: string) => postJson<{ status: string }>(`${rid(id)}/stop`, {}),
   applySearch: (id: string, force = false) => postJson<{ written: string }>(`${rid(id)}/apply`, force ? { force: true } : {}),
   settings: () => getJson<Settings>("/api/settings"),

@@ -141,6 +141,7 @@ module Fisher.Cli.Search
   , cascadeFor
   , resolveRoleModel
   , searchTiersConfig
+  , searchRoleModelsConfig
   , searchStallRdeConfig
   , parseStopReason
   , modelCommand
@@ -765,6 +766,19 @@ searchTiersConfig cfg = case getPath ["fisher", "search", "tiers"] cfg of
   Just (A.Array xs) -> [T.strip t | A.String t <- toList xs, not (T.null (T.strip t))]
   _ -> []
 
+-- | @fisher.search.roles@ in @config.yaml@: persistent per-role model defaults
+-- (e.g. @fisher.search.roles.planner@, @fisher.search.roles.worker@). Blank
+-- strings and unknown role names are ignored.
+searchRoleModelsConfig :: A.Value -> Map.Map Role T.Text
+searchRoleModelsConfig cfg =
+  Map.fromList
+    [ (role, trimmed)
+    | role <- [minBound .. maxBound]
+    , Just (A.String raw) <- [getPath ["fisher", "search", "roles", roleName role] cfg]
+    , let trimmed = T.strip raw
+    , not (T.null trimmed)
+    ]
+
 -- | @fisher.search.stall_rde@ in the config: a positive finite number
 -- enabling RDE-guided stall escalation unconditionally (independent of
 -- @native_provider@).
@@ -960,12 +974,20 @@ savedDefaults cfg = policyDefaults unflagged (cascadeFor unflagged (searchTiersC
     unflagged = nativeSearchDefaults cfg [] defaultRunArgs
 
 nativeSearchDefaults :: A.Value -> [(String, String)] -> RunArgs -> RunArgs
-nativeSearchDefaults cfg env ra
-  | nativeProviderName cfg (T.pack <$> lookup "FISHER_AUTOFORMALIZE_NATIVE_PROVIDER" env) == "custom"
-  , resolveBackend cfg env == Right Fisher =
-      ra { raBackends = if raBackendsGiven ra then raBackends ra else [nativeBackend]
-         , raModel = resolveLaunchModel (raModel ra) cfg }
-  | otherwise = ra
+nativeSearchDefaults cfg env ra0 =
+  let cfgRoles0 = searchRoleModelsConfig cfg
+      -- Explicit CLI --tiers takes precedence over a saved worker role override.
+      cfgRoles = if isJust (raTiers ra0) then Map.delete Worker cfgRoles0 else cfgRoles0
+      mergedRoles = Map.union (raRoleModels ra0) cfgRoles
+      ra = ra0 {raRoleModels = mergedRoles}
+   in if nativeProviderName cfg (T.pack <$> lookup "FISHER_AUTOFORMALIZE_NATIVE_PROVIDER" env) == "custom"
+        && resolveBackend cfg env == Right Fisher
+        then
+          ra
+            { raBackends = if raBackendsGiven ra then raBackends ra else [nativeBackend]
+            , raModel = resolveLaunchModel (raModel ra) cfg
+            }
+        else ra
 
 -- | The shapes a policy is computed over: those of the given statements,
 -- the project's shapes in the stats and the previous policy's (so a

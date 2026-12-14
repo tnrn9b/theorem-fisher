@@ -286,3 +286,36 @@ spec = describe "/api/settings" $ do
       key "set" (keyRow n v) `shouldBe` A.Bool True
       [x | x <- arr (key "plain" v), key "name" x == A.String n] `shouldBe` []
     body `shouldNotSatisfy` contains "hunter"
+
+  it "reads, saves, clears, and validates per-role orchestration/execution models under fisher.search.roles.*" $ withHome True $ \home -> do
+    (_, v0, _) <- getS home
+    key "planner" (key "roleModels" v0) `shouldBe` A.String ""
+    key "worker" (key "roleModels" v0) `shouldBe` A.String ""
+
+    (code, v1, _) <-
+      postS
+        home
+        ( A.object
+            [ "roleModels"
+                A..= A.object
+                  [ "planner" A..= ("anthropic/claude-opus-4.6" :: Text)
+                  , "worker" A..= ("anthropic/claude-sonnet-4.5" :: Text)
+                  , "verifier" A..= ("anthropic/claude-opus-4.6" :: Text)
+                  ]
+            ]
+        )
+    code `shouldBe` 200
+    key "planner" (key "roleModels" v1) `shouldBe` A.String "anthropic/claude-opus-4.6"
+    key "worker" (key "roleModels" v1) `shouldBe` A.String "anthropic/claude-sonnet-4.5"
+    key "verifier" (key "roleModels" v1) `shouldBe` A.String "anthropic/claude-opus-4.6"
+    configAt home ["fisher", "search", "roles", "planner"] `shouldReturn` Just (A.String "anthropic/claude-opus-4.6")
+    configAt home ["fisher", "search", "roles", "worker"] `shouldReturn` Just (A.String "anthropic/claude-sonnet-4.5")
+
+    -- Clearing an override persists empty string
+    (code2, v2, _) <- postS home (A.object ["roleModels" A..= A.object ["worker" A..= ("" :: Text)]])
+    code2 `shouldBe` 200
+    key "worker" (key "roleModels" v2) `shouldBe` A.String ""
+
+    -- Rejects unknown role names (400)
+    (codeBad, _, _) <- postS home (A.object ["roleModels" A..= A.object ["unknown_role" A..= ("x/y" :: Text)]])
+    codeBad `shouldBe` 400

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, type Settings as SettingsData, type SettingsWrite } from "../api";
+import { api, type RoleModels, type Settings as SettingsData, type SettingsWrite } from "../api";
 import { Loaded, useLoad } from "../useLoad";
 import ClaudePanel from "./ClaudePanel";
 import css from "./settings.module.css";
@@ -40,6 +40,7 @@ function Form({ initial }: { initial: SettingsData }) {
   const [provider, setProvider] = useState(initial.provider);
   const [model, setModel] = useState(initial.model);
   const [autoModel, setAutoModel] = useState(initial.autoformalizeModel);
+  const [roleModels, setRoleModels] = useState<RoleModels>(initial.roleModels ?? {});
   const [strategy, setStrategy] = useState(initial.contextStrategy);
   const [keys, setKeys] = useState<Record<string, string>>({});
   const plainOf = (x: SettingsData) => Object.fromEntries((x.plain ?? []).map((p) => [p.name, p.value]));
@@ -55,6 +56,14 @@ function Form({ initial }: { initial: SettingsData }) {
     if (model !== base.model) w.model = model;
     if (autoModel !== base.autoformalizeModel) w.autoformalizeModel = autoModel;
     if (strategy !== base.contextStrategy) w.contextStrategy = strategy;
+    const baseRoles = base.roleModels ?? {};
+    const rolePatch: RoleModels = {};
+    for (const rk of ["coordinator", "planner", "worker", "helper", "verifier", "retriever", "summarizer", "judge"] as const) {
+      const nextVal = (roleModels[rk] ?? "").trim();
+      const prevVal = (baseRoles[rk] ?? "").trim();
+      if (nextVal !== prevVal) rolePatch[rk] = nextVal;
+    }
+    if (Object.keys(rolePatch).length > 0) w.roleModels = rolePatch;
     const basePlain = plainOf(base);
     const ks = [
       ...Object.entries(keys).filter(([, v]) => v.trim() !== ""),
@@ -74,6 +83,7 @@ function Form({ initial }: { initial: SettingsData }) {
         setProvider(s.provider);
         setModel(s.model);
         setAutoModel(s.autoformalizeModel);
+        setRoleModels(s.roleModels ?? {});
         setStrategy(s.contextStrategy);
         setKeys({});
         setPlain(plainOf(s));
@@ -132,6 +142,93 @@ function Form({ initial }: { initial: SettingsData }) {
             spellCheck={false}
           />
         </label>
+      </fieldset>
+
+      <fieldset className={css.group} data-testid="role-models">
+        <legend>Orchestration vs. execution models</legend>
+        <p className="muted">
+          Saved under <code>fisher.search.roles.*</code>. Leave blank to fall back to <code>fisher.search.tiers</code>{" "}
+          or the default model.
+        </p>
+        <label>
+          Orchestration / Planner
+          <input
+            value={roleModels.planner ?? ""}
+            onChange={(e) => setRoleModels({ ...roleModels, planner: e.target.value })}
+            placeholder="e.g. anthropic/claude-opus-4.6 (decomposes goals & plans splits)"
+            spellCheck={false}
+          />
+        </label>
+        <label>
+          Coordinator
+          <input
+            value={roleModels.coordinator ?? ""}
+            onChange={(e) => setRoleModels({ ...roleModels, coordinator: e.target.value })}
+            placeholder="e.g. anthropic/claude-opus-4.6 (orchestrates campaigns)"
+            spellCheck={false}
+          />
+        </label>
+        <label>
+          Execution / Worker
+          <input
+            value={roleModels.worker ?? ""}
+            onChange={(e) => setRoleModels({ ...roleModels, worker: e.target.value })}
+            placeholder="e.g. anthropic/claude-sonnet-4.5 (implements proofs & tactics)"
+            spellCheck={false}
+          />
+        </label>
+        <label>
+          Verifier
+          <input
+            value={roleModels.verifier ?? ""}
+            onChange={(e) => setRoleModels({ ...roleModels, verifier: e.target.value })}
+            placeholder="e.g. anthropic/claude-opus-4.6 (checks splits & proofs)"
+            spellCheck={false}
+          />
+        </label>
+        <details style={{ marginTop: "0.4rem" }}>
+          <summary className="muted" style={{ cursor: "pointer", fontSize: "0.85rem" }}>
+            Support roles (helper, judge, retriever, summarizer)
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", marginTop: "0.5rem" }}>
+            <label>
+              Helper
+              <input
+                value={roleModels.helper ?? ""}
+                onChange={(e) => setRoleModels({ ...roleModels, helper: e.target.value })}
+                placeholder="falls back to planner / default"
+                spellCheck={false}
+              />
+            </label>
+            <label>
+              Judge
+              <input
+                value={roleModels.judge ?? ""}
+                onChange={(e) => setRoleModels({ ...roleModels, judge: e.target.value })}
+                placeholder="falls back to planner / default"
+                spellCheck={false}
+              />
+            </label>
+            <label>
+              Retriever
+              <input
+                value={roleModels.retriever ?? ""}
+                onChange={(e) => setRoleModels({ ...roleModels, retriever: e.target.value })}
+                placeholder="falls back to planner / default"
+                spellCheck={false}
+              />
+            </label>
+            <label>
+              Summarizer
+              <input
+                value={roleModels.summarizer ?? ""}
+                onChange={(e) => setRoleModels({ ...roleModels, summarizer: e.target.value })}
+                placeholder="falls back to planner / default"
+                spellCheck={false}
+              />
+            </label>
+          </div>
+        </details>
       </fieldset>
 
       <fieldset className={css.group}>
