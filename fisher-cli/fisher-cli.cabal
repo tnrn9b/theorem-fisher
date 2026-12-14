@@ -44,6 +44,7 @@ library
       Fisher.Cli.Model
       Fisher.Cli.Native
       Fisher.Cli.NetTools
+      Fisher.Cli.OpenCode
       Fisher.Cli.Prompt
       Fisher.Cli.ProverChat
       Fisher.Cli.Rlm
@@ -186,6 +187,7 @@ test-suite fisher-cli-test
       Fisher.Cli.LaunchSpec
       Fisher.Cli.LearnSpec
       Fisher.Cli.LessonsSpec
+      Fisher.Cli.OpenCodeSpec
       Fisher.Cli.ProverChatSpec
       Fisher.Cli.RoleModelsConfigSpec
       Fisher.Cli.RunsSpec

@@ -1337,9 +1337,9 @@ printFactsMain ra file0 = do
 serverWanted :: RunArgs -> Bool
 serverWanted ra = isJust (autoConfig ra) && raSingle ra == Nothing
 
--- | The backends a run can name: claude-code, codex, antigravity and the native one.
+-- | The backends a run can name: claude-code, codex, antigravity, opencode and the native one.
 knownBackends :: [T.Text]
-knownBackends = ["claude-code", "codex", "antigravity", nativeBackend]
+knownBackends = ["claude-code", "codex", "antigravity", "opencode", nativeBackend]
 
 -- | The rules for a run's flags: every backend named (@--backends@,
 -- @--single@) is one of 'knownBackends'; @--graph@ takes neither

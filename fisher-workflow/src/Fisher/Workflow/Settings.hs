@@ -29,9 +29,10 @@ import Fisher.Py (lookupKey, pyStrOr)
 import Fisher.Which (whichIn)
 
 -- | 'Fisher' runs workflows on Fisher's native agent (@fisher chat@);
--- 'Antigravity' runs workflows on the Google Antigravity CLI (@agy@).
--- Upstream has neither backend.
-data Backend = ClaudeCode | Codex | Fisher | Antigravity
+-- 'Antigravity' runs workflows on the Google Antigravity CLI (@agy@);
+-- 'OpenCode' runs workflows on the OpenCode CLI (@opencode@).
+-- Upstream has none of those three backends.
+data Backend = ClaudeCode | Codex | Fisher | Antigravity | OpenCode
   deriving (Eq, Show, Enum, Bounded)
 
 backendName :: Backend -> Text
@@ -40,6 +41,7 @@ backendName = \case
   Codex -> "codex"
   Fisher -> "fisher"
   Antigravity -> "antigravity"
+  OpenCode -> "opencode"
 
 -- | Upstream's backends, the ones its messages list ("must be one of",
 -- "Available"). 'Fisher' is accepted as well but not listed, so those
@@ -52,7 +54,8 @@ aliases =
   [ ("claude", ClaudeCode), ("claude-code", ClaudeCode)
   , ("codex", Codex), ("codex-cli", Codex), ("openai-codex", Codex)
   , ("native", Fisher), ("fisher", Fisher)
-  , ("antigravity", Antigravity), ("agy", Antigravity) ]
+  , ("antigravity", Antigravity), ("agy", Antigravity)
+  , ("opencode", OpenCode), ("open-code", OpenCode) ]
 
 -- | Lower-case, @_@ and @/@ to @-@, then the aliases.
 normalizeBackendName :: Text -> Either Text Backend

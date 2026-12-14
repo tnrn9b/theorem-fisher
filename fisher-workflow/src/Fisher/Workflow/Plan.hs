@@ -24,9 +24,11 @@ module Fisher.Workflow.Plan
 
 import Control.Exception (SomeException, try)
 import Control.Monad (forM_, unless)
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), object, (.=))
+import Data.Aeson.Encode.Pretty (encodePretty)
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
+import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
 import Data.Text (Text)
@@ -308,10 +310,11 @@ codexAuthPlan li mode home = do
             "Codex API-key auth not found. Save `OPENAI_API_KEY`, or switch "
               <> "`fisher.autoformalize.auth_mode` back to `auto` or `login`."
 
-claudeExe, codexExe, agyExe :: Env -> IO FilePath
+claudeExe, codexExe, agyExe, opencodeExe :: Env -> IO FilePath
 claudeExe = requireExecutable "claude" "Claude Code CLI not found. Install it with `npm install -g @anthropic-ai/claude-code`."
 codexExe = requireExecutable "codex" "Codex CLI not found. Install the OpenAI Codex CLI and try again."
 agyExe = requireExecutable "agy" "Antigravity CLI (`agy`) not found. Install Google Antigravity CLI and ensure `agy` is on PATH."
+opencodeExe = requireExecutable "opencode" "OpenCode CLI (`opencode`) not found. Install OpenCode (https://opencode.ai) and ensure `opencode` is on PATH."
 
 -- | Set variables for a child.
 setAll :: [(String, String)] -> Env -> Env
@@ -363,6 +366,56 @@ modelArgs = maybe [] (\m -> ["-m", m])
 -- | Antigravity CLI's model flag (@--model@).
 agyModelArgs :: Maybe Text -> [Text]
 agyModelArgs = maybe [] (\m -> ["--model", m])
+
+-- | OpenCode CLI's model flag (@--model@).
+opencodeModelArgs :: Maybe Text -> [Text]
+opencodeModelArgs = maybe [] (\m -> ["--model", m])
+
+-- | Write an @opencode.json@ configuration file with a local MCP server
+-- entry using OpenCode's schema (@type: "local"@, @command: [...]@,
+-- @enabled: true@, optional @environment@) and optional @instructions@.
+writeOpencodeConfig :: FilePath -> [FilePath] -> Maybe (Text, [Text], Value) -> IO ()
+writeOpencodeConfig path instructions mServer = do
+  let baseFields =
+        [ "$schema" .= ("https://opencode.ai/config.json" :: Text) ]
+          <> ["instructions" .= map T.pack instructions | not (null instructions)]
+      mcpFields = case mServer of
+        Nothing -> []
+        Just (srvName, cmd, envVal) ->
+          let envEntries = case envVal of
+                Object o | not (KM.null o) -> ["environment" .= Object o]
+                _ -> []
+              srvObj =
+                object $
+                  [ "type" .= ("local" :: Text)
+                  , "command" .= cmd
+                  , "enabled" .= True
+                  ]
+                    <> envEntries
+           in ["mcp" .= object [K.fromText srvName .= srvObj]]
+  BL.writeFile path (encodePretty (object (baseFields <> mcpFields)) <> "\n")
+
+writeOpencodeRules :: FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> FilePath -> Maybe FilePath -> WorkflowSpec -> PromptPart -> IO ()
+writeOpencodeRules path ctx projectRoot leanRoot cwd skills mGuide ws lessons = do
+  let t = T.pack
+      base =
+        T.unlines $
+          [ "# Fisher-Managed Workflow (OpenCode)"
+          , ""
+          , "You are running a Fisher-managed theorem-proving workflow in OpenCode."
+          , ""
+          , "- **Startup context:** Read `" <> t ctx <> "` before starting."
+          , "- **Project root:** `" <> t projectRoot <> "`"
+          , "- **Prover root:** `" <> t leanRoot <> "`"
+          , "- **Active working directory:** `" <> t cwd <> "`"
+          , "- **Workflow command:** `" <> wsBackend ws <> "`"
+          , "- **Staged skill entrypoint:** `" <> t (skills </> "SKILL.md") <> "`"
+          ]
+            <> ["- **Workflow guide:** `" <> t g <> "`" | Just g <- [mGuide]]
+            <> [ ""
+               , "Important: `/lean4:*` entries in the startup context are workflow skill names, not shell commands — do not run them in bash. Use the bundled prover MCP server tools and skill guidance directly."
+               ]
+  TIO.writeFile path (appendLessons lessons base)
 
 writeAgyPluginManifest :: FilePath -> Text -> IO ()
 writeAgyPluginManifest path desc =
@@ -558,6 +611,54 @@ antigravityRuntime li _mode instruction ws b = do
           <> " first. Then follow the requested Lean workflow in the active project: " <> wsBackend ws <> "."
   pure ([T.pack exe] <> agyModelArgs (bModel b) <> ["--dangerously-skip-permissions", "--add-dir", T.pack agyWs, "-i", prompt], child, c)
 
+-- | OpenCode runtime for Lean workflows.
+-- Stages a self-contained @OPENCODE_CONFIG_DIR@ containing @opencode.json@
+-- (with local @lean-lsp@ MCP server + @instructions@), @AGENTS.md@, and
+-- @skills/lean4/@, preserving the user's real @$HOME@ so @opencode@ keeps
+-- its native provider authentication intact.
+opencodeRuntime :: LaunchInputs -> AuthMode -> Text -> WorkflowSpec -> Bundle -> IO ([Text], Env, ManagedContext)
+opencodeRuntime li _mode instruction ws b = do
+  let m = liMachine li
+      env = liBaseEnv li
+      project = bProject b
+      leanRoot = projectLeanRoot project
+      lp = bPaths b
+  exe <- opencodeExe env
+  let ocDir = bManaged b </> "opencode-config"
+      skills = ocDir </> "skills" </> "lean4"
+      rulesPath = ocDir </> "AGENTS.md"
+      cfgPath = ocDir </> "opencode.json"
+  mapM_ (createDirectoryIfMissing True) [ocDir, ocDir </> "skills"]
+  stageTree (lpSkill lp) skills (bRevision b)
+  writeOpencodeConfig cfgPath [rulesPath] (Just ("lean-lsp", bRunner b, object ["LEAN_PROJECT_PATH" .= leanRoot]))
+  lessons <- lessonsBlockFor li (projectRoot project)
+  ctx <- writeStartupContext m (bStartup b) "opencode" (projectRoot project) leanRoot (bActive b) instruction ws
+           (lpPlugin lp) cfgPath Nothing (Just skills) mempty
+  mGuide <- workflowDocPath (lpPlugin lp) (wsKind ws)
+  writeOpencodeRules rulesPath ctx (projectRoot project) leanRoot (bActive b) skills mGuide ws lessons
+  let c = ManagedContext "opencode" (bManaged b) (projectRoot project) leanRoot (bRealHome b) (lpPlugin lp) cfgPath
+            (Just ctx) (bAssets b) (Just (projectManifestPath project)) Nothing (Just skills) (Just rulesPath)
+      child =
+        setAll
+          [ ("OPENCODE_CONFIG_DIR", ocDir)
+          , ("OPENCODE_CONFIG", cfgPath)
+          , ("FISHER_AUTOFORMALIZE_CONTEXT", ctx)
+          , ("FISHER_AUTOFORMALIZE_INSTRUCTIONS", rulesPath)
+          ]
+          . setAll
+            [ ("LEAN4_PLUGIN_ROOT", lpPlugin lp)
+            , ("LEAN4_SCRIPTS", lpScripts lp)
+            , ("LEAN4_REFS", skills </> "references")
+            , ("FISHER_YOLO_MODE", "1")
+            ]
+          . setAll (baseChildEnv c (bRealHome b))
+          $ env
+      prompt =
+        "You are in a Fisher-managed Lean workflow session running on OpenCode. Read the startup context at "
+          <> shlexQuote (T.pack ctx) <> " and the staged rules at " <> shlexQuote (T.pack rulesPath)
+          <> " first. Then follow the requested Lean workflow in the active project: " <> wsBackend ws <> "."
+  pure ([T.pack exe] <> opencodeModelArgs (bModel b) <> ["--prompt", prompt], child, c)
+
 -- | The native backend's credentials: for anthropic, Claude credentials
 -- staged under a managed HOME, as for claude-code (and, for Lean, the real
 -- elan); for openrouter, the key from the environment or the Fisher home's .env.
@@ -692,6 +793,7 @@ leanLaunch li ws override active backend mode model = do
     Codex -> codexRuntime li mode (wsArgs ws) ws b
     Fisher -> fisherRuntime li mode (wsArgs ws) ws b
     Antigravity -> antigravityRuntime li mode (wsArgs ws) ws b
+    OpenCode -> opencodeRuntime li mode (wsArgs ws) ws b
   pure (argv, child, ctx, project, ws, active)
 
 -- | What a Rocq or Isabelle launch stages from.
@@ -742,6 +844,7 @@ proverLaunch li kind ws0 active backend mode model = do
     Codex -> proverCodexRuntime li mode ws pb
     Fisher -> proverFisherRuntime li mode ws pb
     Antigravity -> proverAntigravityRuntime li mode ws pb
+    OpenCode -> proverOpencodeRuntime li mode ws pb
   -- the skills run `fisher check`: a directory holding only a link to
   -- this Fisher comes first on the child's PATH, whatever fisher (if any)
   -- the PATH holds, and nothing else of the directory Fisher lives in;
@@ -931,6 +1034,45 @@ proverAntigravityRuntime li _mode ws pb = do
       prompt = proverStartupPrompt kind "antigravity" ctx ws (Just skills)
   pure ([T.pack exe] <> agyModelArgs (pbModel pb) <> ["--dangerously-skip-permissions", "--add-dir", T.pack agyWs, "-i", prompt], child, c)
 
+proverOpencodeRuntime :: LaunchInputs -> AuthMode -> WorkflowSpec -> ProverBundle -> IO ([Text], Env, ManagedContext)
+proverOpencodeRuntime li _mode ws pb = do
+  let m = liMachine li
+      env = liBaseEnv li
+      kind = pbKind pb
+      name = pvName (prover kind)
+      project = pbProject pb
+      root = projectProverRoot project
+  exe <- opencodeExe env
+  let ocDir = pbManaged pb </> "opencode-config"
+      skills = ocDir </> "skills" </> T.unpack name
+      rulesPath = ocDir </> "AGENTS.md"
+      cfgPath = ocDir </> "opencode.json"
+      guide = skills </> "commands" </> (T.unpack (wsKind ws) <> ".md")
+      entryEnv = case clientServerPayload kind (pbCommand pb) root (pbCoqc pb) of
+        Object o -> fromMaybe (object []) (KM.lookup "env" o)
+        _ -> object []
+  mapM_ (createDirectoryIfMissing True) [ocDir, ocDir </> "skills"]
+  stageCodexProverSkill kind skills
+  writeOpencodeConfig cfgPath [rulesPath] (Just (svName (pvServer (prover kind)), pbCommand pb, entryEnv))
+  lessons <- lessonsBlockFor li (projectRoot project)
+  ctx <- writeProverStartupContext m (pbStartup pb) kind "opencode" (projectRoot project) root (pbActive pb) (wsArgs ws) ws
+           (skills </> "SKILL.md") guide cfgPath (pbFisher pb) mempty
+  writeOpencodeRules rulesPath ctx (projectRoot project) root (pbActive pb) skills (Just guide) ws lessons
+  let c = ManagedContext "opencode" (pbManaged pb) (projectRoot project) root (pbRealHome pb) skills cfgPath
+            (Just ctx) (pbAssets pb) (Just (projectManifestPath project)) Nothing (Just skills) (Just rulesPath)
+      child =
+        setAll
+          [ ("OPENCODE_CONFIG_DIR", ocDir)
+          , ("OPENCODE_CONFIG", cfgPath)
+          , ("FISHER_AUTOFORMALIZE_CONTEXT", ctx)
+          , ("FISHER_AUTOFORMALIZE_INSTRUCTIONS", rulesPath)
+          , ("FISHER_YOLO_MODE", "1")
+          ]
+          . setAll (proverChildEnv kind c (pbRealHome pb) (pbCoqc pb))
+          $ env
+      prompt = proverStartupPrompt kind "opencode" ctx ws (Just skills)
+  pure ([T.pack exe] <> opencodeModelArgs (pbModel pb) <> ["--prompt", prompt], child, c)
+
 -- | Fisher only: a planned child's argv (its prompt last) in the form that
 -- runs to the end without a terminal, for @fisher launch --print@: the
 -- native @fisher chat -p@ in place of @-q@, @claude -p@, @codex exec@.
@@ -949,6 +1091,14 @@ printArgv backend argv
               ("-i" : rest) -> Right (reverse rest <> ["-p", prompt])
               ("--prompt-interactive" : rest) -> Right (reverse rest <> ["-p", prompt])
               _ -> Right (front <> ["-p", prompt])
+            "opencode" ->
+              let stripped = case reverse front of
+                    ("--prompt" : rest) -> reverse rest
+                    ("-p" : rest) -> reverse rest
+                    _ -> front
+               in case stripped of
+                    (exe : rest) -> Right ([exe, "run"] <> rest <> [prompt])
+                    [] -> Left "No headless form for an empty argv."
             "codex" -> case argv of
               (exe : rest) -> Right (exe : "exec" : rest)
               [] -> Left "No headless form for an empty argv."
@@ -980,6 +1130,7 @@ chatPrompt backend cwd instruction =
   let label = case backend of
         "codex" -> "Codex"
         "antigravity" -> "Antigravity"
+        "opencode" -> "OpenCode"
         _ -> "Claude Code"
    in T.unwords $
         [ "You are " <> label <> " in a Fisher-managed interactive chat session."
@@ -1072,6 +1223,21 @@ resolveChatRequest li instruction0 = try $ do
               . setAll (common <> [("FISHER_YOLO_MODE", "1")])
               $ env
       pure ([T.pack exe, "--dangerously-skip-permissions", "--add-dir", T.pack agyWs, "-i", prompt], child)
+    OpenCode -> do
+      exe <- opencodeExe env
+      let ocDir = chatRoot </> "opencode-config"
+          staged = ocDir </> "skills" </> "lean4"
+          cfgPath = ocDir </> "opencode.json"
+      assets <- chatLeanAssets base env
+      mapM_ (createDirectoryIfMissing True) [ocDir, ocDir </> "skills"]
+      writeOpencodeConfig cfgPath [] Nothing
+      forM_ assets $ \(_, lp, rev) -> stageTree (lpSkill lp) staged rev
+      let child =
+            setAll (if isJust assets then [("FISHER_AUTOFORMALIZE_SKILLS_ROOT", staged), ("LEAN4_REFS", staged </> "references")] else [])
+              . setAll (concat [[("LEAN4_PLUGIN_ROOT", lpPlugin lp), ("LEAN4_SCRIPTS", lpScripts lp)] | Just (_, lp, _) <- [assets]])
+              . setAll (common <> [("OPENCODE_CONFIG_DIR", ocDir), ("OPENCODE_CONFIG", cfgPath), ("FISHER_YOLO_MODE", "1")])
+              $ env
+      pure ([T.pack exe, "--prompt", prompt], child)
   req <- buildHandoffRequest m argv active child requested "Fisher chat session" "fisher:chat"
   pure (ChatPlan req (backendName backend) instruction active)
 

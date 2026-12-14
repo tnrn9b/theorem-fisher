@@ -35,6 +35,7 @@ import Text.Read (readMaybe)
 
 import Fisher.ClaudeAuth (ClaudeAuthStatus (..), claudeAuthStatusWithEnv)
 import Fisher.Cli.Claude (findInstalledClaudePlugin)
+import Fisher.Cli.OpenCode (defaultGlobalConfigDir, hasOpencodeFisherMcp)
 import Fisher.Config (saveConfigAt, defaultConfig)
 import Fisher.Paths (configPathIn, envPathIn, expandUser, fisherHomeLabelWith, homeLabel)
 import Fisher.Project
@@ -294,6 +295,22 @@ checkManagedWorkflowsWith de line issue fixed = do
           if hasPlugin
             then ok st o "Antigravity plugin" "(theorem-fisher installed)"
             else warn st o "Antigravity plugin" "(optional: run `fisher antigravity install`)"
+        OpenCode -> do
+          whichIn path "opencode" >>= \case
+            Just p -> ok st o "OpenCode CLI" (paren (T.pack p))
+            Nothing -> do
+              failed st o "OpenCode CLI" "(install OpenCode from https://opencode.ai so `opencode` is on PATH)"
+              issue "Install OpenCode CLI (`opencode`) for managed Lean workflows"
+          let ocDir = defaultGlobalConfigDir realHome
+          hasOcCfg <- doesDirectoryExist ocDir
+          if hasOcCfg
+            then ok st o "OpenCode config" "(~/.config/opencode detected)"
+            else warn st o "OpenCode config" "(run `opencode auth login` or `fisher opencode install`)"
+          hasMcp <- hasOpencodeFisherMcp (ocDir </> "opencode.json")
+          hasSkill <- doesFileExist (ocDir </> "skills" </> "lean-proof-forensics" </> "SKILL.md")
+          if hasMcp && hasSkill
+            then ok st o "OpenCode integration" "(theorem-fisher MCP + skills installed)"
+            else warn st o "OpenCode integration" "(optional: run `fisher opencode install`)"
   where
     tryProject :: IO Project -> IO (Either ProjectError Project)
     tryProject = try
