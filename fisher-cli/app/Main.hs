@@ -13,6 +13,7 @@ import System.IO (hFlush, hGetEcho, hIsTerminalDevice, hSetEcho, stderr, stdin, 
 import System.IO.Error (isEOFError)
 
 import Fisher.Cli.Antigravity (AntigravityCmd, antigravityMain, antigravityParser)
+import Fisher.Cli.Claude (ClaudeCmd, claudeMain, claudeParser)
 import Fisher.Cli.ConfigAuto (AutoOpts (..), autoOptsParser, configAutoCli)
 import Fisher.Cli.ConfigCmd
 import Fisher.Cli.Check (checkMain)
@@ -87,6 +88,7 @@ data Command
   | Sleep SleepCliOpts
   | Forensics ForensicsCliOpts
   | AntigravityCmd' AntigravityCmd
+  | ClaudeCmd' ClaudeCmd
   | ConfigShow
   | ConfigEdit
   | Version
@@ -126,6 +128,8 @@ subcommands = hsubparser $
     (info (Forensics <$> forensicsOptsParser) (progDesc "Inspect proof dependencies, integrity flags, trust cones, and export graphs (DOT/Mermaid/JSON)"))
   <> command "antigravity"
     (info (AntigravityCmd' <$> antigravityParser) (progDesc "Manage Google Antigravity integration (status, install, uninstall)"))
+  <> command "claude"
+    (info (ClaudeCmd' <$> claudeParser) (progDesc "Manage Claude Code plugin integration (status, install, uninstall)"))
   <> command "version" (info (pure Version) (progDesc "Show version information"))
   <> sysCommand "setup" SysSetup "Interactive setup wizard"
   <> sysCommand "model" SysModel "Select default model and provider"
@@ -248,6 +252,7 @@ run = \case
   Sleep opts -> sleepMain opts
   Forensics opts -> forensicsMain opts
   AntigravityCmd' c -> antigravityMain c
+  ClaudeCmd' c -> claudeMain c
   ConfigShow -> configShowCli
   ConfigEdit -> configEditCli
   Version -> versionCli

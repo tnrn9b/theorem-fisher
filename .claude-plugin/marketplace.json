@@ -1,0 +1,17 @@
+{
+  "name": "theorem-fisher",
+  "owner": {
+    "name": "Tom Reynolds"
+  },
+  "metadata": {
+    "description": "Theorem Fisher plugin for Claude Code: Lean 4, Rocq, and Isabelle theorem proving, parallel proof-search swarms, offline proof forensics, and autoformalization.",
+    "version": "0.2.0"
+  },
+  "plugins": [
+    {
+      "name": "theorem-fisher",
+      "source": "./claude-plugin/theorem-fisher",
+      "description": "Lean 4, Rocq, and Isabelle theorem proving, parallel proof-search swarms, proof forensics, and autoformalization powered by Theorem Fisher."
+    }
+  ]
+}

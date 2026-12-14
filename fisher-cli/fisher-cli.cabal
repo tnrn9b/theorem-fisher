@@ -23,6 +23,7 @@ library
       Fisher.Cli.Antigravity
       Fisher.Cli.AuthArgs
       Fisher.Cli.Check
+      Fisher.Cli.Claude
       Fisher.Cli.ClaudeLogin
       Fisher.Cli.Clm
       Fisher.Cli.ConfigAuto
@@ -178,6 +179,7 @@ test-suite fisher-cli-test
       Fisher.Cli.AntigravitySpec
       Fisher.Cli.CheckLiveSpec
       Fisher.Cli.ClaudeLoginSpec
+      Fisher.Cli.ClaudePluginCliSpec
       Fisher.Cli.ConfigAutoSpec
       Fisher.Cli.CreateSpec
       Fisher.Cli.ForensicsSpec

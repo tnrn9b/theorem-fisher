@@ -34,6 +34,7 @@ import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 import Fisher.ClaudeAuth (ClaudeAuthStatus (..), claudeAuthStatusWithEnv)
+import Fisher.Cli.Claude (findInstalledClaudePlugin)
 import Fisher.Config (saveConfigAt, defaultConfig)
 import Fisher.Paths (configPathIn, envPathIn, expandUser, fisherHomeLabelWith, homeLabel)
 import Fisher.Project
@@ -224,6 +225,10 @@ checkManagedWorkflowsWith de line issue fixed = do
               failed st o "Claude Code CLI" "(install with `npm install -g @anthropic-ai/claude-code`)"
               issue "Install the Claude Code CLI for managed Lean workflows"
           claudeAuthChecks
+          mClaudePlugin <- findInstalledClaudePlugin realHome
+          case mClaudePlugin of
+            Just _ -> ok st o "Claude plugin" "(theorem-fisher installed)"
+            Nothing -> warn st o "Claude plugin" "(not installed; run `fisher claude install`)"
         Fisher -> case nativeProvider cfg env of
           Left e -> do
             failed st o "Native agent provider" (paren e)
