@@ -16,7 +16,7 @@ import Data.Aeson.Encode.Pretty (encodePretty)
 import qualified Data.ByteString.Lazy as LBS
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -55,11 +55,11 @@ import Fisher.Search.Literate
   , LiterateDoc (..)
   , ProseSource (..)
   , SidecarAbstract (..)
-  , SidecarEntry (..)
   , SidecarFile (..)
   , VerificationTier (..)
   , blockStatusText
   , buildLiterateDoc
+  , buildSidecarEntries
   , docContentHash
   , emptySidecarFile
   , literateAuthoringGuide
@@ -245,7 +245,10 @@ runSynthesize fisherHome path mFile staleOnly inRepo = do
                 if inRepo
                   then sidecarPathFor fisherHome (ldRoot doc) True
                   else sidecarPathFor fisherHome activeAbs False
-              batches = if null targetBlocks then [[]] else chunksOf 20 targetBlocks
+              batches =
+                if null targetBlocks
+                  then [take 20 (ldBlocks doc)]
+                  else chunksOf 20 targetBlocks
           eBatches <- runBatches fisherHome workDir (ldActiveFile doc) batches
           case eBatches of
             Left err -> pure (Left err)
@@ -314,39 +317,6 @@ runBatches fisherHome workDir activeRel = go Nothing M.empty
           Left err -> pure (Left err)
           Right (mAbs, blockMap) ->
             go (accAbs <|> mAbs) (M.union accMap blockMap) rest
-
-buildSidecarEntries
-  :: Text
-  -> Text
-  -> [LiterateBlock]
-  -> Map Text (Text, Text, Maybe Text)
-  -> Map Text SidecarEntry
-buildSidecarEntries nowTxt modelTxt blocks parsedMap =
-  M.fromList (mapMaybe toEntry blocks)
-  where
-    shortNameCounts =
-      M.fromListWith (+) [(lbShortName b, 1 :: Int) | b <- blocks]
-    uniqueShort b = M.findWithDefault 0 (lbShortName b) shortNameCounts == 1
-    lookupBlock b =
-      M.lookup (lbId b) parsedMap
-        <|> (if uniqueShort b then M.lookup (lbShortName b) parsedMap else Nothing)
-    toEntry b = do
-      (eng, spc, prf) <- lookupBlock b
-      if T.null (T.strip eng)
-        then Nothing
-        else
-          let spc' = if T.null (T.strip spc) then lbSpec b else spc
-           in pure
-                ( lbId b
-                , SidecarEntry
-                    { seSourceSha256 = lbContentHash b
-                    , seEnglish = eng
-                    , seSpec = spc'
-                    , seProofSummary = prf
-                    , seGeneratedAt = nowTxt
-                    , seModel = modelTxt
-                    }
-                )
 
 resolveSynthesisModel :: Value -> Text
 resolveSynthesisModel cfg =

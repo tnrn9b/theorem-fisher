@@ -34,7 +34,7 @@ module Fisher.UI.Api.Literate
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Concurrent (ThreadId, forkIO, killThread)
+import Control.Concurrent (ThreadId, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar
   ( MVar
   , modifyMVar
@@ -43,10 +43,21 @@ import Control.Concurrent.MVar
   , newMVar
   , putMVar
   , readMVar
-  , takeMVar
   )
-import Control.Exception (AsyncException (ThreadKilled), IOException, SomeException, bracket_, finally, fromException, try)
-import Control.Monad (forM_, void)
+import Control.Exception
+  ( AsyncException (ThreadKilled)
+  , IOException
+  , SomeAsyncException
+  , SomeException
+  , bracket_
+  , catchJust
+  , finally
+  , fromException
+  , mask_
+  , throwIO
+  , try
+  )
+import Control.Monad (forM_, void, when)
 import Data.Aeson (Value (..), object, (.=))
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
@@ -57,7 +68,7 @@ import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef, readIO
 import Data.List (isPrefixOf, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Ord (Down (..))
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -120,11 +131,13 @@ import Fisher.Knowledge
   , withKnowledgeStore
   )
 import Fisher.Search.Forensics
-  ( ForensicsGraph (..)
+  ( FileFlag (..)
+  , ForensicsGraph (..)
   , ForensicsNode (..)
   , TrustCone (..)
   , analyzePath
   , computeTrustCone
+  , fileFlagKindText
   , resolveNodeId
   )
 import Fisher.Search.Literate
@@ -133,12 +146,12 @@ import Fisher.Search.Literate
   , LiterateDoc (..)
   , ProseSource (..)
   , SidecarAbstract (..)
-  , SidecarEntry (..)
   , SidecarFile (..)
   , StagedChange (..)
   , VerificationTier (..)
   , buildLiterateDoc
   , buildLiterateDocFromFiles
+  , buildSidecarEntries
   , docContentHash
   , emptySidecarFile
   , literateAuthoringGuide
@@ -188,6 +201,10 @@ maxUploadBytes = 16 * 1024 * 1024
 -- | Maximum JSON body size for standard API requests (256 KiB).
 maxJsonBytes :: Int
 maxJsonBytes = 256 * 1024
+
+-- | Maximum number of cached verification results retained in memory.
+maxVerifyCacheEntries :: Int
+maxVerifyCacheEntries = 64
 
 -- | Internal staged-change tracking record wrapping the public 'StagedChange'.
 data StagedRecord = StagedRecord
@@ -338,6 +355,7 @@ sanitizeUploadPath raw =
       normalized = normalise (map (\c -> if c == '\\' then '/' else c) stripped)
       segs = filter (\s -> s /= "." && s /= "/" && not (null s)) (splitDirectories normalized)
    in if
+        | T.any (== '\0') raw -> Left "uploaded file path contains NUL byte"
         | null segs -> Left "uploaded file has an empty filename"
         | any (== "..") segs -> Left ("invalid path segment '..' in uploaded filename: " <> raw)
         | takeExtension (last segs) /= ".lean" -> Left ("only .lean files can be uploaded (got: " <> raw <> ")")
@@ -493,39 +511,6 @@ runSynthBatches fisherHome workDir activeRel = go Nothing M.empty
           Right (mAbs, blockMap) ->
             go (accAbs <|> mAbs) (M.union accMap blockMap) rest
 
-buildSidecarEntries
-  :: Text
-  -> Text
-  -> [LiterateBlock]
-  -> Map Text (Text, Text, Maybe Text)
-  -> Map Text SidecarEntry
-buildSidecarEntries nowTxt modelTxt blocks parsedMap =
-  M.fromList (mapMaybe toEntry blocks)
-  where
-    shortNameCounts =
-      M.fromListWith (+) [(lbShortName b, 1 :: Int) | b <- blocks]
-    uniqueShort b = M.findWithDefault 0 (lbShortName b) shortNameCounts == 1
-    lookupBlock b =
-      M.lookup (lbId b) parsedMap
-        <|> (if uniqueShort b then M.lookup (lbShortName b) parsedMap else Nothing)
-    toEntry b = do
-      (eng, spc, prf) <- lookupBlock b
-      if T.null (T.strip eng)
-        then Nothing
-        else
-          let spc' = if T.null (T.strip spc) then lbSpec b else spc
-           in pure
-                ( lbId b
-                , SidecarEntry
-                    { seSourceSha256 = lbContentHash b
-                    , seEnglish = eng
-                    , seSpec = spc'
-                    , seProofSummary = prf
-                    , seGeneratedAt = nowTxt
-                    , seModel = modelTxt
-                    }
-                )
-
 resolveSynthesisModel :: Value -> Text
 resolveSynthesisModel cfg =
   fromMaybe "headless-default" $
@@ -560,6 +545,7 @@ handleVerify env r
                 loadBaseDoc env (T.unpack rawPath) mFile >>= \case
                   Left (st, err) -> pure (jsonResponse st (errJson err))
                   Right doc -> do
+                    mFpBefore <- verifyFingerprint env doc
                     mParanoidCmd <-
                       if tier == TierParanoid
                         then readParanoidCmd (leHome env)
@@ -582,10 +568,17 @@ handleVerify env r
                                 else unprocessableEntity422
                          in pure (jsonResponse st (errJson err))
                       Right vr -> do
-                        let cacheKey = (ldRoot doc, ldActiveFile doc)
-                            docHash = docContentHash doc
-                        modifyMVar_ (leVerifyCache env) $ \mp ->
-                          pure (M.insert cacheKey (docHash, vr) mp)
+                        mFpAfter <- verifyFingerprint env doc
+                        case (mFpBefore, mFpAfter) of
+                          (Just fpBefore, Just fpAfter) | fpBefore == fpAfter -> do
+                            let cacheKey = (ldRoot doc, ldActiveFile doc)
+                            modifyMVar_ (leVerifyCache env) $ \mp ->
+                              let mp' =
+                                    if M.size mp >= maxVerifyCacheEntries && M.notMember cacheKey mp
+                                      then M.deleteMin mp
+                                      else mp
+                               in pure (M.insert cacheKey (fpAfter, vr) mp')
+                          _ -> pure ()
                         overlaidDoc <- overlayLiveState env (vrDoc vr)
                         pure (jsonResponse ok200 (vr {vrDoc = overlaidDoc}))
 
@@ -604,18 +597,22 @@ verifyUploadKernel env doc = do
           let dest = tmpDir </> rel
           createDirectoryIfMissing True (takeDirectory dest)
           BS.writeFile dest (TE.encodeUtf8 content)
+        canonTmpDir <- safeCanonicalize tmpDir
         let diskDoc = doc {ldRoot = tmpDir, ldIsUpload = False}
         res <- verifyLiterateFile Nothing TierKernel diskDoc
         pure $ case res of
           Left err -> Left err
           Right vr ->
-            let fixDiag d =
-                  let df = deFile d
-                      relDiag =
-                        if tmpDir `isPrefixOf` df
-                          then makeRelative tmpDir df
-                          else df
-                   in d {deFile = relDiag}
+            let tmpPrefixes = [normalise canonTmpDir, normalise tmpDir]
+                stripTmpPrefix df =
+                  let dfNorm = normalise df
+                   in case [ makeRelative p dfNorm
+                           | p <- tmpPrefixes
+                           , (p <> "/") `isPrefixOf` dfNorm
+                           ] of
+                        (relDiag : _) -> relDiag
+                        [] -> df
+                fixDiag d = d {deFile = stripTmpPrefix (deFile d)}
                 fixedDoc = (vrDoc vr) {ldRoot = ldRoot doc, ldIsUpload = True}
              in Right vr {vrDiagnostics = map fixDiag (vrDiagnostics vr), vrDoc = fixedDoc}
 
@@ -759,7 +756,7 @@ handleChange env rawPath mFile blockId userPrompt
                             createDirectoryIfMissing True stagedDir
                             BS.writeFile stagedPath origBytes
                             doneVar <- newEmptyMVar
-                            startedVar <- newEmptyMVar
+                            isLake <- isInsideLakeProject (ldRoot doc) canonTarget
                             let initSc =
                                   StagedChange
                                     { scChangeId = changeId
@@ -783,35 +780,50 @@ handleChange env rawPath mFile blockId userPrompt
                                     , srThreadId = Nothing
                                     , srDone = Just doneVar
                                     }
-                            modifyMVar_ (leStaged env) $ \mp ->
-                              pure (M.insert changeId initRec mp)
-                            childTid <- forkIO $
-                              ( takeMVar startedVar
-                                  >> runStagedWorker
-                                    env
-                                    changeId
-                                    tid
-                                    canonTarget
-                                    (ldActiveFile doc)
-                                    stagedDir
-                                    stagedPath
-                                    origText
-                                    blk
-                                    userPrompt
-                              )
-                                `finally` putMVar doneVar ()
-                            modifyMVar_ (leStaged env) $ \mp ->
-                              pure (M.adjust (\rec -> rec {srThreadId = Just childTid}) changeId mp)
-                            putMVar startedVar ()
-                            pure $
-                              jsonResponse
-                                ok200
-                                ( object
-                                    [ "change_id" .= changeId
-                                    , "task_id" .= unTaskId tid
-                                    , "status" .= ("running" :: Text)
-                                    ]
-                                )
+                            launched <- modifyMVar (leStaged env) $ \mp -> do
+                              closingNow <- readIORef (leClosing env)
+                              if closingNow
+                                then pure (mp, False)
+                                else mask_ $ do
+                                  childTid <- forkIOWithUnmask $ \unmask ->
+                                    catchJust
+                                      (\e -> if e == ThreadKilled then Just () else Nothing)
+                                      ( unmask $
+                                          runStagedWorker
+                                            env
+                                            changeId
+                                            tid
+                                            canonTarget
+                                            (ldActiveFile doc)
+                                            isLake
+                                            stagedDir
+                                            stagedPath
+                                            origText
+                                            blk
+                                            userPrompt
+                                      )
+                                      pure
+                                      `finally` putMVar doneVar ()
+                                  let rec = initRec {srThreadId = Just childTid}
+                                  pure (M.insert changeId rec mp, True)
+                            if not launched
+                              then do
+                                void $
+                                  trySync $
+                                    withTaskStore (defaultTasksDbPath (leHome env)) $ \ts ->
+                                      void (cancelTaskStore ts tid "Server is shutting down")
+                                cleanupStagedDir (leHome env) stagedPath
+                                pure (jsonResponse serviceUnavailable503 (errJson "Server is shutting down"))
+                              else
+                                pure $
+                                  jsonResponse
+                                    ok200
+                                    ( object
+                                        [ "change_id" .= changeId
+                                        , "task_id" .= unTaskId tid
+                                        , "status" .= ("running" :: Text)
+                                        ]
+                                    )
 
 runStagedWorker
   :: LiterateEnv
@@ -819,40 +831,33 @@ runStagedWorker
   -> TaskId
   -> FilePath
   -> FilePath
+  -> Bool
   -> FilePath
   -> FilePath
   -> Text
   -> LiterateBlock
   -> Text
   -> IO ()
-runStagedWorker env changeId tid canonTarget activeRel stagedDir stagedPath origText blk userPrompt = do
-  res <- try executeChange :: IO (Either SomeException (Either Text StagedChange))
+runStagedWorker env changeId tid canonTarget activeRel isLake stagedDir stagedPath origText blk userPrompt = do
+  res <- trySync executeChange
   case res of
-    Left ex ->
-      case fromException ex of
-        Just ThreadKilled -> pure ()
-        _ -> do
-          let errMsg = T.pack (show ex)
-          recordFailure errMsg
+    Left ex -> recordFailure (T.pack (show ex))
     Right (Left errMsg) -> recordFailure errMsg
     Right (Right finalSc) -> do
       stillPresent <- M.member changeId <$> readMVar (leStaged env)
-      whenPresent stillPresent $
+      when stillPresent $
         void $
-          try @SomeException $
+          trySync $
             withTaskStore (defaultTasksDbPath (leHome env)) $ \ts ->
               void (completeTaskStore ts tid (Just ("Staged edit ready for " <> lbId blk)))
       modifyMVar_ (leStaged env) $ \mp ->
         pure (M.adjust (\rec -> rec {srChange = finalSc, srThreadId = Nothing}) changeId mp)
   where
-    whenPresent True act = act
-    whenPresent False _ = pure ()
-
     recordFailure errMsg = do
       stillPresent <- M.member changeId <$> readMVar (leStaged env)
-      whenPresent stillPresent $
+      when stillPresent $
         void $
-          try @SomeException $
+          trySync $
             withTaskStore (defaultTasksDbPath (leHome env)) $ \ts ->
               void (failTaskStore ts tid errMsg)
       modifyMVar_ (leStaged env) $ \mp ->
@@ -887,7 +892,7 @@ runStagedWorker env changeId tid canonTarget activeRel stagedDir stagedPath orig
               pure (Left "Agent completed without modifying the staged Lean file")
             Just finalText -> do
               let diffTxt = computeUnifiedDiff activeRel origText finalText
-              (vTier, vPassed) <- verifyStagedCopy env stagedPath
+              (vTier, vPassed) <- verifyStagedCopy env isLake stagedPath
               pure $
                 Right
                   StagedChange
@@ -950,23 +955,53 @@ extractLeanFence raw =
           collect Nothing ((tag, T.unlines (reverse buf)) : acc) rest
       | otherwise = collect (Just (tag, l : buf)) acc rest
 
-verifyStagedCopy :: LiterateEnv -> FilePath -> IO (Maybe VerificationTier, Maybe Bool)
-verifyStagedCopy env stagedPath = do
+isInsideLakeProject :: FilePath -> FilePath -> IO Bool
+isInsideLakeProject rootPath canonTarget = do
+  canonRoot <- safeCanonicalize rootPath
+  isRootDir <- doesDirectoryExist canonRoot
+  let rootDir = if isRootDir then canonRoot else takeDirectory canonRoot
+  rootHasLake <- hasLakefileIn rootDir
+  if rootHasLake
+    then pure True
+    else walkUp (takeDirectory canonTarget)
+  where
+    hasLakefileIn dir = do
+      hasToml <- doesFileExist (dir </> "lakefile.toml")
+      hasLean <- doesFileExist (dir </> "lakefile.lean")
+      pure (hasToml || hasLean)
+    walkUp dir
+      | null dir = pure False
+      | otherwise = do
+          found <- hasLakefileIn dir
+          if found
+            then pure True
+            else
+              let parent = takeDirectory dir
+               in if parent == dir
+                    then pure False
+                    else walkUp parent
+
+verifyStagedCopy :: LiterateEnv -> Bool -> FilePath -> IO (Maybe VerificationTier, Maybe Bool)
+verifyStagedCopy env isLake stagedPath = do
   eDoc <- buildLiterateDoc (leHome env) stagedPath Nothing
   case eDoc of
     Left _ -> pure (Nothing, Nothing)
-    Right stagedDoc -> do
-      mParanoidCmd <- readParanoidCmd (leHome env)
-      eExt <- case mParanoidCmd of
-        Just cmd -> verifyLiterateFile (Just cmd) TierParanoid stagedDoc
-        Nothing -> verifyLiterateFile Nothing TierKernel stagedDoc
-      case eExt of
-        Right vr -> pure (Just (vrTier vr), Just (vrPassed vr))
-        Left _ -> do
-          eStatic <- verifyLiterateFile Nothing TierStatic stagedDoc
-          pure $ case eStatic of
-            Right vr -> (Just (vrTier vr), Just (vrPassed vr))
-            Left _ -> (Nothing, Nothing)
+    Right stagedDoc
+      | isLake -> runStaticVerify stagedDoc
+      | otherwise -> do
+          mParanoidCmd <- readParanoidCmd (leHome env)
+          eExt <- case mParanoidCmd of
+            Just cmd -> verifyLiterateFile (Just cmd) TierParanoid stagedDoc
+            Nothing -> verifyLiterateFile Nothing TierKernel stagedDoc
+          case eExt of
+            Right vr -> pure (Just (vrTier vr), Just (vrPassed vr))
+            Left _ -> runStaticVerify stagedDoc
+  where
+    runStaticVerify stagedDoc = do
+      eStatic <- verifyLiterateFile Nothing TierStatic stagedDoc
+      pure $ case eStatic of
+        Right vr -> (Just (vrTier vr), Just (vrPassed vr))
+        Left _ -> (Nothing, Nothing)
 
 -- POST /api/literate/apply ----------------------------------------------
 
@@ -1058,16 +1093,13 @@ handleDiscard env r
                 forM_ (srThreadId rec) killThread
                 forM_ (srDone rec) $ \done ->
                   void (timeout 2000000 (readMVar done))
-                whenRunning (scState (srChange rec) == "running") $
+                when (scState (srChange rec) == "running") $
                   void $
-                    try @SomeException $
+                    trySync $
                       withTaskStore (defaultTasksDbPath (leHome env)) $ \ts ->
                         void (cancelTaskStore ts (TaskId (scTaskId (srChange rec))) "Discarded by user")
                 cleanupStagedDir (leHome env) (srStagedPath rec)
                 pure (jsonResponse ok200 (object ["discarded" .= True]))
-  where
-    whenRunning True act = act
-    whenRunning False _ = pure ()
 
 cleanupStagedDir :: FilePath -> FilePath -> IO ()
 cleanupStagedDir fisherHome stagedPath = do
@@ -1244,9 +1276,9 @@ handleInitMacros r
                         ]
                     )
               Left err
-                | "already exists" `T.isInfixOf` err ->
+                | "FisherLiterate.lean already exists" `T.isPrefixOf` err ->
                     pure (jsonResponse conflict409 (errJson err))
-                | "Could not write" `T.isInfixOf` err ->
+                | "Could not write FisherLiterate.lean" `T.isPrefixOf` err ->
                     pure (jsonResponse internalServerError500 (errJson err))
                 | otherwise ->
                     pure (jsonResponse badRequest400 (errJson err))
@@ -1305,65 +1337,110 @@ applyAllOverlays env baseDoc = do
   withVerify <- applyCachedVerify env baseDoc
   overlayLiveState env withVerify
 
+verifyFingerprint :: LiterateEnv -> LiterateDoc -> IO (Maybe Text)
+verifyFingerprint env doc = do
+  let flagsDigest =
+        sha256Hex
+          ( TE.encodeUtf8
+              ( T.intercalate
+                  "\n"
+                  [ T.pack (ffFile f)
+                      <> ":"
+                      <> showT (ffLine f)
+                      <> ":"
+                      <> fileFlagKindText (ffKind f)
+                      <> ":"
+                      <> ffText f
+                  | f <- ldFileFlags doc
+                  ]
+              )
+          )
+      combine digest =
+        Just (digest <> ":" <> docContentHash doc <> ":" <> flagsDigest)
+  if ldIsUpload doc
+    then do
+      uploadMap <- readMVar (leUploads env)
+      pure $ case M.lookup (ldRoot doc) uploadMap of
+        Nothing -> Nothing
+        Just files ->
+          let payload =
+                T.intercalate
+                  "\0"
+                  [ T.pack (normalise rel) <> "\0" <> content
+                  | (rel, content) <- sortOn (normalise . fst) files
+                  ]
+           in combine (sha256Hex (TE.encodeUtf8 payload))
+    else do
+      absPath <- activeAbsPath doc
+      eBytes <- try (BS.readFile absPath) :: IO (Either IOException BS.ByteString)
+      pure $ case eBytes of
+        Left _ -> Nothing
+        Right bytes -> combine (sha256Hex bytes)
+
 applyCachedVerify :: LiterateEnv -> LiterateDoc -> IO LiterateDoc
 applyCachedVerify env doc = do
-  let cacheKey = (ldRoot doc, ldActiveFile doc)
-      curHash = docContentHash doc
-  mp <- readMVar (leVerifyCache env)
-  case M.lookup cacheKey mp of
+  mCurFp <- verifyFingerprint env doc
+  case mCurFp of
     Nothing -> pure doc
-    Just (verifiedHash, vr)
-      | verifiedHash /= curHash -> pure doc
-      | otherwise ->
-          let vDoc = vrDoc vr
-              vBlockMap = M.fromList [(lbId vb, vb) | vb <- ldBlocks vDoc]
-              mergeBlock b = case M.lookup (lbId b) vBlockMap of
-                Nothing -> b
-                Just vb ->
-                  b
-                    { lbStatus = lbStatus vb
-                    , lbVerificationTier = lbVerificationTier vb
-                    , lbFlags = lbFlags vb
-                    }
-           in pure
-                doc
-                  { ldVerificationTier = ldVerificationTier vDoc
-                  , ldCheckerCommand = ldCheckerCommand vDoc
-                  , ldBlocks = map mergeBlock (ldBlocks doc)
-                  }
+    Just curFp -> do
+      let cacheKey = (ldRoot doc, ldActiveFile doc)
+      mp <- readMVar (leVerifyCache env)
+      case M.lookup cacheKey mp of
+        Nothing -> pure doc
+        Just (verifiedFp, vr)
+          | verifiedFp /= curFp -> pure doc
+          | otherwise ->
+              let vDoc = vrDoc vr
+                  vBlockMap = M.fromList [(lbId vb, vb) | vb <- ldBlocks vDoc]
+                  mergeBlock b = case M.lookup (lbId b) vBlockMap of
+                    Nothing -> b
+                    Just vb ->
+                      b
+                        { lbStatus = lbStatus vb
+                        , lbVerificationTier = lbVerificationTier vb
+                        , lbFlags = lbFlags vb
+                        }
+               in pure
+                    doc
+                      { ldVerificationTier = ldVerificationTier vDoc
+                      , ldCheckerCommand = ldCheckerCommand vDoc
+                      , ldBlocks = map mergeBlock (ldBlocks doc)
+                      }
 
 overlayLiveState :: LiterateEnv -> LiterateDoc -> IO LiterateDoc
-overlayLiveState env doc = do
-  activeAbs <- activeAbsPath doc
-  canonActive <- if ldIsUpload doc then pure activeAbs else safeCanonicalize activeAbs
-  stagedMp <- readMVar (leStaged env)
-  let matchingStaged =
-        [ srChange rec
-        | rec <- sortOn (Down . stagedPriority . srChange) (M.elems stagedMp)
-        , stagedMatchesDoc doc canonActive rec
-        ]
-      stagedByBlock = M.fromListWith (\_new old -> old) [(scBlockId sc, sc) | sc <- matchingStaged]
-  activeTasks <- loadActiveTasks (leHome env)
-  let taskHasDeclMention tn =
-        any (\b -> taskMentionsDecl canonActive (ldActiveFile doc) b tn) (ldBlocks doc)
-      applyToBlock b =
-        let mStaged = M.lookup (lbId b) stagedByBlock
-            stagedRunning = fmap scState mStaged == Just "running"
-            mTask = findMatchingTask canonActive (ldActiveFile doc) taskHasDeclMention b activeTasks
-            isWorking = isJust mTask || stagedRunning
-            agentLabel = case mTask of
-              Just tn -> Just (unTaskId (tnId tn) <> ": " <> tnTitle tn)
-              Nothing
-                | stagedRunning, Just sc <- mStaged ->
-                    Just (scTaskId sc <> ": Staged edit running")
-                | otherwise -> Nothing
-            status' = if isWorking then StatusAgentWorking else lbStatus b
-         in b
-              { lbStatus = status'
-              , lbActiveAgent = agentLabel
-              , lbStagedChange = mStaged
-              }
-  pure doc {ldBlocks = map applyToBlock (ldBlocks doc)}
+overlayLiveState env doc
+  | ldIsUpload doc = pure doc
+  | otherwise = do
+      activeAbs <- activeAbsPath doc
+      canonActive <- safeCanonicalize activeAbs
+      stagedMp <- readMVar (leStaged env)
+      let matchingStaged =
+            [ srChange rec
+            | rec <- sortOn (Down . stagedPriority . srChange) (M.elems stagedMp)
+            , stagedMatchesDoc doc canonActive rec
+            ]
+          stagedByBlock = M.fromListWith (\_new old -> old) [(scBlockId sc, sc) | sc <- matchingStaged]
+      activeTasks <- loadActiveTasks (leHome env)
+      let taskHasDeclMention tn =
+            any (\b -> taskMentionsDecl canonActive (ldActiveFile doc) b tn) (ldBlocks doc)
+          applyToBlock b =
+            let mStaged = M.lookup (lbId b) stagedByBlock
+                stagedRunning = fmap scState mStaged == Just "running"
+                mTask = findMatchingTask canonActive (ldActiveFile doc) taskHasDeclMention b activeTasks
+                isWorking = isJust mTask || stagedRunning
+                agentLabel = case mTask of
+                  Just tn -> Just (unTaskId (tnId tn) <> ": " <> tnTitle tn)
+                  Nothing
+                    | stagedRunning, Just sc <- mStaged ->
+                        Just (scTaskId sc <> ": Staged edit running")
+                    | otherwise -> Nothing
+                status' = if isWorking then StatusAgentWorking else lbStatus b
+             in b
+                  { lbStatus = status'
+                  , lbActiveAgent = agentLabel
+                  , lbStagedChange = mStaged
+                  }
+      pure doc {ldBlocks = map applyToBlock (ldBlocks doc)}
 
 stagedPriority :: StagedChange -> (Int, Int, Text)
 stagedPriority sc =
@@ -1389,7 +1466,7 @@ loadActiveTasks fisherHome = do
   if not exists
     then pure []
     else do
-      res <- try (withTaskStore dbPath loadTaskDag) :: IO (Either SomeException TaskDag)
+      res <- trySync (withTaskStore dbPath loadTaskDag)
       pure $ case res of
         Left _ -> []
         Right dag ->
@@ -1515,6 +1592,15 @@ sidecarTargetFor env doc
 safeCanonicalize :: FilePath -> IO FilePath
 safeCanonicalize p =
   either (\(_ :: IOException) -> normalise p) id <$> try (canonicalizePath p)
+
+trySync :: IO a -> IO (Either SomeException a)
+trySync act = do
+  res <- try act
+  case res of
+    Left ex
+      | Just (_ :: SomeAsyncException) <- fromException ex -> throwIO ex
+      | otherwise -> pure (Left ex)
+    Right a -> pure (Right a)
 
 chunksOf :: Int -> [a] -> [[a]]
 chunksOf _ [] = []

@@ -261,6 +261,51 @@ spec = do
           lbProseSource targetMut `shouldBe` ProseSidecarStale
           lbEnglish targetMut `shouldBe` "One plus one equals two."
 
+      it "falls back to structural statement (not stale lbSpec) when buildSidecarEntries sees empty spec on ProseSidecarStale" $ do
+        withSystemTempDirectory "fisher-literate-stale-spec" $ \tmp -> do
+          let homeDir = tmp </> "home"
+              leanPath = tmp </> "StaleSpec.lean"
+          createDirectoryIfMissing True homeDir
+          TIO.writeFile leanPath "theorem target_thm : 1 + 1 = 2 := by\n  rfl\n"
+          doc0 <- buildLiterateDoc homeDir leanPath Nothing >>= mustRight
+          blk0 <- mustBlock "target_thm" doc0
+          let oldSc =
+                SidecarFile
+                  { sfVersion = 1
+                  , sfDocAbstract = Nothing
+                  , sfBlocks =
+                      M.singleton
+                        (lbId blk0)
+                        SidecarEntry
+                          { seSourceSha256 = lbContentHash blk0
+                          , seEnglish = "Old English summary."
+                          , seSpec = "OLD_STALE_SPEC: 1 + 1 = 2"
+                          , seProofSummary = Nothing
+                          , seGeneratedAt = "2026-12-15T12:00:00Z"
+                          , seModel = "test-model"
+                          }
+                  }
+          saveSidecar (sidecarPathFor homeDir (ldRoot doc0) False) oldSc
+
+          TIO.writeFile leanPath "theorem target_thm : 2 + 2 = 4 := by\n  rfl\n"
+          docStale <- buildLiterateDoc homeDir leanPath Nothing >>= mustRight
+          blkStale <- mustBlock "target_thm" docStale
+          lbProseSource blkStale `shouldBe` ProseSidecarStale
+          lbSpec blkStale `shouldBe` "OLD_STALE_SPEC: 1 + 1 = 2"
+
+          let parsedResp = M.singleton (lbId blkStale) ("Updated English summary.", "", Nothing)
+              newEntries = buildSidecarEntries "2026-12-15T13:00:00Z" "test-model" [blkStale] parsedResp
+          case M.lookup (lbId blkStale) newEntries of
+            Nothing -> expectationFailure "expected new SidecarEntry for stale block"
+            Just entry -> do
+              seEnglish entry `shouldBe` "Updated English summary."
+              seSpec entry `shouldNotBe` "OLD_STALE_SPEC: 1 + 1 = 2"
+              seSpec entry `shouldSatisfy` T.isInfixOf "2 + 2 = 4"
+              let docFresh = applySidecar (SidecarFile 1 Nothing newEntries) docStale
+              blkFresh <- mustBlock "target_thm" docFresh
+              lbProseSource blkFresh `shouldBe` ProseSidecarFresh
+              lbSpec blkFresh `shouldSatisfy` T.isInfixOf "2 + 2 = 4"
+
       it "does not leak a project-root sidecar abstract from file A into file B as stale" $ do
         withSystemTempDirectory "fisher-literate-multi-sidecar" $ \tmp -> do
           let homeDir = tmp </> "home"

@@ -33,6 +33,8 @@ module Fisher.Search.Literate
   , loadSidecar
   , saveSidecar
   , applySidecar
+  , structuralSpecFallback
+  , buildSidecarEntries
     -- * Parsing, building & projection
   , parseDocSpec
   , buildLiterateDoc
@@ -101,7 +103,7 @@ import Fisher.Search.Forensics
   , computeTrustCone
   , flagText
   )
-import Fisher.Search.Index (Kind (..), kindText, moduleOf)
+import Fisher.Search.Index (Kind (..), kindText, maskSource, moduleOf, statementEnd)
 import Fisher.Sha256 (sha256Hex)
 
 -- Enums ----------------------------------------------------------------
@@ -539,6 +541,69 @@ applySidecar sf doc =
                   , lbSpec = spc
                   , lbProofSummary = prf
                   }
+
+-- | Extract a non-stale structural statement fallback from @lbLean@ when
+-- synthesis omits @spec@ or when @lbSpec@ holds stale sidecar prose.
+structuralSpecFallback :: LiterateBlock -> Text
+structuralSpecFallback blk =
+  let normalizedLean = T.replace "\r\n" "\n" (lbLean blk)
+      rawLines = T.splitOn "\n" normalizedLean
+      maskedLines = case maskSource (T.unpack normalizedLean) of
+        Right ms -> T.splitOn "\n" (T.pack ms)
+        Left _ -> rawLines
+      kwCol = case maskedLines of
+        (l : _) -> T.length (T.takeWhile isSpace l)
+        [] -> 0
+      (k, cut) = statementEnd kwCol maskedLines
+      sel = take (k + 1) rawLines
+      sel' = case reverse sel of
+        (l : before) -> reverse before <> [T.take cut l]
+        [] -> []
+      stmt = T.drop kwCol (T.intercalate "\n" sel')
+      cleaned = cleanStatement stmt
+   in if T.null (T.strip cleaned)
+        then T.strip normalizedLean
+        else cleaned
+
+-- | Construct fresh 'SidecarEntry' values from parsed synthesis responses.
+-- If the synthesis response returns an empty @spec@ for a block whose
+-- current prose came from a stale sidecar ('ProseSidecarStale'), fall back
+-- to 'structuralSpecFallback' rather than copying the stale 'lbSpec'.
+buildSidecarEntries
+  :: Text
+  -> Text
+  -> [LiterateBlock]
+  -> Map Text (Text, Text, Maybe Text)
+  -> Map Text SidecarEntry
+buildSidecarEntries nowTxt modelTxt blocks parsedMap =
+  M.fromList (mapMaybe toEntry blocks)
+  where
+    shortNameCounts =
+      M.fromListWith (+) [(lbShortName b, 1 :: Int) | b <- blocks]
+    uniqueShort b = M.findWithDefault 0 (lbShortName b) shortNameCounts == 1
+    lookupBlock b =
+      M.lookup (lbId b) parsedMap
+        <|> (if uniqueShort b then M.lookup (lbShortName b) parsedMap else Nothing)
+    toEntry b = do
+      (eng, spc, prf) <- lookupBlock b
+      if T.null (T.strip eng)
+        then Nothing
+        else
+          let spc'
+                | not (T.null (T.strip spc)) = spc
+                | lbProseSource b == ProseSidecarStale = structuralSpecFallback b
+                | otherwise = lbSpec b
+           in pure
+                ( lbId b
+                , SidecarEntry
+                    { seSourceSha256 = lbContentHash b
+                    , seEnglish = eng
+                    , seSpec = spc'
+                    , seProofSummary = prf
+                    , seGeneratedAt = nowTxt
+                    , seModel = modelTxt
+                    }
+                )
 
 -- Doc-Spec Parser ------------------------------------------------------
 

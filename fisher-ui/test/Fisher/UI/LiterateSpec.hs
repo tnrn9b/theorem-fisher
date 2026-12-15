@@ -131,6 +131,13 @@ withExactPath newPath act =
   bracket (lookupEnv "PATH") (maybe (unsetEnv "PATH") (setEnv "PATH")) $ \_ ->
     setEnv "PATH" newPath >> act
 
+withoutBackendEnv :: IO a -> IO a
+withoutBackendEnv act =
+  bracket
+    (lookupEnv "FISHER_AUTOFORMALIZE_BACKEND")
+    (maybe (unsetEnv "FISHER_AUTOFORMALIZE_BACKEND") (setEnv "FISHER_AUTOFORMALIZE_BACKEND"))
+    $ \_ -> unsetEnv "FISHER_AUTOFORMALIZE_BACKEND" >> act
+
 writeExec :: FilePath -> Text -> IO ()
 writeExec path body = do
   TIO.writeFile path body
@@ -149,7 +156,7 @@ pollDocUntilReady app docUrl blockShort retries = do
     _ -> pure v
 
 spec :: Spec
-spec = describe "/api/literate/*" $ do
+spec = describe "/api/literate/*" $ around_ withoutBackendEnv $ do
   it "loads a Lean project/file and overlays StatusAgentWorking from tasks.sqlite" $ do
     withSystemTempDirectory "fisher-ui-lit-load" $ \tmp -> do
       let home = tmp </> "home"
@@ -262,13 +269,20 @@ spec = describe "/api/literate/*" $ do
               A.String t -> t
               _ -> ""
 
-        -- Rejects path traversal in upload filename
+        -- Rejects path traversal and NUL bytes in upload filename
         rBadName <-
           doPost
             app
             "/api/literate/load"
             (A.encode (A.object ["name" A..= ("../escape.lean" :: Text), "content" A..= ("def x := 1" :: Text)]))
         statusCode (simpleStatus rBadName) `shouldBe` 400
+
+        rNulName <-
+          doPost
+            app
+            "/api/literate/load"
+            (A.encode (A.object ["name" A..= ("bad\0file.lean" :: Text), "content" A..= ("def x := 1" :: Text)]))
+        statusCode (simpleStatus rNulName) `shouldBe` 400
 
         -- Review Focus: action == "change" on upload returns 400 without touching disk or creating tasks.sqlite
         rChange <-
@@ -441,6 +455,13 @@ spec = describe "/api/literate/*" $ do
       mkApp home $ \app -> do
         rEmpty <- doPost app "/api/literate/init-macros" (A.encode (A.object ["dir" A..= emptyDir]))
         statusCode (simpleStatus rEmpty) `shouldBe` 400
+
+        rMissingWithSubstr <-
+          doPost
+            app
+            "/api/literate/init-macros"
+            (A.encode (A.object ["dir" A..= (tmp </> "already exists missing")]))
+        statusCode (simpleStatus rMissingWithSubstr) `shouldBe` 400
 
         rOk <- doPost app "/api/literate/init-macros" (A.encode (A.object ["dir" A..= leanDir]))
         statusCode (simpleStatus rOk) `shouldBe` 200
@@ -639,3 +660,177 @@ spec = describe "/api/literate/*" $ do
           key "staged_change" liveBlkAfter `shouldBe` A.Null
           -- Prior synthesized prose for sample_thm becomes stale after code edit
           key "prose_source" liveBlkAfter `shouldBe` A.String "sidecar_stale"
+
+  it "invalidates leVerifyCache when #exit is added outside existing declarations" $ do
+    withSystemTempDirectory "fisher-ui-lit-cache-exit" $ \tmp -> do
+      let home = tmp </> "home"
+          leanPath = tmp </> "Cached.lean"
+      createDirectoryIfMissing True home
+      TIO.writeFile leanPath "theorem stable_thm : True := trivial\n"
+      TIO.writeFile
+        (home </> "config.yaml")
+        ( T.unlines
+            [ "fisher:"
+            , "  literate:"
+            , "    paranoidCommand: \"true {file}\""
+            ]
+        )
+
+      mkApp home $ \app -> do
+        rVer <-
+          doPost
+            app
+            "/api/literate/verify"
+            (A.encode (A.object ["path" A..= leanPath, "tier" A..= ("paranoid" :: Text)]))
+        statusCode (simpleStatus rVer) `shouldBe` 200
+        vVer <- decodeJson (simpleBody rVer)
+        key "passed" vVer `shouldBe` A.Bool True
+
+        let qPath = urlEncode True (TE.encodeUtf8 (T.pack leanPath))
+        rCached <- doGet app ("/api/literate/doc?path=" <> qPath)
+        statusCode (simpleStatus rCached) `shouldBe` 200
+        vCached <- decodeJson (simpleBody rCached)
+        key "verification_tier" vCached `shouldBe` A.String "paranoid"
+        blkCached <- findBlockByShort "stable_thm" vCached
+        key "status" blkCached `shouldBe` A.String "paranoid_clean"
+
+        -- Append #exit outside declarations; cached paranoid result must be invalidated
+        TIO.writeFile leanPath "theorem stable_thm : True := trivial\n#exit\n"
+        rAfter <- doGet app ("/api/literate/doc?path=" <> qPath)
+        statusCode (simpleStatus rAfter) `shouldBe` 200
+        vAfter <- decodeJson (simpleBody rAfter)
+        key "verification_tier" vAfter `shouldBe` A.String "static"
+        blkAfter <- findBlockByShort "stable_thm" vAfter
+        key "status" blkAfter `shouldBe` A.String "checked"
+        length (arr (key "file_flags" vAfter)) `shouldBe` 1
+
+  it "verifies staged copies inside multi-file Lake projects at TierStatic honestly" $ do
+    withSystemTempDirectory "fisher-ui-lit-lake-staged" $ \tmp -> do
+      let home = tmp </> "home"
+          binDir = tmp </> "bin"
+          proj = tmp </> "proj"
+          subDir = proj </> "Sub"
+          mainLean = subDir </> "Main.lean"
+      createDirectoryIfMissing True home
+      createDirectoryIfMissing True binDir
+      createDirectoryIfMissing True subDir
+      TIO.writeFile (proj </> "lakefile.toml") "name = \"lake_demo\"\n"
+      TIO.writeFile (proj </> "Helper.lean") "def helperVal : Nat := 1\n"
+      TIO.writeFile
+        mainLean
+        ( T.unlines
+            [ "import Helper"
+            , "theorem lake_thm : True := by"
+            , "  sorry"
+            ]
+        )
+      TIO.writeFile (home </> "config.yaml") "fisher:\n  workflow:\n    backend: claude-code\n"
+      writeExec
+        (binDir </> "claude")
+        ( T.unlines
+            [ "#!/bin/sh"
+            , "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```lean\\nimport Helper\\ntheorem lake_thm : True := trivial\\n```\"}'"
+            ]
+        )
+      -- Failing standalone lean executable proves verifyStagedCopy uses TierStatic for Lake projects
+      writeExec (binDir </> "lean") "#!/bin/sh\necho 'Main.lean:1:0: error: unknown module Helper' >&2\nexit 1\n"
+
+      mkApp home $ \app ->
+        withExactPath (binDir <> ":/usr/bin:/bin") $ do
+          rChg <-
+            doPost
+              app
+              "/api/literate/interact"
+              ( A.encode
+                  ( A.object
+                      [ "path" A..= proj
+                      , "file" A..= ("Sub/Main.lean" :: Text)
+                      , "block_id" A..= ("lake_thm" :: Text)
+                      , "action" A..= ("change" :: Text)
+                      , "prompt" A..= ("Finish proof" :: Text)
+                      ]
+                  )
+              )
+          statusCode (simpleStatus rChg) `shouldBe` 200
+          let qProj = urlEncode True (TE.encodeUtf8 (T.pack proj))
+          vSettled <- pollDocUntilReady app ("/api/literate/doc?path=" <> qProj <> "&file=Sub%2FMain.lean") "lake_thm" 100
+          blk <- findBlockByShort "lake_thm" vSettled
+          let sc = key "staged_change" blk
+          key "state" sc `shouldBe` A.String "ready"
+          key "verified_tier" sc `shouldBe` A.String "static"
+          key "verify_passed" sc `shouldBe` A.Bool True
+
+  it "cancels an in-flight staged worker cleanly on discard and shutdown" $ do
+    withSystemTempDirectory "fisher-ui-lit-cancel" $ \tmp -> do
+      let home = tmp </> "home"
+          binDir = tmp </> "bin"
+          leanPath = tmp </> "Slow.lean"
+      createDirectoryIfMissing True home
+      createDirectoryIfMissing True binDir
+      TIO.writeFile leanPath "theorem slow_thm : True := by\n  sorry\n"
+      TIO.writeFile (home </> "config.yaml") "fisher:\n  workflow:\n    backend: claude-code\n"
+      writeExec
+        (binDir </> "claude")
+        ( T.unlines
+            [ "#!/bin/sh"
+            , "sleep 3"
+            , "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```lean\\ntheorem slow_thm : True := trivial\\n```\"}'"
+            ]
+        )
+      mkApp home $ \app ->
+        withExactPath (binDir <> ":/usr/bin:/bin") $ do
+          rChg <-
+            doPost
+              app
+              "/api/literate/interact"
+              ( A.encode
+                  ( A.object
+                      [ "path" A..= leanPath
+                      , "block_id" A..= ("slow_thm" :: Text)
+                      , "action" A..= ("change" :: Text)
+                      , "prompt" A..= ("Slow proof" :: Text)
+                      ]
+                  )
+              )
+          statusCode (simpleStatus rChg) `shouldBe` 200
+          vChg <- decodeJson (simpleBody rChg)
+          cid <- case key "change_id" vChg of
+            A.String t -> pure t
+            _ -> expectationFailure "missing change_id" >> pure ""
+          rDisc <- doPost app "/api/literate/discard" (A.encode (A.object ["change_id" A..= cid]))
+          statusCode (simpleStatus rDisc) `shouldBe` 200
+          key "discarded" <$> decodeJson (simpleBody rDisc) `shouldReturn` A.Bool True
+
+      -- Also verify stopLiterateRuns cancels an in-flight worker and rejects subsequent changes with 503
+      withExactPath (binDir <> ":/usr/bin:/bin") $
+        bracket (newLiterateEnv home) stopLiterateRuns $ \env -> do
+          let app = serve gate [literateApi env]
+          rChg2 <-
+            doPost
+              app
+              "/api/literate/interact"
+              ( A.encode
+                  ( A.object
+                      [ "path" A..= leanPath
+                      , "block_id" A..= ("slow_thm" :: Text)
+                      , "action" A..= ("change" :: Text)
+                      , "prompt" A..= ("Slow proof 2" :: Text)
+                      ]
+                  )
+              )
+          statusCode (simpleStatus rChg2) `shouldBe` 200
+          stopLiterateRuns env
+          rPostShutdown <-
+            doPost
+              app
+              "/api/literate/interact"
+              ( A.encode
+                  ( A.object
+                      [ "path" A..= leanPath
+                      , "block_id" A..= ("slow_thm" :: Text)
+                      , "action" A..= ("change" :: Text)
+                      , "prompt" A..= ("After shutdown" :: Text)
+                      ]
+                  )
+              )
+          statusCode (simpleStatus rPostShutdown) `shouldBe` 503

@@ -653,7 +653,7 @@ main.column {
   z-index: 25;
 }
 
-@media (min-width: 1400px) {
+@media (min-width: 1520px) {
   .popover {
     position: absolute;
     left: calc(100% + 1.25rem);

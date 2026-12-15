@@ -7,7 +7,7 @@ import {
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
   ApiError,
@@ -79,6 +79,7 @@ function isEditableFocus(target: EventTarget | null): boolean {
 }
 
 export default function Reader() {
+  const location = useLocation();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
 
@@ -124,29 +125,47 @@ export default function Reader() {
   const columnRef = useRef<HTMLDivElement | null>(null);
   const docRef = useRef<LiterateDoc | null>(null);
   docRef.current = doc;
+  const locationKeyRef = useRef(location.key);
+  locationKeyRef.current = location.key;
+  const uploadLocKeyRef = useRef<string | null>(null);
+  const pendingUploadClearUrlRef = useRef(false);
+  const prevUrlPathRef = useRef<string | null>(params.get("path")?.trim() || null);
+  const loadSeqRef = useRef(0);
 
   const syncDocUrl = useCallback(
     (loaded: LiterateDoc) => {
+      if (loaded.is_upload) {
+        if (params.has("path") || params.has("file")) {
+          pendingUploadClearUrlRef.current = true;
+          setParams(
+            (prev) => {
+              const next = new URLSearchParams(prev);
+              next.delete("path");
+              next.delete("file");
+              return next;
+            },
+            { replace: true },
+          );
+        } else {
+          uploadLocKeyRef.current = locationKeyRef.current;
+        }
+        return;
+      }
       setParams(
         (prev) => {
           const next = new URLSearchParams(prev);
-          if (loaded.is_upload) {
-            next.delete("path");
-            next.delete("file");
+          next.set("path", loaded.root);
+          if (loaded.project_files.length > 1) {
+            next.set("file", loaded.active_file);
           } else {
-            next.set("path", loaded.root);
-            if (loaded.project_files.length > 1) {
-              next.set("file", loaded.active_file);
-            } else {
-              next.delete("file");
-            }
+            next.delete("file");
           }
           return next;
         },
         { replace: true },
       );
     },
-    [setParams],
+    [params, setParams],
   );
 
   const resetDocumentInteractions = useCallback((loaded: LiterateDoc) => {
@@ -166,14 +185,34 @@ export default function Reader() {
     }
   }, []);
 
+  const clearLoadedDoc = useCallback(() => {
+    loadSeqRef.current += 1;
+    setDoc(null);
+    setPathInput("");
+    setLoading(false);
+    setPageError(null);
+    setStatusNote(null);
+    setVerifyResult(null);
+    setOpenBlockId(null);
+    setBlockProsaicness({});
+    setPromptDrafts({});
+    setAskAnswers({});
+    setBlockBusy({});
+    setBlockErrors({});
+    setTrustConeOpen({});
+    setVerifyChoice("kernel");
+  }, []);
+
   const loadFromPath = useCallback(
     async (targetPath: string, file?: string, keepInteractions = false) => {
       const trimmed = targetPath.trim();
       if (!trimmed) return;
+      const reqSeq = ++loadSeqRef.current;
       setLoading(true);
       setPageError(null);
       try {
         const res = await api.literateLoad(file ? { path: trimmed, file } : { path: trimmed });
+        if (reqSeq !== loadSeqRef.current) return;
         setDoc(res);
         setPathInput(res.is_upload ? "" : res.root);
         syncDocUrl(res);
@@ -181,9 +220,13 @@ export default function Reader() {
           resetDocumentInteractions(res);
         }
       } catch (err) {
-        setPageError(err instanceof Error ? err.message : String(err));
+        if (reqSeq === loadSeqRef.current) {
+          setPageError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (reqSeq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [resetDocumentInteractions, syncDocUrl],
@@ -196,6 +239,7 @@ export default function Reader() {
         setPageError("Drop or choose one or more .lean files to read.");
         return;
       }
+      const reqSeq = ++loadSeqRef.current;
       setLoading(true);
       setPageError(null);
       try {
@@ -213,14 +257,19 @@ export default function Reader() {
           const label = leanFiles.length === 1 ? leanFiles[0].name : `${leanFiles.length}-files`;
           res = await api.literateLoad({ name: label, files: payload });
         }
+        if (reqSeq !== loadSeqRef.current) return;
         setDoc(res);
         setPathInput("");
         syncDocUrl(res);
         resetDocumentInteractions(res);
       } catch (err) {
-        setPageError(err instanceof Error ? err.message : String(err));
+        if (reqSeq === loadSeqRef.current) {
+          setPageError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (reqSeq === loadSeqRef.current) {
+          setLoading(false);
+        }
         if (fileInputRef.current) fileInputRef.current.value = "";
       }
     },
@@ -228,16 +277,43 @@ export default function Reader() {
   );
 
   // Initial load and URL navigation sync for ?path=...&file=...
-  const urlPath = params.get("path");
-  const urlFile = params.get("file") ?? undefined;
+  const urlPath = params.get("path")?.trim() || null;
+  const urlFile = params.get("file")?.trim() || undefined;
   useEffect(() => {
-    if (!urlPath) return;
+    const prevUrlPath = prevUrlPathRef.current;
+    prevUrlPathRef.current = urlPath;
     const cur = docRef.current;
-    if (cur && !cur.is_upload && cur.root === urlPath && (!urlFile || cur.active_file === urlFile)) {
+
+    if (!urlPath) {
+      if (pendingUploadClearUrlRef.current) {
+        pendingUploadClearUrlRef.current = false;
+        uploadLocKeyRef.current = location.key;
+        return;
+      }
+      if (cur && !cur.is_upload) {
+        clearLoadedDoc();
+        return;
+      }
+      if (cur && cur.is_upload && uploadLocKeyRef.current !== null && location.key !== uploadLocKeyRef.current) {
+        uploadLocKeyRef.current = null;
+        clearLoadedDoc();
+        return;
+      }
+      if (!cur && prevUrlPath) {
+        clearLoadedDoc();
+      }
+      return;
+    }
+
+    uploadLocKeyRef.current = null;
+    pendingUploadClearUrlRef.current = false;
+
+    const fileMatches = urlFile ? cur?.active_file === urlFile : cur !== null && cur.project_files.length <= 1;
+    if (cur && !cur.is_upload && cur.root === urlPath && fileMatches) {
       return;
     }
     void loadFromPath(urlPath, urlFile);
-  }, [urlPath, urlFile, loadFromPath]);
+  }, [urlPath, urlFile, location.key, loadFromPath, clearLoadedDoc]);
 
   // Recent project discovery for calm empty state
   useEffect(() => {
@@ -295,8 +371,23 @@ export default function Reader() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableFocus(e.target)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "Escape") {
+        if (macrosOpen) {
+          e.preventDefault();
+          setMacrosOpen(false);
+        } else if (overflowOpen) {
+          e.preventDefault();
+          setOverflowOpen(false);
+        } else if (openBlockId !== null) {
+          e.preventDefault();
+          setOpenBlockId(null);
+        }
+        return;
+      }
+
+      if (isEditableFocus(e.target)) return;
 
       if (e.key === "[") {
         e.preventDefault();
@@ -310,17 +401,6 @@ export default function Reader() {
       } else if (e.key === "=") {
         e.preventDefault();
         stepProsaicness(1);
-      } else if (e.key === "Escape") {
-        if (macrosOpen) {
-          e.preventDefault();
-          setMacrosOpen(false);
-        } else if (overflowOpen) {
-          e.preventDefault();
-          setOverflowOpen(false);
-        } else if (openBlockId !== null) {
-          e.preventDefault();
-          setOpenBlockId(null);
-        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -714,9 +794,15 @@ export default function Reader() {
         : doc.blocks
     : [];
 
+  const checkedCount = doc
+    ? doc.blocks.filter((b) => b.status === "checked" || b.status === "paranoid_clean").length
+    : 0;
+
   const showParanoidHint =
     pageError !== null &&
-    (pageError.includes("paranoidCommand") || pageError.includes("comparator") || pageError.includes("lean4checker"));
+    (pageError.toLowerCase().includes("paranoid") ||
+      pageError.includes("comparator") ||
+      pageError.includes("lean4checker"));
 
   return (
     <div
@@ -1075,8 +1161,11 @@ export default function Reader() {
               )}
               {granularity === 0 && (
                 <p className={css.abstractNote}>
-                  {doc.blocks.length} declaration{doc.blocks.length === 1 ? "" : "s"} in file — press <code>]</code> or
-                  slide Granularity to Outline to inspect theorems.
+                  <strong>
+                    {checkedCount}/{doc.blocks.length} checked
+                  </strong>{" "}
+                  ({tierSummaryLabel(doc.verification_tier)}) — press <code>]</code> or slide Granularity to Outline to
+                  inspect theorems.
                 </p>
               )}
             </section>

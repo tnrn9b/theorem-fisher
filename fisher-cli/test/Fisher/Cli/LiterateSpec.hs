@@ -279,3 +279,79 @@ spec = describe "Fisher.Cli.Literate" $ do
             (okStale, outStale) <- runLiterateCli home (LiterateOpts (LitSynthesize leanFile Nothing True True)) >>= mustRight
             okStale `shouldBe` True
             outStale `shouldSatisfy` T.isInfixOf "up to date"
+
+    it "passes block context when synthesizing only the abstract and replaces stale spec when LLM returns empty spec" $ do
+      withSystemTempDirectory "fisher-cli-literate-synth-ctx" $ \tmp -> do
+        let home = tmp </> "home"
+            binDir = tmp </> "bin"
+            proj = tmp </> "proj"
+            leanFile = proj </> "InSource.lean"
+            staleFile = proj </> "StaleSpec.lean"
+            promptLog = tmp </> "prompt.log"
+            fakeClaude = binDir </> "claude"
+        createDirectoryIfMissing True home
+        createDirectoryIfMissing True binDir
+        createDirectoryIfMissing True proj
+        TIO.writeFile (home </> "config.yaml") "fisher:\n  workflow:\n    backend: claude-code\n"
+        TIO.writeFile
+          leanFile
+          ( T.unlines
+              [ "/-- @english: Proves reflexivity. @spec: x = x -/"
+              , "theorem refl_demo (x : Nat) : x = x := rfl"
+              ]
+          )
+        writeExec
+          fakeClaude
+          ( T.unlines
+              [ "#!/bin/sh"
+              , "printf '%s\\n' \"$*\" > " <> T.pack (show promptLog)
+              , "cat <<'EOF'"
+              , "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"abstract\\\":\\\"Abstract using block context.\\\",\\\"blocks\\\":{}}\"}"
+              , "EOF"
+              ]
+          )
+
+        withoutBackendEnv . withPrependedPath binDir $ do
+          (okAbs, _) <- runLiterateCli home (LiterateOpts (LitSynthesize leanFile Nothing False False)) >>= mustRight
+          okAbs `shouldBe` True
+          loggedPrompt <- TIO.readFile promptLog
+          loggedPrompt `shouldSatisfy` T.isInfixOf "refl_demo"
+          loggedPrompt `shouldSatisfy` T.isInfixOf "theorem refl_demo"
+          docAbs <- buildLiterateDoc home leanFile Nothing >>= mustRight
+          ldAbstractSource docAbs `shouldBe` ProseSidecarFresh
+          ldAbstract docAbs `shouldBe` "Abstract using block context."
+
+          -- Now test stale spec fallback when LLM returns empty spec ""
+          TIO.writeFile staleFile "theorem stale_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+          writeExec
+            fakeClaude
+            ( T.unlines
+                [ "#!/bin/sh"
+                , "cat <<'EOF'"
+                , "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"abstract\\\":\\\"Old abs.\\\",\\\"blocks\\\":{\\\"stale_thm\\\":{\\\"english\\\":\\\"Initial English.\\\",\\\"spec\\\":\\\"OLD_STALE_SPEC\\\",\\\"proof_summary\\\":null}}}\"}"
+                , "EOF"
+                ]
+            )
+          (ok1, _) <- runLiterateCli home (LiterateOpts (LitSynthesize staleFile Nothing False False)) >>= mustRight
+          ok1 `shouldBe` True
+
+          TIO.writeFile staleFile "theorem stale_thm (n : Nat) : 0 + n = n := Nat.zero_add n\n"
+          writeExec
+            fakeClaude
+            ( T.unlines
+                [ "#!/bin/sh"
+                , "cat <<'EOF'"
+                , "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{\\\"abstract\\\":\\\"Fresh abs.\\\",\\\"blocks\\\":{\\\"stale_thm\\\":{\\\"english\\\":\\\"Updated English.\\\",\\\"spec\\\":\\\"\\\",\\\"proof_summary\\\":null}}}\"}"
+                , "EOF"
+                ]
+            )
+          (ok2, _) <- runLiterateCli home (LiterateOpts (LitSynthesize staleFile Nothing True False)) >>= mustRight
+          ok2 `shouldBe` True
+          docUpdated <- buildLiterateDoc home staleFile Nothing >>= mustRight
+          case ldBlocks docUpdated of
+            [b] -> do
+              lbProseSource b `shouldBe` ProseSidecarFresh
+              lbEnglish b `shouldBe` "Updated English."
+              lbSpec b `shouldNotBe` "OLD_STALE_SPEC"
+              lbSpec b `shouldSatisfy` T.isInfixOf "0 + n = n"
+            other -> expectationFailure ("expected 1 block, got: " <> show (length other))

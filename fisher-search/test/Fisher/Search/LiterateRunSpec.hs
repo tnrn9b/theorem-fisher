@@ -61,6 +61,13 @@ withExactPath newPath act =
   bracket (lookupEnv "PATH") (maybe (unsetEnv "PATH") (setEnv "PATH")) $ \_ ->
     setEnv "PATH" newPath >> act
 
+withoutBackendEnv :: IO a -> IO a
+withoutBackendEnv act =
+  bracket
+    (lookupEnv "FISHER_AUTOFORMALIZE_BACKEND")
+    (maybe (unsetEnv "FISHER_AUTOFORMALIZE_BACKEND") (setEnv "FISHER_AUTOFORMALIZE_BACKEND"))
+    $ \_ -> unsetEnv "FISHER_AUTOFORMALIZE_BACKEND" >> act
+
 withPrependedPath :: FilePath -> IO a -> IO a
 withPrependedPath binDir act =
   bracket (lookupEnv "PATH") (maybe (unsetEnv "PATH") (setEnv "PATH")) $ \old -> do
@@ -466,7 +473,26 @@ spec = do
         mAbs `shouldBe` Nothing
         M.lookup "A.b" mp `shouldBe` Just ("Desc", "Spec", Nothing)
 
-    describe "runHeadlessPrompt" $ do
+    describe "runHeadlessPrompt" $ around_ withoutBackendEnv $ do
+      it "guards null fisherHome without touching loadConfigAt and ignores ambient backend env when bracketed" $ do
+        withSystemTempDirectory "fisher-litrun-nullhome" $ \tmp -> do
+          let workDir = tmp </> "work"
+              binDir = tmp </> "bin"
+          createDirectoryIfMissing True workDir
+          createDirectoryIfMissing True binDir
+          writeExec
+            (binDir </> "claude")
+            ( T.unlines
+                [ "#!/bin/sh"
+                , "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Null-home ok.\"}'"
+                ]
+            )
+          reply <-
+            withExactPath (binDir <> ":/usr/bin:/bin") (runHeadlessPrompt "" workDir "Hello")
+              >>= mustRight
+          reply `shouldBe` "Null-home ok."
+          doesFileExist (workDir </> "config.yaml") `shouldReturn` False
+
       it "resolves configured backend, builds headless argv, and extracts stream-json result" $ do
         withSystemTempDirectory "fisher-litrun-headless" $ \tmp -> do
           let homeDir = tmp </> "home"

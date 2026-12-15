@@ -66,7 +66,7 @@ import System.Process (CreateProcess (..), StdStream (..), proc, waitForProcess,
 import Text.Read (readMaybe)
 
 import Fisher.Atomic (atomicWriteFile)
-import Fisher.Config (getPath, loadConfigAt)
+import Fisher.Config (defaultConfig, getPath, loadConfigAt, normalizeMaxTurns)
 import Fisher.Py.Difflib (splitLinesKeepEnds, unifiedDiff)
 import Fisher.Search.Forensics (FileFlag (..), FileFlagKind (..))
 import Fisher.Search.Headless (headlessArgv, nativeBackend)
@@ -872,7 +872,10 @@ runHeadlessPrompt fisherHome workDir prompt = do
   if not dirOk
     then pure (Left ("Working directory does not exist: " <> T.pack workDir))
     else do
-      (cfg, _) <- loadConfigAt fisherHome
+      (cfg, _) <-
+        if null fisherHome
+          then pure (normalizeMaxTurns defaultConfig, [])
+          else loadConfigAt fisherHome
       envBackend <- lookupEnv "FISHER_AUTOFORMALIZE_BACKEND"
       let rawBackend = resolveBackendName cfg envBackend
           mModel = resolveModelName cfg
