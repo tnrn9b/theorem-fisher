@@ -2,6 +2,7 @@
   "name": "fisher-ui",
   "private": true,
   "version": "0.2.0",
+  "license": "BSD-3-Clause",
   "type": "module",
   "scripts": {
     "dev": "vite",
