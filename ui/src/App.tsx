@@ -13,6 +13,7 @@ import Runs from "./views/Runs";
 import Session from "./views/Session";
 import Sessions from "./views/Sessions";
 import Settings from "./views/Settings";
+import Writeups from "./views/Writeups";
 
 type Conn = "checking" | "connected" | "signed out" | "offline";
 
@@ -39,6 +40,7 @@ function Bar() {
         <NavLink to="/forensics">Forensics</NavLink>
         <NavLink to="/knowledge">Knowledge</NavLink>
         <NavLink to="/ideas">Ideas</NavLink>
+        <NavLink to="/writeups">Writeups</NavLink>
         <NavLink to="/runs">Runs</NavLink>
         <NavLink to="/runlog">Run log</NavLink>
         <NavLink to="/learn">Learn</NavLink>
@@ -80,6 +82,7 @@ export default function App() {
         <Route path="/forensics" element={<Forensics />} />
         <Route path="/knowledge" element={<Knowledge />} />
         <Route path="/ideas" element={<Ideas />} />
+        <Route path="/writeups" element={<Writeups />} />
         <Route path="/runs" element={<Runs />} />
         <Route path="/runs/:bench" element={<Runs />} />
         <Route path="/runlog" element={<Runlog />} />

@@ -28,6 +28,7 @@ library
       Fisher.UI.Api.Steps
       Fisher.UI.Api.Tasks
       Fisher.UI.Api.Templates
+      Fisher.UI.Api.Writeups
       Fisher.UI.Children
       Fisher.UI.Db
       Fisher.UI.Diff

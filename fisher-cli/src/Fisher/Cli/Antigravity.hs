@@ -111,6 +111,11 @@ installAntigravityPlugin dest fisherCmd = do
                           [ "command" .= fisherCmd
                           , "args" .= (["lean-mcp"] :: [Text])
                           ]
+                    , "fisher-research"
+                        .= object
+                          [ "command" .= fisherCmd
+                          , "args" .= (["research-mcp"] :: [Text])
+                          ]
                     ]
               ]
           )

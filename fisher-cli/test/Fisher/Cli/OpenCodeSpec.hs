@@ -84,7 +84,7 @@ spec = describe "Fisher.Cli.OpenCode" $ do
 
       -- Status after install
       st1 <- opencodeStatusLines fisherHome assetsDir cfgPath
-      T.unlines st1 `shouldSatisfy` T.isInfixOf "Installed skills:            3/3"
+      T.unlines st1 `shouldSatisfy` T.isInfixOf "Installed skills:            9/9"
       T.unlines st1 `shouldSatisfy` T.isInfixOf "Installed slash commands:    3/3"
       T.unlines st1 `shouldSatisfy` T.isInfixOf "fisher-lean MCP config:      present"
       T.unlines st1 `shouldSatisfy` T.isInfixOf "Integration installed:       yes"

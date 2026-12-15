@@ -5,6 +5,11 @@
       "type": "local",
       "command": ["fisher", "lean-mcp"],
       "enabled": true
+    },
+    "fisher-research": {
+      "type": "local",
+      "command": ["fisher", "research-mcp"],
+      "enabled": true
     }
   }
 }

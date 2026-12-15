@@ -55,6 +55,7 @@ import Fisher.UI.Api.Search (SearchEnv, newSearchEnv, searchApi, stopSearches)
 import Fisher.UI.Api.Settings (settingsApi)
 import Fisher.UI.Api.Steps (stepsApi)
 import Fisher.UI.Api.Tasks (tasksApi)
+import Fisher.UI.Api.Writeups (writeupsApi)
 import Fisher.UI.Api.Templates (CreateEnv, newCreateEnv, stopCreates, templatesApi)
 import Fisher.UI.Api.Sessions (sessionsApi)
 import Fisher.UI.Db (UiEnv (..), newUiEnv)
@@ -158,7 +159,7 @@ runUi c = bracket (bindUi (ucPort c)) (close . snd) $ \(port, sock) -> do
     hFlush stdout
     when (ucOpen c) (openBrowser (T.unpack url))
     let settings = setHost "127.0.0.1" (setPort port defaultSettings)
-    runSettingsSocket settings sock (serve (Gate tok port) (tasksApi (ucHome c) : knowledgeApi (ucHome c) : forensicsApi forensics : claudeAuthApi claude : allApis live search creates))
+    runSettingsSocket settings sock (serve (Gate tok port) (writeupsApi (ucHome c) : tasksApi (ucHome c) : knowledgeApi (ucHome c) : forensicsApi forensics : claudeAuthApi claude : allApis live search creates))
 
 -- | The Fisher repository whose @tools/bench/<b>/report.py@ computes the
 -- gates: the config key @fisher.repo@ when it names a directory, else the

@@ -3,6 +3,10 @@
     "fisher-lean": {
       "command": "fisher",
       "args": ["lean-mcp"]
+    },
+    "fisher-research": {
+      "command": "fisher",
+      "args": ["research-mcp"]
     }
   }
 }

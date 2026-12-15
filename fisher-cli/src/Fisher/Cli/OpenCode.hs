@@ -130,6 +130,12 @@ managedSkillNames =
   [ "lean-proof-forensics"
   , "fisher-proof-search"
   , "fisher-autoformalize"
+  , "research-optimize"
+  , "research-evidence"
+  , "research-paper"
+  , "research-gaps"
+  , "research-verify"
+  , "research-writeups"
   ]
 
 managedCommandFiles :: [FilePath]
@@ -173,6 +179,14 @@ fisherLeanMcpEntry fisherCmd =
     , "enabled" .= True
     ]
 
+fisherResearchMcpEntry :: Text -> Value
+fisherResearchMcpEntry fisherCmd =
+  object
+    [ "type" .= ("local" :: Text)
+    , "command" .= ([fisherCmd, "research-mcp"] :: [Text])
+    , "enabled" .= True
+    ]
+
 -- | Merge @mcp.fisher-lean@ into @cfgPath@ while preserving all existing
 -- user settings (providers, models, permissions, and other MCP servers).
 mergeOpencodeMcpConfig :: FilePath -> Text -> IO (Either Text ())
@@ -184,7 +198,11 @@ mergeOpencodeMcpConfig cfgPath fisherCmd = do
       let fresh =
             object
               [ "$schema" .= ("https://opencode.ai/config.json" :: Text)
-              , "mcp" .= object ["fisher-lean" .= fisherLeanMcpEntry fisherCmd]
+              , "mcp"
+                  .= object
+                    [ "fisher-lean" .= fisherLeanMcpEntry fisherCmd
+                    , "fisher-research" .= fisherResearchMcpEntry fisherCmd
+                    ]
               ]
       BL.writeFile cfgPath (encodePretty fresh <> "\n")
       pure (Right ())
@@ -205,7 +223,9 @@ mergeOpencodeMcpConfig cfgPath fisherCmd = do
           let existingMcp = case KM.lookup "mcp" root of
                 Just (Object m) -> m
                 _ -> KM.empty
-              mergedMcp = KM.insert "fisher-lean" (fisherLeanMcpEntry fisherCmd) existingMcp
+              mergedMcp =
+                KM.insert "fisher-research" (fisherResearchMcpEntry fisherCmd) $
+                  KM.insert "fisher-lean" (fisherLeanMcpEntry fisherCmd) existingMcp
               rootWithSchema =
                 if KM.member "$schema" root
                   then root
@@ -262,8 +282,8 @@ uninstallOpenCodePlugin assetsDir cfgPath = do
           case decoded of
             Right (Object root)
               | Just (Object mcp) <- KM.lookup "mcp" root
-              , KM.member "fisher-lean" mcp -> do
-                  let mcp' = KM.delete "fisher-lean" mcp
+              , KM.member "fisher-lean" mcp || KM.member "fisher-research" mcp -> do
+                  let mcp' = KM.delete "fisher-research" (KM.delete "fisher-lean" mcp)
                       root' =
                         if KM.null mcp'
                           then KM.delete "mcp" root
