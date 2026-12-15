@@ -55,7 +55,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
             [EvidenceSlotSpec "proof_claim" EstStr Nothing]
       other -> expectationFailure ("unexpected tasks add-idea parse: " <> show other)
 
-  it "serves all 14 Knowledge Graph and Idea/Work DAG tools over JSON-RPC" $
+  it "serves all 20 research MCP tools over JSON-RPC" $
     withSystemTempDirectory "fisher-research-mcp-test" $ \dir -> do
       let ws = dir </> "ws"
           db = dir </> "knowledge.sqlite"
@@ -86,7 +86,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               )
           KM.member "result" initResp `shouldBe` True
 
-          -- tools/list exposes all 19 tools (7 knowledge + 7 task/idea DAG + 3 table/metric + 2 guardrails)
+          -- tools/list exposes all 20 tools (7 knowledge + 7 task/idea DAG + 3 table/metric + 2 guardrails + 1 live telemetry)
           Just (Object listResp) <-
             handleResearchMcpMessage
               ks
@@ -94,7 +94,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               (object ["jsonrpc" .= ("2.0" :: T.Text), "id" .= (2 :: Int), "method" .= ("tools/list" :: T.Text)])
           case KM.lookup "result" listResp of
             Just (Object r) | Just (Array toolsArr) <- KM.lookup "tools" r ->
-              V.length toolsArr `shouldBe` 19
+              V.length toolsArr `shouldBe` 20
             other -> expectationFailure ("unexpected tools/list: " <> show other)
 
           -- capture_formal_proof on Demo.lean :: demo_ok
@@ -201,8 +201,39 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
             Object o -> KM.lookup "verdict" o `shouldBe` Just (String "blocked")
             other -> expectationFailure ("unexpected check_guardrails block: " <> show other)
 
+          -- create_live_data ingests local W&B JSONL telemetry into a canonical table
+          let wandbRunDir = ws </> "wandb" </> "run-alpha" </> "files"
+          createDirectoryIfMissing True wandbRunDir
+          TIO.writeFile
+            (wandbRunDir </> "wandb-history.jsonl")
+            ( T.unlines
+                [ "{\"_step\": 0, \"loss\": 1.25, \"acc\": 0.55, \"_runtime\": 1.2}"
+                , "{\"_step\": 1, \"loss\": 0.62, \"acc\": 0.89, \"_runtime\": 2.4}"
+                ]
+            )
+          livePayload <-
+            callToolOk ks ts 13 "create_live_data" $
+              object
+                [ "path" .= ("wandb" :: T.Text)
+                , "table_name" .= ("wandb-telemetry" :: T.Text)
+                , "metrics" .= (["acc"] :: [T.Text])
+                ]
+          case livePayload of
+            Object o -> do
+              KM.lookup "rows_written" o `shouldBe` Just (Number 2)
+              KM.lookup "discovered_runs" o `shouldBe` Just (Array (V.singleton (String "run-alpha")))
+              KM.lookup "discovered_metrics" o `shouldBe` Just (Array (V.singleton (String "acc")))
+            other -> expectationFailure ("unexpected create_live_data payload: " <> show other)
+
+          tblPayload <-
+            callToolOk ks ts 14 "read_table" $
+              object ["table_name" .= ("wandb-telemetry" :: T.Text)]
+          case tblPayload of
+            Object o | Just (Array rows) <- KM.lookup "rows" o -> V.length rows `shouldBe` 2
+            other -> expectationFailure ("unexpected read_table payload: " <> show other)
+
           -- delete_finding cleans up
-          delPayload <- callToolOk ks ts 13 "delete_finding" (object ["claim_id" .= fId])
+          delPayload <- callToolOk ks ts 15 "delete_finding" (object ["claim_id" .= fId])
           case delPayload of
             Object o -> KM.lookup "deleted" o `shouldBe` Just (Bool True)
             other -> expectationFailure ("unexpected delete_finding payload: " <> show other)

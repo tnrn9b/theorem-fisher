@@ -453,3 +453,32 @@ def table(
         knowledge_db=knowledge_db,
         tasks_db=tasks_db,
     )
+
+
+from .notebook import (  # noqa: E402
+    append_cell,
+    edit_cell,
+    execute_notebook,
+    load_notebook,
+    read_notebook_state,
+    save_notebook,
+)
+from .telemetry import ingest_live_data  # noqa: E402
+
+__all__ = [
+    "CanonicalTableHandle",
+    "add_evidence",
+    "append_cell",
+    "default_knowledge_db",
+    "default_tasks_db",
+    "edit_cell",
+    "execute_notebook",
+    "get_evidence",
+    "get_outputs",
+    "ingest_live_data",
+    "load_notebook",
+    "read_notebook_state",
+    "save_notebook",
+    "submit_variable",
+    "table",
+]

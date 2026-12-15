@@ -14,10 +14,12 @@ module Fisher.Cli.ResearchMcp
 import Control.Exception (SomeException, try)
 import Data.Aeson (Value (..), eitherDecodeStrict, encode, fromJSON, object, toJSON, (.=))
 import qualified Data.Aeson as A
+import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
+import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Set as Set
@@ -26,12 +28,13 @@ import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Options.Applicative (Parser, help, long, metavar, optional, strOption)
-import System.Directory (getCurrentDirectory)
+import System.Directory (doesDirectoryExist, doesFileExist, getCurrentDirectory, listDirectory)
+import System.FilePath (isRelative, takeBaseName, takeDirectory, takeFileName, (</>))
 import System.IO (BufferMode (..), Handle, hIsEOF, hSetBinaryMode, hSetBuffering, stdin, stdout)
 
 import Fisher.Knowledge
 import Fisher.Paths (ensureFisherHome)
-import Fisher.Role (Role (..), parseRoleName, roleName)
+import Fisher.Role (parseRoleName, roleName)
 import Fisher.Search.Forensics
   ( ForensicsGraph (..)
   , ForensicsNode (..)
@@ -420,6 +423,21 @@ researchMcpTools =
               .= object
                 [ "guardrail_ids" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
                 , "reason" .= object ["type" .= ("string" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "create_live_data"
+      "Ingest local W&B run directories (`wandb-history.jsonl`) or generic JSONL metric logs (`metrics.jsonl` or a `.jsonl` file) into a shared canonical `live_data` comparison table in the Knowledge Graph."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["path", "table_name"] :: [Text])
+          , "properties"
+              .= object
+                [ "path" .= object ["type" .= ("string" :: Text), "description" .= ("Path to a JSONL file or directory containing wandb-history.jsonl / metrics.jsonl runs" :: Text)]
+                , "table_name" .= object ["type" .= ("string" :: Text), "description" .= ("Target canonical comparison table name" :: Text)]
+                , "run_ids" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)], "description" .= ("Optional filter restricting ingestion to these run IDs" :: Text)]
+                , "metrics" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)], "description" .= ("Optional filter restricting ingested scalar metric columns" :: Text)]
                 ]
           ]
       )
@@ -844,6 +862,63 @@ dispatchTool ks ts name args = case name of
                 , "reason" .= srText sr
                 , "turn_scoped" .= True
                 ]
+  "create_live_data" -> do
+    let rawPath = T.unpack (getStr "path" args)
+        tableName = T.strip (getStr "table_name" args)
+        runFilter = case KM.lookup "run_ids" args of
+          Just (Array arr) -> Just (Set.fromList [s | String s <- V.toList arr])
+          _ -> Nothing
+        metricFilter = case KM.lookup "metrics" args of
+          Just (Array arr) -> Just (Set.fromList [s | String s <- V.toList arr])
+          _ -> Nothing
+        resolvedPath = if isRelative rawPath then ksWorkspace ks </> rawPath else rawPath
+    if T.null tableName
+      then pure (toolErr "create_live_data requires a non-empty `table_name`.")
+      else do
+        isF <- doesFileExist resolvedPath
+        isD <- doesDirectoryExist resolvedPath
+        if not isF && not isD
+          then pure (toolErr ("Telemetry source path does not exist: " <> T.pack resolvedPath))
+          else do
+            sources <-
+              if isF
+                then pure [(T.pack (takeBaseName resolvedPath), resolvedPath)]
+                else discoverTelemetryFiles resolvedPath
+            let filteredSources =
+                  [ (rid, fp)
+                  | (rid, fp) <- sources
+                  , maybe True (Set.member rid) runFilter
+                  ]
+            parsed <- mapM (\(rid, fp) -> parseJsonlTelemetry rid metricFilter fp) filteredSources
+            let rows = concat parsed
+                discoveredRuns = sort . Set.toList . Set.fromList $ map fst filteredSources
+                discoveredMetrics =
+                  sort . Set.toList . Set.fromList $
+                    [ k
+                    | (_, _, cells) <- rows
+                    , k <- Map.keys cells
+                    , k /= "run_id" && k /= "step"
+                    ]
+                protocol = "live telemetry from " <> T.pack (takeFileName resolvedPath)
+            eTbl <- createOrGetTable ks tableName [] protocol
+            case eTbl of
+              Left err -> pure (toolErr (unKnowledgeError err))
+              Right tbl -> do
+                eSnap <- writeTableRows ks tableName rows
+                case eSnap of
+                  Left err -> pure (toolErr (unKnowledgeError err))
+                  Right snap ->
+                    pure $
+                      toolOk $
+                        object
+                          [ "claim_id" .= unClaimId (ctClaimId tbl)
+                          , "citation" .= ("[[claim:" <> unClaimId (ctClaimId tbl) <> "]]")
+                          , "table_name" .= tableName
+                          , "rows_written" .= length rows
+                          , "total_rows" .= length (tsRows snap)
+                          , "discovered_runs" .= discoveredRuns
+                          , "discovered_metrics" .= discoveredMetrics
+                          ]
   other -> pure (toolErr ("Unknown fisher-research tool: " <> other))
   where
     (<|>) :: Maybe a -> Maybe a -> Maybe a
@@ -959,6 +1034,81 @@ extractSourceIds o = case KM.lookup "sources" o of
     pick (String s) = Just s
     pick (Object so) = getMaybeStr "source_claim_id" so
     pick _ = Nothing
+
+discoverTelemetryFiles :: FilePath -> IO [(Text, FilePath)]
+discoverTelemetryFiles root = do
+  entries <- sort <$> listDirectory root
+  concat <$> mapM visit entries
+  where
+    visit name = do
+      let full = root </> name
+      isDir <- doesDirectoryExist full
+      if isDir
+        then discoverTelemetryFiles full
+        else
+          if name == "wandb-history.jsonl" || name == "metrics.jsonl"
+            then do
+              let parentDir = takeDirectory full
+                  parentName = takeFileName parentDir
+                  rid =
+                    if parentName == "files"
+                      then T.pack (takeFileName (takeDirectory parentDir))
+                      else T.pack parentName
+              pure [(rid, full)]
+            else pure []
+
+parseJsonlTelemetry
+  :: Text
+  -> Maybe (Set.Set Text)
+  -> FilePath
+  -> IO [(Text, Maybe Text, Map.Map Text Value)]
+parseJsonlTelemetry runId metricFilter fp = do
+  raw <- BS.readFile fp
+  let rawLines = zip [0 :: Int ..] (BC.lines raw)
+  pure (mapMaybe parseLine rawLines)
+  where
+    parseLine (idx, bs) =
+      let trimmed = BC.strip bs
+       in if BS.null trimmed
+            then Nothing
+            else case eitherDecodeStrict trimmed of
+              Right (Object obj) ->
+                let stepVal = case KM.lookup "_step" obj of
+                      Just v | isScalarVal v -> v
+                      _ -> case KM.lookup "step" obj of
+                        Just v | isScalarVal v -> v
+                        _ -> toJSON idx
+                    stepTxt = scalarToText stepVal
+                    base = Map.fromList [("run_id", String runId), ("step", stepVal)]
+                    extras =
+                      Map.fromList
+                        [ (kTxt, v)
+                        | (k, v) <- KM.toList obj
+                        , let kTxt = Key.toText k
+                        , not ("_" `T.isPrefixOf` kTxt)
+                        , isScalarVal v
+                        , maybe True (\mf -> Set.member kTxt mf || kTxt == "step" || kTxt == "run_id") metricFilter
+                        ]
+                    merged = Map.union extras base
+                 in if Map.size merged > 2
+                      then Just (runId <> ":step-" <> stepTxt, Nothing, merged)
+                      else Nothing
+              _ -> Nothing
+
+    isScalarVal (Number _) = True
+    isScalarVal (String _) = True
+    isScalarVal (Bool _) = True
+    isScalarVal _ = False
+
+    scalarToText (String s) = s
+    scalarToText (Bool b) = if b then "true" else "false"
+    scalarToText (Number n) =
+      let dbl = realToFrac n :: Double
+          rounded = round dbl :: Integer
+       in if fromIntegral rounded == dbl
+            then T.pack (show rounded)
+            else T.pack (show dbl)
+    scalarToText _ = "0"
 
 -- | Serve JSON-RPC 2.0 messages line-by-line until EOF on @hin@.
 serveResearchMcp :: KnowledgeStore -> TaskStore -> Handle -> Handle -> IO ()
