@@ -60,13 +60,15 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
       let ws = dir </> "ws"
           db = dir </> "knowledge.sqlite"
           tdb = dir </> "tasks.sqlite"
-      createDirectoryIfMissing True ws
+      createDirectoryIfMissing True (ws </> "lean")
       TIO.writeFile (ws </> "results.txt") "metric_a = 0.85\nmetric_b = 0.93\n"
       TIO.writeFile
-        (ws </> "Demo.lean")
+        (ws </> "lean" </> "Demo.lean")
         ( T.unlines
-            [ "def helper (n : Nat) : Nat := n + 1"
+            [ "namespace DemoPkg"
+            , "def helper (n : Nat) : Nat := n + 1"
             , "theorem demo_ok (n : Nat) : helper n = n + 1 := rfl"
+            , "end DemoPkg"
             ]
         )
 
@@ -97,11 +99,11 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               V.length toolsArr `shouldBe` 20
             other -> expectationFailure ("unexpected tools/list: " <> show other)
 
-          -- capture_formal_proof on Demo.lean :: demo_ok
+          -- capture_formal_proof on nested relative lean/Demo.lean :: demo_ok
           fpPayload <-
             callToolOk ks ts 3 "capture_formal_proof" $
               object
-                [ "path" .= (ws </> "Demo.lean")
+                [ "path" .= ("lean/Demo.lean" :: T.Text)
                 , "declaration" .= ("demo_ok" :: T.Text)
                 ]
           fpId <- extractField "claim_id" fpPayload

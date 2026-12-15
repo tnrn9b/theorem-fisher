@@ -593,9 +593,10 @@ dispatchTool ks ts name args = case name of
       Left e -> pure (toolErr e)
       Right prio -> do
         let path0 = T.unpack (getStr "path" args)
+            resolvedPath = if isRelative path0 then ksWorkspace ks </> path0 else path0
             decl0 = getStr "declaration" args
             mTask = getMaybeStr "task_id" args
-        eg <- analyzePath path0
+        eg <- analyzePath resolvedPath
         case eg of
           Left err -> pure (toolErr err)
           Right g ->
@@ -605,7 +606,15 @@ dispatchTool ks ts name args = case name of
                 case computeTrustCone g nid of
                   Nothing -> pure (toolErr ("Could not compute trust cone for " <> nid))
                   Just tc -> do
-                    let proofFile = maybe path0 fnFile (Map.lookup nid (fgNodes g))
+                    isF <- doesFileExist resolvedPath
+                    let proofFile =
+                          if isF
+                            then resolvedPath
+                            else case Map.lookup nid (fgNodes g) of
+                              Nothing -> resolvedPath
+                              Just node ->
+                                let rel = fnFile node
+                                 in if isRelative rel then resolvedPath </> rel else rel
                         flags =
                           ["unsafe:" <> u | u <- tcUnsafes tc]
                             <> ["native_decide:" <> n | n <- tcNativeDecides tc]
@@ -829,12 +838,14 @@ dispatchTool ks ts name args = case name of
         qRes <- queryClaims ks defaultClaimQuery {cqKind = Just KtFormalProof}
         let verifiedDecls = case qRes of
               Right qr ->
-                Set.fromList
-                  [ csDeclaration src
-                  | c <- qrClaims qr
-                  , src@CsFormalProof {} <- crSources c
-                  , csSorryCount src == 0
-                  ]
+                Set.fromList $
+                  concat
+                    [ [decl, T.takeWhileEnd (/= '.') decl]
+                    | c <- qrClaims qr
+                    , src@CsFormalProof {} <- crSources c
+                    , csSorryCount src == 0
+                    , let decl = csDeclaration src
+                    ]
               Left _ -> Set.empty
             gCfg =
               defaultGuardrailConfig

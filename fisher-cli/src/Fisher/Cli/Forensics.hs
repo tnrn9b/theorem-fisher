@@ -18,7 +18,8 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import System.Directory (getCurrentDirectory)
+import System.Directory (doesFileExist, getCurrentDirectory)
+import System.FilePath (isRelative, (</>))
 import Options.Applicative
   ( Parser
   , auto
@@ -252,7 +253,16 @@ recordForensicsClaim opts = case foTarget opts of
           Just (nid, tc) -> do
             fisherHome <- ensureFisherHome
             cwd <- getCurrentDirectory
-            let proofFile = maybe (foPath opts) fnFile (Map.lookup nid (fgNodes g))
+            let basePath = if isRelative (foPath opts) then cwd </> foPath opts else foPath opts
+            isF <- doesFileExist basePath
+            let proofFile =
+                  if isF
+                    then basePath
+                    else case Map.lookup nid (fgNodes g) of
+                      Nothing -> basePath
+                      Just node ->
+                        let rel = fnFile node
+                         in if isRelative rel then basePath </> rel else rel
                 flags =
                   ["unsafe:" <> u | u <- tcUnsafes tc]
                     <> ["native_decide:" <> n | n <- tcNativeDecides tc]
