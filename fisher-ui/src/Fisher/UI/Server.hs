@@ -48,6 +48,7 @@ import Fisher.UI.Api.ClaudeAuth (claudeAuthApi, newClaudeAuthEnv, stopClaudeLogi
 import Fisher.UI.Api.Context (contextApi)
 import Fisher.UI.Api.Forensics (forensicsApi, newForensicsEnv)
 import Fisher.UI.Api.Knowledge (knowledgeApi)
+import Fisher.UI.Api.Literate (literateApi, newLiterateEnv, stopLiterateRuns)
 import Fisher.UI.Api.Live (LiveEnv (..), liveApi, newLiveEnv, stopRuns)
 import Fisher.UI.Api.Runlog (runlogApi)
 import Fisher.UI.Api.Runs (runsApi, stopGates)
@@ -151,7 +152,9 @@ runUi c = bracket (bindUi (ucPort c)) (close . snd) $ \(port, sock) -> do
     -- and the creates of the New project view
     bracket (newCreateEnv live) stopCreates $ \creates ->
     -- and the Settings page's Claude Code login
-    bracket (newClaudeAuthEnv (ucHome c)) stopClaudeLogins $ \claude -> do
+    bracket (newClaudeAuthEnv (ucHome c)) stopClaudeLogins $ \claude ->
+    -- and the Literate Proof Reader's staged background runs
+    bracket (newLiterateEnv (ucHome c)) stopLiterateRuns $ \literate -> do
     forensics <- newForensicsEnv (ucHome c)
     tok <- newToken
     let url = uiUrl port tok
@@ -159,7 +162,7 @@ runUi c = bracket (bindUi (ucPort c)) (close . snd) $ \(port, sock) -> do
     hFlush stdout
     when (ucOpen c) (openBrowser (T.unpack url))
     let settings = setHost "127.0.0.1" (setPort port defaultSettings)
-    runSettingsSocket settings sock (serve (Gate tok port) (writeupsApi (ucHome c) : tasksApi (ucHome c) : knowledgeApi (ucHome c) : forensicsApi forensics : claudeAuthApi claude : allApis live search creates))
+    runSettingsSocket settings sock (serve (Gate tok port) (literateApi literate : writeupsApi (ucHome c) : tasksApi (ucHome c) : knowledgeApi (ucHome c) : forensicsApi forensics : claudeAuthApi claude : allApis live search creates))
 
 -- | The Fisher repository whose @tools/bench/<b>/report.py@ computes the
 -- gates: the config key @fisher.repo@ when it names a directory, else the

@@ -19,6 +19,7 @@ library
       Fisher.UI.Api.Context
       Fisher.UI.Api.Forensics
       Fisher.UI.Api.Knowledge
+      Fisher.UI.Api.Literate
       Fisher.UI.Api.Live
       Fisher.UI.Api.Runlog
       Fisher.UI.Api.Runs
@@ -137,6 +138,7 @@ test-suite fisher-ui-test
       Fisher.UI.Fixture
       Fisher.UI.ForensicsSpec
       Fisher.UI.LedgerReadSpec
+      Fisher.UI.LiterateSpec
       Fisher.UI.LiveSpec
       Fisher.UI.PruneSpec
       Fisher.UI.RunlogSpec
