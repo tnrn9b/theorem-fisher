@@ -103,6 +103,7 @@ export default function Reader() {
 
   // Overflow menu & macros modal
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [overflowAlignLeft, setOverflowAlignLeft] = useState(false);
   const overflowRef = useRef<HTMLDivElement | null>(null);
   const [macrosOpen, setMacrosOpen] = useState(false);
   const [macrosDir, setMacrosDir] = useState("");
@@ -989,12 +990,21 @@ export default function Reader() {
               className={`${css.overflowBtn} ${overflowOpen ? css.overflowBtnOpen : ""}`}
               aria-label="More reader actions"
               aria-expanded={overflowOpen}
-              onClick={() => setOverflowOpen((v) => !v)}
+              onClick={() => {
+                setOverflowOpen((v) => {
+                  const next = !v;
+                  if (next && overflowRef.current) {
+                    const rect = overflowRef.current.getBoundingClientRect();
+                    setOverflowAlignLeft(rect.right < 270);
+                  }
+                  return next;
+                });
+              }}
             >
               ⋯
             </button>
             {overflowOpen && (
-              <div className={css.overflowMenu} role="menu">
+              <div className={`${css.overflowMenu} ${overflowAlignLeft ? css.overflowMenuLeft : ""}`} role="menu">
                 <button
                   type="button"
                   role="menuitem"
