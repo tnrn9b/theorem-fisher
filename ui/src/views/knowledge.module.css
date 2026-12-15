@@ -213,6 +213,7 @@
 .input,
 .textarea,
 .select {
+  box-sizing: border-box;
   padding: 6px 9px;
   border-radius: 6px;
   border: 1px solid var(--border, #334155);
@@ -223,8 +224,40 @@
 
 .textarea {
   width: 100%;
+  max-width: 100%;
   min-height: 60px;
   resize: vertical;
+}
+
+.writeupTable {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 0.84rem;
+}
+
+.writeupTable th,
+.writeupTable td {
+  border: 1px solid var(--border, #334155);
+  padding: 5px 8px;
+  text-align: left;
+}
+
+.writeupTable th {
+  background: rgba(148, 163, 184, 0.12);
+  font-weight: 600;
+}
+
+.frontmatterPill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  margin-bottom: 8px;
+  background: rgba(148, 163, 184, 0.1);
+  font-size: 0.75rem;
+  opacity: 0.85;
 }
 
 .err {

@@ -25,6 +25,53 @@ interface WriteupDoc {
 }
 
 const TOKEN_RE = /\[\[(claim|figure):(C-[A-Za-z0-9_-]+)(?::([^\]]+))?\]\]/g;
+const INLINE_RE = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+
+function splitFrontmatter(raw: string): { meta: Record<string, string>; body: string } {
+  const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+  if (!m) return { meta: {}, body: raw };
+  const meta: Record<string, string> = {};
+  for (const row of m[1].split(/\r?\n/)) {
+    const idx = row.indexOf(":");
+    if (idx > 0) {
+      const k = row.slice(0, idx).trim();
+      const v = row.slice(idx + 1).trim();
+      if (k) meta[k] = v;
+    }
+  }
+  return { meta, body: raw.slice(m[0].length) };
+}
+
+function renderInlineFormatting(text: string, keyPrefix: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  INLINE_RE.lastIndex = 0;
+  while ((m = INLINE_RE.exec(text)) !== null) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("**") && tok.endsWith("**")) {
+      out.push(<strong key={`${keyPrefix}-b-${m.index}`}>{tok.slice(2, -2)}</strong>);
+    } else if (tok.startsWith("`") && tok.endsWith("`")) {
+      out.push(
+        <code
+          key={`${keyPrefix}-c-${m.index}`}
+          style={{
+            padding: "1px 4px",
+            borderRadius: 4,
+            background: "rgba(148, 163, 184, 0.14)",
+            fontSize: "0.86em",
+          }}
+        >
+          {tok.slice(1, -1)}
+        </code>,
+      );
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
 
 export default function Writeups() {
   const [items, setItems] = useState<WriteupItem[]>([]);
@@ -99,14 +146,15 @@ export default function Writeups() {
   }
 
   const renderedPreview = useMemo(() => {
-    const lines = content.split("\n");
-    return lines.map((line, li) => {
+    const renderLineWithPills = (text: string, keyPrefix: string): ReactNode[] => {
       const parts: ReactNode[] = [];
       let lastIdx = 0;
       let m: RegExpExecArray | null;
       TOKEN_RE.lastIndex = 0;
-      while ((m = TOKEN_RE.exec(line)) !== null) {
-        if (m.index > lastIdx) parts.push(line.slice(lastIdx, m.index));
+      while ((m = TOKEN_RE.exec(text)) !== null) {
+        if (m.index > lastIdx) {
+          parts.push(...renderInlineFormatting(text.slice(lastIdx, m.index), `${keyPrefix}-t-${lastIdx}`));
+        }
         const kind = m[1];
         const cid = m[2];
         const label = m[3];
@@ -114,7 +162,7 @@ export default function Writeups() {
         const isUnresolved = !claim;
         parts.push(
           <button
-            key={`${li}-${m.index}`}
+            key={`${keyPrefix}-p-${m.index}`}
             type="button"
             className={css.pillBtn}
             style={{
@@ -134,17 +182,122 @@ export default function Writeups() {
         );
         lastIdx = m.index + m[0].length;
       }
-      if (lastIdx < line.length) parts.push(line.slice(lastIdx));
+      if (lastIdx < text.length) {
+        parts.push(...renderInlineFormatting(text.slice(lastIdx), `${keyPrefix}-e-${lastIdx}`));
+      }
+      return parts;
+    };
 
-      if (line.startsWith("# ")) return <h2 key={li} style={{ margin: "10px 0 6px" }}>{parts}</h2>;
-      if (line.startsWith("## ")) return <h3 key={li} style={{ margin: "10px 0 4px" }}>{parts}</h3>;
-      if (line.trim() === "") return <div key={li} style={{ height: 8 }} />;
-      return (
-        <p key={li} style={{ margin: "4px 0", lineHeight: 1.55 }}>
-          {parts}
-        </p>
+    const { meta, body } = splitFrontmatter(content);
+    const metaEntries = Object.entries(meta);
+    const nodes: ReactNode[] = [];
+
+    if (metaEntries.length > 0) {
+      nodes.push(
+        <div key="frontmatter" className={css.frontmatterPill}>
+          {metaEntries.map(([k, v]) => (
+            <span key={k}>
+              <strong>{k}:</strong> {v}
+            </span>
+          ))}
+        </div>,
       );
-    });
+    }
+
+    const lines = body.split(/\r?\n/);
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Markdown table block
+      if (
+        line.trim().startsWith("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])
+      ) {
+        const parseRow = (row: string) =>
+          row
+            .trim()
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => c.trim());
+        const headers = parseRow(line);
+        const bodyRows: string[][] = [];
+        const startIdx = i;
+        i += 2;
+        while (i < lines.length && lines[i].trim().startsWith("|")) {
+          bodyRows.push(parseRow(lines[i]));
+          i += 1;
+        }
+        nodes.push(
+          <table key={`tbl-${startIdx}`} className={css.writeupTable}>
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={hi}>{renderLineWithPills(h, `th-${startIdx}-${hi}`)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, ri) => (
+                <tr key={ri}>
+                  {row.map((cell, ci) => (
+                    <td key={ci}>{renderLineWithPills(cell, `td-${startIdx}-${ri}-${ci}`)}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>,
+        );
+        continue;
+      }
+
+      // Headings (strip leading # markers)
+      if (line.startsWith("### ")) {
+        nodes.push(
+          <h4 key={i} style={{ margin: "10px 0 4px" }}>
+            {renderLineWithPills(line.slice(4), `h4-${i}`)}
+          </h4>,
+        );
+      } else if (line.startsWith("## ")) {
+        nodes.push(
+          <h3 key={i} style={{ margin: "12px 0 4px" }}>
+            {renderLineWithPills(line.slice(3), `h3-${i}`)}
+          </h3>,
+        );
+      } else if (line.startsWith("# ")) {
+        nodes.push(
+          <h2 key={i} style={{ margin: "10px 0 6px" }}>
+            {renderLineWithPills(line.slice(2), `h2-${i}`)}
+          </h2>,
+        );
+      } else if (/^[-*]\s+/.test(line)) {
+        nodes.push(
+          <div key={i} style={{ margin: "3px 0 3px 14px", lineHeight: 1.55 }}>
+            • {renderLineWithPills(line.replace(/^[-*]\s+/, ""), `ul-${i}`)}
+          </div>,
+        );
+      } else if (/^\d+\.\s+/.test(line)) {
+        const numMatch = line.match(/^(\d+\.)\s+(.*)$/);
+        nodes.push(
+          <div key={i} style={{ margin: "4px 0 4px 12px", lineHeight: 1.55 }}>
+            <strong>{numMatch?.[1]}</strong> {renderLineWithPills(numMatch?.[2] ?? line, `ol-${i}`)}
+          </div>,
+        );
+      } else if (line.trim() === "") {
+        nodes.push(<div key={i} style={{ height: 6 }} />);
+      } else {
+        nodes.push(
+          <p key={i} style={{ margin: "4px 0", lineHeight: 1.55 }}>
+            {renderLineWithPills(line, `p-${i}`)}
+          </p>,
+        );
+      }
+      i += 1;
+    }
+
+    return nodes;
   }, [content, resolved]);
 
   return (
@@ -158,6 +311,9 @@ export default function Writeups() {
         </div>
         <div className={css.controls}>
           <input
+            id="writeup-slug"
+            name="writeup-slug"
+            aria-label="Writeup slug"
             className={css.input}
             value={slug}
             onChange={(e) => setSlug(e.target.value)}
@@ -193,8 +349,12 @@ export default function Writeups() {
 
       <div className={css.grid}>
         <div className={css.formBox}>
-          <strong>Markdown Source</strong>
+          <label htmlFor="writeup-markdown-source">
+            <strong>Markdown Source</strong>
+          </label>
           <textarea
+            id="writeup-markdown-source"
+            name="writeup-markdown-source"
             className={css.textarea}
             style={{ minHeight: 460, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}
             value={content}
