@@ -386,6 +386,7 @@ export interface Settings {
   provider: string;
   model: string;
   autoformalizeModel: string;
+  literateParanoidCommand?: string;
   roleModels?: RoleModels;
   researchDials?: ResearchDials;
   contextStrategy: string;
@@ -402,6 +403,7 @@ export interface SettingsWrite {
   provider?: string;
   model?: string;
   autoformalizeModel?: string;
+  literateParanoidCommand?: string;
   roleModels?: RoleModels;
   researchDials?: ResearchDials;
   contextStrategy?: string;
@@ -729,6 +731,111 @@ export interface UploadedDoc {
   suggestedCommand: string;
 }
 
+export type LiterateBlockStatus = "paranoid_clean" | "checked" | "agent_working" | "flagged" | "unproved";
+export type LiterateVerificationTier = "static" | "kernel" | "paranoid";
+export type LiterateProseSource = "in_source" | "sidecar_fresh" | "sidecar_stale" | "fallback";
+export type LiterateBlockRole = "headline" | "detail";
+
+export interface LiterateStagedChange {
+  change_id: string;
+  block_id: string;
+  task_id: string;
+  run_id: string | null;
+  state: string;
+  unified_diff: string;
+  verified_tier: LiterateVerificationTier | null;
+  verify_passed: boolean | null;
+  error: string | null;
+}
+
+export interface LiterateBlock {
+  id: string;
+  short_name: string;
+  namespace: string;
+  kind: string;
+  file: string;
+  start_line: number;
+  end_line: number;
+  role: LiterateBlockRole;
+  content_hash: string;
+  requirement_ids: string[];
+  english: string;
+  spec: string;
+  lean: string;
+  proof_summary: string | null;
+  prose_source: LiterateProseSource;
+  status: LiterateBlockStatus;
+  verification_tier: LiterateVerificationTier;
+  active_agent: string | null;
+  staged_change: LiterateStagedChange | null;
+  flags: string[];
+  trust_summary: string;
+}
+
+export interface LiterateDoc {
+  root: string;
+  active_file: string;
+  project_files: string[];
+  title: string;
+  abstract: string;
+  abstract_source: LiterateProseSource;
+  blocks: LiterateBlock[];
+  file_flags: ForensicsFileFlag[];
+  has_macro_support: boolean;
+  verification_tier: LiterateVerificationTier;
+  checker_command: string | null;
+  is_upload: boolean;
+}
+
+export interface LiterateDiagEntry {
+  file: string;
+  line: number;
+  col: number;
+  severity: string;
+  message: string;
+}
+
+export interface LiterateVerifyResult {
+  tier: LiterateVerificationTier;
+  checker_command: string | null;
+  passed: boolean;
+  diagnostics: LiterateDiagEntry[];
+  raw_output: string;
+  doc: LiterateDoc;
+}
+
+export interface LiterateAskResponse {
+  answer: string;
+  block_id: string;
+  trust_summary: string;
+}
+
+export interface LiterateChangeResponse {
+  change_id: string;
+  task_id: string;
+  status: string;
+}
+
+export interface LiterateApplyResponse {
+  applied: boolean;
+  doc: LiterateDoc;
+}
+
+export interface LiterateDiscardResponse {
+  discarded: boolean;
+}
+
+export interface LiterateSaveClaimResponse {
+  formal_proof_claim_id: string;
+  finding_claim_id: string;
+}
+
+export interface LiterateInitMacrosResponse {
+  created_path: string;
+  snippet: string;
+  guide_markdown: string;
+}
+
 async function postBinaryJson<T>(url: string, file: File): Promise<T> {
   const r = await fetch(url, {
     method: "POST",
@@ -888,6 +995,33 @@ export const api = {
     if (opts.limit !== undefined) q.set("limit", String(opts.limit));
     return getJson<{ format: string; content: string }>(`/api/forensics/export?${q.toString()}`);
   },
+  literateLoad: (
+    req:
+      | { path: string; file?: string }
+      | { name: string; content: string }
+      | { name?: string; files: { path: string; content: string }[]; file?: string },
+  ) => postJson<LiterateDoc>("/api/literate/load", req),
+  literateDoc: (path: string, file?: string) => {
+    const q = new URLSearchParams({ path });
+    if (file) q.set("file", file);
+    return getJson<LiterateDoc>(`/api/literate/doc?${q.toString()}`);
+  },
+  literateSynthesize: (req: { path: string; file?: string; stale_only?: boolean; block_ids?: string[] }) =>
+    postJson<LiterateDoc>("/api/literate/synthesize", req),
+  literateVerify: (req: { path: string; file?: string; tier: LiterateVerificationTier }) =>
+    postJson<LiterateVerifyResult>("/api/literate/verify", req),
+  literateAsk: (req: { path: string; file?: string; block_id: string; prompt: string }) =>
+    postJson<LiterateAskResponse>("/api/literate/interact", { ...req, action: "ask" }),
+  literateChange: (req: { path: string; file?: string; block_id: string; prompt: string }) =>
+    postJson<LiterateChangeResponse>("/api/literate/interact", { ...req, action: "change" }),
+  literateApply: (changeId: string) =>
+    postJson<LiterateApplyResponse>("/api/literate/apply", { change_id: changeId }),
+  literateDiscard: (changeId: string) =>
+    postJson<LiterateDiscardResponse>("/api/literate/discard", { change_id: changeId }),
+  literateSaveClaim: (req: { path: string; file?: string; block_id: string; question?: string; answer: string }) =>
+    postJson<LiterateSaveClaimResponse>("/api/literate/save-claim", req),
+  literateInitMacros: (dir: string) =>
+    postJson<LiterateInitMacrosResponse>("/api/literate/init-macros", { dir }),
 };
 
 /** The statuses of a run that has ended. */

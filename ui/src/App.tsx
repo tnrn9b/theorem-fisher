@@ -8,6 +8,7 @@ import Knowledge from "./views/Knowledge";
 import Learn from "./views/Learn";
 import LiveSession from "./views/LiveSession";
 import NewProject from "./views/NewProject";
+import Reader from "./views/Reader";
 import Runlog from "./views/Runlog";
 import Runs from "./views/Runs";
 import Session from "./views/Session";
@@ -36,6 +37,7 @@ function Bar() {
       </Link>
       <nav>
         <NavLink to="/sessions">Sessions</NavLink>
+        <NavLink to="/read">Read</NavLink>
         <NavLink to="/search">Search</NavLink>
         <NavLink to="/forensics">Forensics</NavLink>
         <NavLink to="/knowledge">Knowledge</NavLink>
@@ -79,6 +81,7 @@ export default function App() {
         <Route path="/context/:id" element={<Context />} />
         <Route path="/search" element={<GoalBoard />} />
         <Route path="/search/:run" element={<GoalBoard />} />
+        <Route path="/read" element={<Reader />} />
         <Route path="/forensics" element={<Forensics />} />
         <Route path="/knowledge" element={<Knowledge />} />
         <Route path="/ideas" element={<Ideas />} />

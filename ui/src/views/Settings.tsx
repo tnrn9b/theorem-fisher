@@ -40,6 +40,7 @@ function Form({ initial }: { initial: SettingsData }) {
   const [provider, setProvider] = useState(initial.provider);
   const [model, setModel] = useState(initial.model);
   const [autoModel, setAutoModel] = useState(initial.autoformalizeModel);
+  const [literateParanoidCmd, setLiterateParanoidCmd] = useState(initial.literateParanoidCommand ?? "");
   const [roleModels, setRoleModels] = useState<RoleModels>(initial.roleModels ?? {});
   const [dials, setDials] = useState<ResearchDials>(
     initial.researchDials ?? { curiosity: "medium", parallelism: "medium", independence: "medium" },
@@ -58,6 +59,9 @@ function Form({ initial }: { initial: SettingsData }) {
     if (provider !== base.provider) w.provider = provider;
     if (model !== base.model) w.model = model;
     if (autoModel !== base.autoformalizeModel) w.autoformalizeModel = autoModel;
+    if (literateParanoidCmd.trim() !== (base.literateParanoidCommand ?? "").trim()) {
+      w.literateParanoidCommand = literateParanoidCmd.trim();
+    }
     if (strategy !== base.contextStrategy) w.contextStrategy = strategy;
     const baseRoles = base.roleModels ?? {};
     const rolePatch: RoleModels = {};
@@ -94,6 +98,7 @@ function Form({ initial }: { initial: SettingsData }) {
         setProvider(s.provider);
         setModel(s.model);
         setAutoModel(s.autoformalizeModel);
+        setLiterateParanoidCmd(s.literateParanoidCommand ?? "");
         setRoleModels(s.roleModels ?? {});
         setDials(s.researchDials ?? { curiosity: "medium", parallelism: "medium", independence: "medium" });
         setStrategy(s.contextStrategy);
@@ -152,6 +157,19 @@ function Form({ initial }: { initial: SettingsData }) {
             onChange={(e) => setAutoModel(e.target.value)}
             placeholder="each backend's own default"
             spellCheck={false}
+          />
+        </label>
+        <label htmlFor="literate-paranoid-command">
+          Paranoid checker command
+          <input
+            id="literate-paranoid-command"
+            name="literateParanoidCommand"
+            aria-label="Paranoid checker command"
+            value={literateParanoidCmd}
+            onChange={(e) => setLiterateParanoidCmd(e.target.value)}
+            placeholder="comparator --paranoid {file}"
+            spellCheck={false}
+            style={{ boxSizing: "border-box" }}
           />
         </label>
       </fieldset>
