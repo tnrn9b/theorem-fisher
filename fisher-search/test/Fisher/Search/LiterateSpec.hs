@@ -261,6 +261,99 @@ spec = do
           lbProseSource targetMut `shouldBe` ProseSidecarStale
           lbEnglish targetMut `shouldBe` "One plus one equals two."
 
+      it "does not leak a project-root sidecar abstract from file A into file B as stale" $ do
+        withSystemTempDirectory "fisher-literate-multi-sidecar" $ \tmp -> do
+          let homeDir = tmp </> "home"
+              projDir = tmp </> "proj"
+          createDirectoryIfMissing True homeDir
+          createDirectoryIfMissing True projDir
+          TIO.writeFile (projDir </> "lakefile.toml") "name = \"multi\"\n"
+          TIO.writeFile (projDir </> "A.lean") "theorem thm_a : True := trivial\n"
+          TIO.writeFile (projDir </> "B.lean") "theorem thm_b : True := trivial\n"
+
+          docA <- buildLiterateDoc homeDir projDir (Just "A.lean") >>= mustRight
+          let scRoot =
+                SidecarFile
+                  { sfVersion = 1
+                  , sfDocAbstract =
+                      Just
+                        SidecarAbstract
+                          { saFilesSha256 = docContentHash docA
+                          , saText = "Synthesized abstract for A only."
+                          , saGeneratedAt = "2026-12-15T12:00:00Z"
+                          , saModel = "test-model"
+                          }
+                  , sfBlocks = M.empty
+                  }
+          saveSidecar (sidecarPathFor homeDir (ldRoot docA) False) scRoot
+
+          docAFresh <- buildLiterateDoc homeDir projDir (Just "A.lean") >>= mustRight
+          ldAbstract docAFresh `shouldBe` "Synthesized abstract for A only."
+          ldAbstractSource docAFresh `shouldBe` ProseSidecarFresh
+
+          docB <- buildLiterateDoc homeDir projDir (Just "B.lean") >>= mustRight
+          ldAbstractSource docB `shouldBe` ProseFallback
+          ldAbstract docB `shouldSatisfy` (not . T.isInfixOf "Synthesized abstract for A only.")
+
+      it "prefers file-specific upload sidecars over root upload sidecars without leaking abstracts" $ do
+        withSystemTempDirectory "fisher-literate-upload-sidecar" $ \homeDir -> do
+          let files =
+                [ ("A.lean", "theorem thm_a : True := trivial\n")
+                , ("B.lean", "theorem thm_b : True := trivial\n")
+                ]
+          docA0 <- buildLiterateDocFromFiles homeDir "upload:2" files (Just "A.lean") >>= mustRight
+          blkA <- mustBlock "thm_a" docA0
+          let rootSc =
+                SidecarFile
+                  { sfVersion = 1
+                  , sfDocAbstract =
+                      Just
+                        SidecarAbstract
+                          { saFilesSha256 = docContentHash docA0
+                          , saText = "Root abstract for A."
+                          , saGeneratedAt = "2026-12-15T12:00:00Z"
+                          , saModel = "test-model"
+                          }
+                  , sfBlocks =
+                      M.singleton
+                        (lbId blkA)
+                        SidecarEntry
+                          { seSourceSha256 = lbContentHash blkA
+                          , seEnglish = "From root upload sidecar."
+                          , seSpec = "True"
+                          , seProofSummary = Nothing
+                          , seGeneratedAt = "2026-12-15T12:00:00Z"
+                          , seModel = "test-model"
+                          }
+                  }
+              fileSc =
+                SidecarFile
+                  { sfVersion = 1
+                  , sfDocAbstract = Nothing
+                  , sfBlocks =
+                      M.singleton
+                        (lbId blkA)
+                        SidecarEntry
+                          { seSourceSha256 = lbContentHash blkA
+                          , seEnglish = "From file-specific upload sidecar."
+                          , seSpec = "True"
+                          , seProofSummary = Nothing
+                          , seGeneratedAt = "2026-12-15T12:00:00Z"
+                          , seModel = "test-model"
+                          }
+                  }
+          saveSidecar (sidecarPathFor homeDir "upload:2" False) rootSc
+          saveSidecar (sidecarPathFor homeDir ("upload:2" </> "A.lean") False) fileSc
+
+          docA1 <- buildLiterateDocFromFiles homeDir "upload:2" files (Just "A.lean") >>= mustRight
+          blkA1 <- mustBlock "thm_a" docA1
+          lbEnglish blkA1 `shouldBe` "From file-specific upload sidecar."
+          lbProseSource blkA1 `shouldBe` ProseSidecarFresh
+
+          docB1 <- buildLiterateDocFromFiles homeDir "upload:2" files (Just "B.lean") >>= mustRight
+          ldAbstractSource docB1 `shouldBe` ProseFallback
+          ldAbstract docB1 `shouldSatisfy` (not . T.isInfixOf "Root abstract for A.")
+
     describe "projectLiterateText" $ do
       it "projects abstract at (0,0), headline outline at (1,0), and full Lean at (2,2)" $ do
         withSystemTempDirectory "fisher-literate-proj-text" $ \tmp -> do
@@ -313,6 +406,7 @@ spec = do
           src <- TIO.readFile created
           src `shouldSatisfy` T.isInfixOf "macro_rules"
           src `shouldSatisfy` T.isInfixOf "literate_spec"
+          src `shouldSatisfy` T.isInfixOf "$[$_clauses:literateClause]*"
 
           _ <- scaffoldLiterateMacros leanDir >>= mustLeft
 

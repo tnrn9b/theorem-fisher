@@ -702,24 +702,24 @@ buildFromGraph fisherHome isUpload maybeUploadRoot graph maybeActive = do
     Left err -> pure (Left err)
     Right activeRel -> do
       let baseDoc = assembleDoc isUpload maybeUploadRoot graph projectFiles activeRel
+          docHash = docContentHash baseDoc
           activeAbs =
             if fgIsSingleFile graph
               then fgRoot graph
               else fgRoot graph </> activeRel
-          sidecarCandidates =
+          rawCandidates =
             if isUpload
               then
-                nubOrd
-                  [ sidecarPathFor fisherHome (fgRoot graph) False
-                  , sidecarPathFor fisherHome (fgRoot graph </> activeRel) False
-                  ]
+                [ (True, sidecarPathFor fisherHome (fgRoot graph </> activeRel) False)
+                , (fgIsSingleFile graph, sidecarPathFor fisherHome (fgRoot graph) False)
+                ]
               else
-                nubOrd
-                  [ sidecarPathFor fisherHome activeAbs False
-                  , sidecarPathFor fisherHome (fgRoot graph) False
-                  , sidecarPathFor fisherHome (fgRoot graph) True
-                  ]
-      loadedSidecars <- mapMaybeM loadSidecar sidecarCandidates
+                [ (True, sidecarPathFor fisherHome activeAbs False)
+                , (fgIsSingleFile graph, sidecarPathFor fisherHome (fgRoot graph) False)
+                , (False, sidecarPathFor fisherHome (fgRoot graph) True)
+                ]
+          sidecarCandidates = dedupByPath rawCandidates
+      loadedSidecars <- mapMaybeM (loadCandidate docHash) sidecarCandidates
       let mergedSidecar = foldr mergeSidecars emptySidecarFile loadedSidecars
           docWithSidecar =
             if null loadedSidecars
@@ -727,7 +727,18 @@ buildFromGraph fisherHome isUpload maybeUploadRoot graph maybeActive = do
               else applySidecar mergedSidecar baseDoc
       pure (Right docWithSidecar)
   where
+    dedupByPath [] = []
+    dedupByPath ((isSpec, p) : xs) = (isSpec, p) : dedupByPath (filter ((/= p) . snd) xs)
     mapMaybeM f xs = mapMaybe id <$> mapM f xs
+    loadCandidate docHash (isFileSpecific, path) = do
+      mSf <- loadSidecar path
+      pure (fmap (scopeAbstract docHash isFileSpecific) mSf)
+    scopeAbstract docHash isFileSpecific sf
+      | isFileSpecific = sf
+      | otherwise =
+          case sfDocAbstract sf of
+            Just sa | saFilesSha256 sa == docHash -> sf
+            _ -> sf {sfDocAbstract = Nothing}
     -- Earlier candidates in sidecarCandidates take precedence over later ones.
     mergeSidecars hi lo =
       SidecarFile
@@ -1369,7 +1380,7 @@ fisherLiterateMacroSource =
     , "syntax \"literate_spec\" str command : command"
     , ""
     , "macro_rules"
-    , "  | `(literate_spec $_clauses:literateClause* $decl:command) => `($decl)"
+    , "  | `(literate_spec $[$_clauses:literateClause]* $decl:command) => `($decl)"
     , "  | `(literate_spec $_eng:str $decl:command) => `($decl)"
     ]
 
