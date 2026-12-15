@@ -319,3 +319,27 @@ spec = describe "/api/settings" $ do
     -- Rejects unknown role names (400)
     (codeBad, _, _) <- postS home (A.object ["roleModels" A..= A.object ["unknown_role" A..= ("x/y" :: Text)]])
     codeBad `shouldBe` 400
+
+  it "reads, saves, clears, and validates literateParanoidCommand under fisher.literate.paranoidCommand" $ withHome True $ \home -> do
+    (_, v0, _) <- getS home
+    key "literateParanoidCommand" v0 `shouldBe` A.String ""
+
+    (code, v1, _) <- postS home (A.object ["literateParanoidCommand" A..= ("comparator --paranoid {file}" :: Text)])
+    code `shouldBe` 200
+    key "literateParanoidCommand" v1 `shouldBe` A.String "comparator --paranoid {file}"
+    configAt home ["fisher", "literate", "paranoidCommand"] `shouldReturn` Just (A.String "comparator --paranoid {file}")
+
+    (_, v2, _) <- getS home
+    key "literateParanoidCommand" v2 `shouldBe` A.String "comparator --paranoid {file}"
+
+    -- Clearing persists empty string
+    (code2, v3, _) <- postS home (A.object ["literateParanoidCommand" A..= ("" :: Text)])
+    code2 `shouldBe` 200
+    key "literateParanoidCommand" v3 `shouldBe` A.String ""
+    configAt home ["fisher", "literate", "paranoidCommand"] `shouldReturn` Just (A.String "")
+
+    -- Rejects non-text and YAML-numeric values (400)
+    (codeBad1, _, _) <- postS home (A.object ["literateParanoidCommand" A..= (42 :: Int)])
+    codeBad1 `shouldBe` 400
+    (codeBad2, _, _) <- postS home (A.object ["literateParanoidCommand" A..= ("true" :: Text)])
+    codeBad2 `shouldBe` 400

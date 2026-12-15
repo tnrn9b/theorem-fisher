@@ -54,7 +54,7 @@ import Fisher.Config.Set (Coerced (..), SetTarget (..), coerceValue, setConfigVa
 import Fisher.Env (loadEnvAt, saveEnvFileAt, validEnvName)
 import Fisher.Paths (configPathIn)
 import Fisher.Search.Auto (AutoConfig (..), defaultAutoConfig)
-import Fisher.Task.Dials (BehaviorDials (..), DialLevel (..), defaultDials, parseDial, renderDial)
+import Fisher.Task.Dials (BehaviorDials (..), defaultDials, parseDial, renderDial)
 import Fisher.UI.Api.Live (bad, jsonBodyWith)
 import Fisher.UI.Response (Api, jsonResponse)
 
@@ -107,6 +107,7 @@ data Current = Current
   { cProvider :: Text
   , cModel :: Text
   , cAuto :: Text
+  , cLiterateParanoid :: Text
   , cStrategy :: Text
   , cRoleModels :: Map.Map Text Text
   , cDials :: BehaviorDials
@@ -131,6 +132,9 @@ current home = do
       auto = case getPath ["fisher", "autoformalize", "model"] cfg of
         Just (A.String t) -> T.strip t
         _ -> ""
+      literateParanoid = case getPath ["fisher", "literate", "paranoidCommand"] cfg of
+        Just (A.String t) -> T.strip t
+        _ -> ""
       roleModels =
         Map.fromList
           [ (rk, fromMaybe "" (text ["fisher", "search", "roles", rk]))
@@ -146,7 +150,7 @@ current home = do
           , bdParallelism = dialOf "parallelism" (bdParallelism defaultDials)
           , bdIndependence = dialOf "independence" (bdIndependence defaultDials)
           }
-  pure (Current provider model auto strategy roleModels dials warnings)
+  pure (Current provider model auto literateParanoid strategy roleModels dials warnings)
 
 -- | The GET body.
 settingsView :: FilePath -> IO A.Value
@@ -166,6 +170,7 @@ settingsView home = do
       [ "provider" A..= cProvider c
       , "model" A..= cModel c
       , "autoformalizeModel" A..= cAuto c
+      , "literateParanoidCommand" A..= cLiterateParanoid c
       , "roleModels" A..= A.object [K.fromText rk A..= Map.findWithDefault "" rk (cRoleModels c) | rk <- roleModelKeys]
       , "researchDials" A..= cDials c
       , "contextStrategy" A..= cStrategy c
@@ -224,7 +229,9 @@ post home r =
             if T.strip s `elem` strategies then Right (T.strip s) else Left "contextStrategy is one of compress, clm, rlm"
           fields =
             [ ("model", checked "model" False), ("provider", checked "provider" False)
-            , ("autoformalizeModel", checked "autoformalizeModel" True), ("contextStrategy", strategy) ]
+            , ("autoformalizeModel", checked "autoformalizeModel" True)
+            , ("literateParanoidCommand", checked "literateParanoidCommand" True)
+            , ("contextStrategy", strategy) ]
           keysIn = case KM.lookup "keys" o of
             Nothing -> Right []
             Just A.Null -> Right []
@@ -277,6 +284,7 @@ post home r =
                 [ ("model.default", model) | changed "model" (cModel c) || changed "provider" (cProvider c) ]
                   <> [ ("model.provider", p) | changed "provider" (cProvider c), Just p <- [new "provider"] ]
                   <> [ ("fisher.autoformalize.model", a) | changed "autoformalizeModel" (cAuto c), Just a <- [new "autoformalizeModel"] ]
+                  <> [ ("fisher.literate.paranoidCommand", lp) | changed "literateParanoidCommand" (cLiterateParanoid c), Just lp <- [new "literateParanoidCommand"] ]
                   <> [ ("fisher.context", s) | changed "contextStrategy" (cStrategy c), Just s <- [new "contextStrategy"] ]
                   <> [ ("fisher.search.roles." <> rk, mv)
                      | (rk, mv) <- roleUpdates

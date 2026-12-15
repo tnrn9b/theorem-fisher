@@ -38,6 +38,7 @@ library
       Fisher.Cli.Launch
       Fisher.Cli.Learn
       Fisher.Cli.Lessons
+      Fisher.Cli.Literate
       Fisher.Cli.LlmCheck
       Fisher.Cli.Login
       Fisher.Cli.Logout
@@ -191,6 +192,7 @@ test-suite fisher-cli-test
       Fisher.Cli.LaunchSpec
       Fisher.Cli.LearnSpec
       Fisher.Cli.LessonsSpec
+      Fisher.Cli.LiterateSpec
       Fisher.Cli.OpenCodeSpec
       Fisher.Cli.ProverChatSpec
       Fisher.Cli.RoleModelsConfigSpec

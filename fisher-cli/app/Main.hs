@@ -21,6 +21,7 @@ import Fisher.Cli.Check (checkMain)
 import Fisher.Cli.Create (askOn)
 import Fisher.Cli.Forensics (ForensicsCliOpts, forensicsMain, forensicsOptsParser)
 import Fisher.Cli.Knowledge (ClaimsOpts, claimsMain, claimsOptsParser)
+import Fisher.Cli.Literate (LiterateOpts, literateMain, literateOptsParser)
 import Fisher.Cli.ResearchMcp (ResearchMcpOpts, researchMcpMain, researchMcpOptsParser)
 import Fisher.Cli.Tasks (TasksOpts, tasksMain, tasksOptsParser)
 import Fisher.Cli.Scratch (scratchMain)
@@ -91,6 +92,7 @@ data Command
   | Lessons LessonsCmd
   | Sleep SleepCliOpts
   | Forensics ForensicsCliOpts
+  | Literate LiterateOpts
   | Claims ClaimsOpts
   | Tasks TasksOpts
   | ResearchMcp ResearchMcpOpts
@@ -134,6 +136,8 @@ subcommands = hsubparser $
     (info (Sleep <$> sleepOptsParser) (progDesc "Consolidate lessons, policies, and drift scorecards (or schedule overnight sleep)"))
   <> command "forensics"
     (info (Forensics <$> forensicsOptsParser) (progDesc "Inspect proof dependencies, integrity flags, trust cones, and export graphs (DOT/Mermaid/JSON)"))
+  <> command "literate"
+    (info (Literate <$> literateOptsParser) (progDesc "Inspect, synthesize, and verify literate Lean 4 proofs (inspect, synthesize, verify, init-macros, guide)"))
   <> command "claims"
     (info (Claims <$> claimsOptsParser) (progDesc "Manage the provenance-locked Knowledge Graph (list, search, show, capture-file, capture-figure, add-finding, update-finding, delete-finding)"))
   <> command "tasks"
@@ -267,6 +271,7 @@ run = \case
   Lessons c -> lessonsCli c
   Sleep opts -> sleepMain opts
   Forensics opts -> forensicsMain opts
+  Literate opts -> literateMain opts
   Claims opts -> claimsMain opts
   Tasks opts -> tasksMain opts
   ResearchMcp opts -> researchMcpMain opts
