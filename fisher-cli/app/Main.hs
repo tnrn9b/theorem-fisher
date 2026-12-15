@@ -22,6 +22,7 @@ import Fisher.Cli.Create (askOn)
 import Fisher.Cli.Forensics (ForensicsCliOpts, forensicsMain, forensicsOptsParser)
 import Fisher.Cli.Knowledge (ClaimsOpts, claimsMain, claimsOptsParser)
 import Fisher.Cli.ResearchMcp (ResearchMcpOpts, researchMcpMain, researchMcpOptsParser)
+import Fisher.Cli.Tasks (TasksOpts, tasksMain, tasksOptsParser)
 import Fisher.Cli.Scratch (scratchMain)
 import Fisher.Cli.Search (searchMain)
 import Fisher.Cli.Sleep (SleepCliOpts, sleepMain, sleepOptsParser)
@@ -91,6 +92,7 @@ data Command
   | Sleep SleepCliOpts
   | Forensics ForensicsCliOpts
   | Claims ClaimsOpts
+  | Tasks TasksOpts
   | ResearchMcp ResearchMcpOpts
   | AntigravityCmd' AntigravityCmd
   | ClaudeCmd' ClaudeCmd
@@ -134,8 +136,10 @@ subcommands = hsubparser $
     (info (Forensics <$> forensicsOptsParser) (progDesc "Inspect proof dependencies, integrity flags, trust cones, and export graphs (DOT/Mermaid/JSON)"))
   <> command "claims"
     (info (Claims <$> claimsOptsParser) (progDesc "Manage the provenance-locked Knowledge Graph (list, search, show, capture-file, capture-figure, add-finding, update-finding, delete-finding)"))
+  <> command "tasks"
+    (info (Tasks <$> tasksOptsParser) (progDesc "Manage the research Idea Graph and Work DAG (list, show, add-idea, add-work, start, complete, fail, cancel, agents, groups)"))
   <> command "research-mcp"
-    (info (ResearchMcp <$> researchMcpOptsParser) (progDesc "Serve the Knowledge Graph and formal-proof claim tools over MCP on stdio"))
+    (info (ResearchMcp <$> researchMcpOptsParser) (progDesc "Serve the Knowledge Graph and Idea/Work DAG tools over MCP on stdio"))
   <> command "antigravity"
     (info (AntigravityCmd' <$> antigravityParser) (progDesc "Manage Google Antigravity integration (status, install, uninstall)"))
   <> command "claude"
@@ -264,6 +268,7 @@ run = \case
   Sleep opts -> sleepMain opts
   Forensics opts -> forensicsMain opts
   Claims opts -> claimsMain opts
+  Tasks opts -> tasksMain opts
   ResearchMcp opts -> researchMcpMain opts
   AntigravityCmd' c -> antigravityMain c
   ClaudeCmd' c -> claudeMain c

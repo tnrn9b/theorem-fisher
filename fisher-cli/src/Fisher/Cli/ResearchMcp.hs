@@ -1,6 +1,7 @@
 -- | @fisher research-mcp@: stdio JSON-RPC 2.0 MCP server exposing Theorem
--- Fisher's provenance-locked Knowledge Graph and forensic formal-proof claim
--- minting to Claude Code, Antigravity, OpenCode, Codex, and native Fisher.
+-- Fisher's provenance-locked Knowledge Graph, forensic formal-proof claim
+-- minting, and Idea Graph / Work DAG orchestration tools to Claude Code,
+-- Antigravity, OpenCode, Codex, and native Fisher.
 module Fisher.Cli.ResearchMcp
   ( ResearchMcpOpts (..)
   , researchMcpOptsParser
@@ -18,6 +19,7 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, mapMaybe)
+import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -28,6 +30,7 @@ import System.IO (BufferMode (..), Handle, hIsEOF, hSetBinaryMode, hSetBuffering
 
 import Fisher.Knowledge
 import Fisher.Paths (ensureFisherHome)
+import Fisher.Role (Role (..), parseRoleName, roleName)
 import Fisher.Search.Forensics
   ( ForensicsGraph (..)
   , ForensicsNode (..)
@@ -36,9 +39,13 @@ import Fisher.Search.Forensics
   , computeTrustCone
   , resolveNodeId
   )
+import Fisher.Task.Dag (BatchSpec (..), TargetAssign (..), causalLineage)
+import Fisher.Task.Store
+import Fisher.Task.Types
 
 data ResearchMcpOpts = ResearchMcpOpts
   { rmoDbPath :: !(Maybe FilePath)
+  , rmoTasksDbPath :: !(Maybe FilePath)
   , rmoWorkspace :: !(Maybe FilePath)
   }
   deriving (Eq, Show)
@@ -47,6 +54,7 @@ researchMcpOptsParser :: Parser ResearchMcpOpts
 researchMcpOptsParser =
   ResearchMcpOpts
     <$> optional (strOption (long "db" <> metavar "PATH" <> help "Knowledge Graph SQLite DB path (default: <FISHER_HOME>/knowledge.sqlite)"))
+    <*> optional (strOption (long "tasks-db" <> metavar "PATH" <> help "Tasks SQLite DB path (default: <FISHER_HOME>/tasks.sqlite)"))
     <*> optional (strOption (long "workspace" <> metavar "DIR" <> help "Workspace root for file verification (default: current directory)"))
 
 negotiateVersion :: Maybe Text -> Text
@@ -183,6 +191,162 @@ researchMcpTools =
                 ]
           ]
       )
+  , toolDef
+      "get_tasks"
+      "Inspect the workspace Idea Graph and Work DAG. Returns tasks, ready IDs, required evidence slots, notes, and optional causal lineage."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "task_id" .= object ["type" .= ("string" :: Text)]
+                , "kind" .= object ["type" .= ("string" :: Text), "enum" .= (["idea", "work"] :: [Text])]
+                , "assigned_to" .= object ["type" .= ("string" :: Text)]
+                , "ready_only" .= object ["type" .= ("boolean" :: Text)]
+                , "include_lineage" .= object ["type" .= ("boolean" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "add_tasks"
+      "Atomically add one or more Idea (`kind='idea'`, auto-spawns dedicated agent, may depend only on ideas) or Work (`kind='work'`, requires `assigned_to='self'` or existing agent ID) tasks to the workspace DAG."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["tasks"] :: [Text])
+          , "properties"
+              .= object
+                [ "tasks"
+                    .= object
+                      [ "type" .= ("array" :: Text)
+                      , "minItems" .= (1 :: Int)
+                      , "items"
+                          .= object
+                            [ "type" .= ("object" :: Text)
+                            , "required" .= (["kind", "title", "objective"] :: [Text])
+                            , "properties"
+                                .= object
+                                  [ "temp_key" .= object ["type" .= ("string" :: Text)]
+                                  , "kind" .= object ["type" .= ("string" :: Text), "enum" .= (["idea", "work"] :: [Text])]
+                                  , "title" .= object ["type" .= ("string" :: Text)]
+                                  , "objective" .= object ["type" .= ("string" :: Text)]
+                                  , "domain" .= object ["type" .= ("string" :: Text)]
+                                  , "assigned_to" .= object ["type" .= ("string" :: Text)]
+                                  , "blocked_by" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                                  , "blocked_by_batch" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                                  , "parent_idea" .= object ["type" .= ("string" :: Text)]
+                                  , "group_id" .= object ["type" .= ("string" :: Text)]
+                                  , "required_evidence"
+                                      .= object
+                                        [ "type" .= ("array" :: Text)
+                                        , "items"
+                                            .= object
+                                              [ "type" .= ("object" :: Text)
+                                              , "required" .= (["name", "type"] :: [Text])
+                                              , "properties"
+                                                  .= object
+                                                    [ "name" .= object ["type" .= ("string" :: Text)]
+                                                    , "type" .= object ["type" .= ("string" :: Text)]
+                                                    , "description" .= object ["type" .= ("string" :: Text)]
+                                                    ]
+                                              ]
+                                        ]
+                                  ]
+                            ]
+                      ]
+                ]
+          ]
+      )
+  , toolDef
+      "update_task"
+      "Transition a task's status (`in_progress`, `completed`, `failed`, `cancelled`), attach shared `notes`, fill required evidence with a Knowledge Graph `claim_id`, or explicitly skip evidence variables with reasons."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["task_id"] :: [Text])
+          , "properties"
+              .= object
+                [ "task_id" .= object ["type" .= ("string" :: Text)]
+                , "new_status" .= object ["type" .= ("string" :: Text), "enum" .= (["in_progress", "completed", "failed", "cancelled"] :: [Text])]
+                , "result_summary" .= object ["type" .= ("string" :: Text)]
+                , "reason" .= object ["type" .= ("string" :: Text)]
+                , "notes" .= object ["type" .= ("string" :: Text)]
+                , "fill_evidence"
+                    .= object
+                      [ "type" .= ("array" :: Text)
+                      , "items"
+                          .= object
+                            [ "type" .= ("object" :: Text)
+                            , "required" .= (["name", "claim_id"] :: [Text])
+                            , "properties"
+                                .= object
+                                  [ "name" .= object ["type" .= ("string" :: Text)]
+                                  , "claim_id" .= object ["type" .= ("string" :: Text)]
+                                  ]
+                            ]
+                      ]
+                , "skip_variables"
+                    .= object
+                      [ "type" .= ("array" :: Text)
+                      , "items"
+                          .= object
+                            [ "type" .= ("object" :: Text)
+                            , "required" .= (["name", "reason"] :: [Text])
+                            , "properties"
+                                .= object
+                                  [ "name" .= object ["type" .= ("string" :: Text)]
+                                  , "reason" .= object ["type" .= ("string" :: Text)]
+                                  ]
+                            ]
+                      ]
+                ]
+          ]
+      )
+  , toolDef
+      "edit_planned_tasks"
+      "Revise a planned/pending task's title, objective, dependencies (`add_blocked_by`/`remove_blocked_by`), or required evidence slots."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["task_id"] :: [Text])
+          , "properties"
+              .= object
+                [ "task_id" .= object ["type" .= ("string" :: Text)]
+                , "new_title" .= object ["type" .= ("string" :: Text)]
+                , "new_objective" .= object ["type" .= ("string" :: Text)]
+                , "add_blocked_by" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                , "remove_blocked_by" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                , "remove_required_evidence" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                ]
+          ]
+      )
+  , toolDef
+      "create_agent"
+      "Create a reusable specialist Work agent (`helper`, `retriever`, or `summarizer`) scoped to a research domain."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["role", "domain"] :: [Text])
+          , "properties"
+              .= object
+                [ "role" .= object ["type" .= ("string" :: Text), "enum" .= (["helper", "retriever", "summarizer"] :: [Text])]
+                , "domain" .= object ["type" .= ("string" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "get_agents"
+      "List all workspace agents (coordinator, idea workers, and specialist work agents) with their roles, states, assigned tasks, and history."
+      (object ["type" .= ("object" :: Text), "properties" .= object []])
+  , toolDef
+      "update_task_group"
+      "Create a visual task group folder clustering related tasks (such as a proof-strategy sweep or ablation group) without changing dependency edges."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["label", "member_ids"] :: [Text])
+          , "properties"
+              .= object
+                [ "label" .= object ["type" .= ("string" :: Text)]
+                , "member_ids" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                , "summary_task_id" .= object ["type" .= ("string" :: Text)]
+                ]
+          ]
+      )
   ]
   where
     toolDef name desc schema =
@@ -192,10 +356,10 @@ researchMcpTools =
         , "inputSchema" .= schema
         ]
 
--- | Handle a single decoded JSON-RPC 2.0 request against @KnowledgeStore@.
--- Returns @Nothing@ for notifications that expect no reply.
-handleResearchMcpMessage :: KnowledgeStore -> Value -> IO (Maybe Value)
-handleResearchMcpMessage ks (Object msg) =
+-- | Handle a single decoded JSON-RPC 2.0 request against @KnowledgeStore@ and
+-- @TaskStore@. Returns @Nothing@ for notifications that expect no reply.
+handleResearchMcpMessage :: KnowledgeStore -> TaskStore -> Value -> IO (Maybe Value)
+handleResearchMcpMessage ks ts (Object msg) =
   case (KM.lookup "id" msg, KM.lookup "method" msg) of
     (Just rid, Just (String method)) -> do
       let params = case KM.lookup "params" msg of
@@ -213,7 +377,7 @@ handleResearchMcpMessage ks (Object msg) =
                       [ "protocolVersion" .= negotiateVersion offered
                       , "capabilities" .= object ["tools" .= object []]
                       , "serverInfo" .= object ["name" .= ("fisher-research" :: Text), "version" .= ("0.2.0" :: Text)]
-                      , "instructions" .= ("Theorem Fisher provenance-locked Knowledge Graph MCP server. Record verbatim file evidence, figures, formal proof trust cones, and synthesized findings with C-<hex> claim IDs." :: Text)
+                      , "instructions" .= ("Theorem Fisher research framework MCP server: provenance-locked Knowledge Graph (C-<hex> claims, verbatim file evidence, formal proof trust cones, findings) and Idea Graph / Work DAG orchestration." :: Text)
                       ]
                   )
         "ping" -> pure (okResp rid (object []))
@@ -226,7 +390,7 @@ handleResearchMcpMessage ks (Object msg) =
               tArgs = case KM.lookup "arguments" params of
                 Just (Object o) -> o
                 _ -> KM.empty
-          res <- dispatchTool ks tName tArgs
+          res <- dispatchTool ks ts tName tArgs
           pure (okResp rid res)
         other ->
           pure $
@@ -237,7 +401,7 @@ handleResearchMcpMessage ks (Object msg) =
               ]
       pure (Just resp)
     _ -> pure Nothing
-handleResearchMcpMessage _ _ = pure Nothing
+handleResearchMcpMessage _ _ _ = pure Nothing
 
 okResp :: Value -> Value -> Value
 okResp rid r = object ["jsonrpc" .= ("2.0" :: Text), "id" .= rid, "result" .= r]
@@ -286,8 +450,8 @@ parsePrioArg defP o = case getMaybeStr "recall_priority" o of
   Nothing -> Right defP
   Just p -> parseRecallPriority p
 
-dispatchTool :: KnowledgeStore -> Text -> KM.KeyMap Value -> IO Value
-dispatchTool ks name args = case name of
+dispatchTool :: KnowledgeStore -> TaskStore -> Text -> KM.KeyMap Value -> IO Value
+dispatchTool ks ts name args = case name of
   "get_claims" -> do
     let eKind = maybe (Right Nothing) (fmap Just . parseKnowledgeType) (getMaybeStr "knowledge_type" args)
         ePrio = maybe (Right Nothing) (fmap Just . parseRecallPriority) (getMaybeStr "minimum_recall_priority" args)
@@ -403,7 +567,191 @@ dispatchTool ks name args = case name of
         force = getBool "force" False args
     deleteFinding ks cid force
       >>= pure . either (toolErr . unKnowledgeError) (\ok -> toolOk (object ["deleted" .= ok, "claim_id" .= cid]))
+  "get_tasks" -> do
+    snap <- snapshotTaskStore ts
+    let readySet = Set.fromList (tssReadyIds snap)
+        mTid = TaskId <$> getMaybeStr "task_id" args
+        mKind = case getMaybeStr "kind" args of
+          Just "idea" -> Just IdeaTask
+          Just "work" -> Just WorkTask
+          _ -> Nothing
+        mOwner = AgentId <$> getMaybeStr "assigned_to" args
+        readyOnly = getBool "ready_only" False args
+        incLin = getBool "include_lineage" False args
+        nodes =
+          [ tn
+          | tn <- Map.elems (tdTasks (tssDag snap))
+          , maybe True (== tnId tn) mTid
+          , maybe True (== tnKind tn) mKind
+          , maybe True (== tnOwner tn) mOwner
+          , not readyOnly || Set.member (tnId tn) readySet
+          ]
+        linObj = case (mTid, incLin) of
+          (Just tid, True) -> ["lineage" .= causalLineage (tssDag snap) tid]
+          _ -> []
+    pure $
+      toolOk $
+        object $
+          [ "tasks" .= nodes
+          , "ready_ids" .= tssReadyIds snap
+          , "evidence_slots" .= tssEvidence snap
+          , "notes" .= tssNotes snap
+          , "groups" .= Map.elems (tdGroups (tssDag snap))
+          ]
+            <> linObj
+  "add_tasks" ->
+    case KM.lookup "tasks" args of
+      Just (Array arr) ->
+        case mapM (uncurry parseBatchItem) (zip [1 :: Int ..] (V.toList arr)) of
+          Left err -> pure (toolErr err)
+          Right pairs -> do
+            let specs = map fst pairs
+                slots = [(bsTempKey sp, sl) | (sp, sl) <- pairs, not (null sl)]
+            addTaskBatchStore ts specs slots >>= \case
+              Left err -> pure (toolErr err)
+              Right tids -> do
+                dag <- loadTaskDag ts
+                let created = mapMaybe (`Map.lookup` tdTasks dag) tids
+                pure (toolOk (object ["task_ids" .= tids, "tasks" .= created]))
+      _ -> pure (toolErr "add_tasks requires a `tasks` array.")
+  "update_task" -> do
+    let tid = TaskId (getStr "task_id" args)
+        mNote = getMaybeStr "notes" args
+        fills = case KM.lookup "fill_evidence" args of
+          Just (Array arr) ->
+            [ (getStr "name" o, getStr "claim_id" o)
+            | Object o <- V.toList arr
+            ]
+          _ -> []
+        skips = case KM.lookup "skip_variables" args of
+          Just (Array arr) ->
+            [ (getStr "name" o, getStr "reason" o)
+            | Object o <- V.toList arr
+            ]
+          _ -> []
+    -- Apply evidence fills, skips, notes first, then status transition
+    fillErr <- runSeq (map (\(n, cid) -> fillEvidenceSlotStore ts tid n cid) fills)
+    skipErr <- case fillErr of
+      Left e -> pure (Left e)
+      Right () -> runSeq (map (\(n, r) -> skipEvidenceSlotStore ts tid n r) skips)
+    noteErr <- case (skipErr, mNote) of
+      (Left e, _) -> pure (Left e)
+      (Right (), Nothing) -> pure (Right ())
+      (Right (), Just body) -> fmap (const ()) <$> addTaskNoteStore ts tid "agent" body
+    case noteErr of
+      Left e -> pure (toolErr e)
+      Right () ->
+        case getMaybeStr "new_status" args of
+          Nothing -> do
+            dag <- loadTaskDag ts
+            pure $ maybe (toolErr ("Unknown task: " <> unTaskId tid)) (toolOk . toJSON) (Map.lookup tid (tdTasks dag))
+          Just "in_progress" ->
+            startTaskStore ts tid >>= pure . either toolErr (toolOk . toJSON)
+          Just "completed" ->
+            completeTaskStore ts tid (getMaybeStr "result_summary" args) >>= pure . either toolErr (toolOk . toJSON)
+          Just "failed" ->
+            failTaskStore ts tid (fromMaybe "failed" (getMaybeStr "reason" args <|> getMaybeStr "result_summary" args))
+              >>= pure . either toolErr (toolOk . toJSON)
+          Just "cancelled" ->
+            cancelTaskStore ts tid (fromMaybe "cancelled" (getMaybeStr "reason" args))
+              >>= pure . either toolErr (toolOk . toJSON)
+          Just other ->
+            pure (toolErr ("Unknown new_status: " <> other))
+  "edit_planned_tasks" -> do
+    let tid = TaskId (getStr "task_id" args)
+        mTitle = getMaybeStr "new_title" args
+        mObj = getMaybeStr "new_objective" args
+        addB = map TaskId (getStrList "add_blocked_by" args)
+        remB = map TaskId (getStrList "remove_blocked_by" args)
+        remE = getStrList "remove_required_evidence" args
+    editPlannedTaskStore ts tid mTitle mObj addB remB [] remE >>= pure . either toolErr (toolOk . toJSON)
+  "create_agent" -> do
+    let rRaw = getStr "role" args
+        dom = fromMaybe "research" (getMaybeStr "domain" args)
+    case parseRoleName (T.toLower (T.strip rRaw)) of
+      Just r ->
+        createWorkAgentStore ts r dom >>= \case
+          Left err -> pure (toolErr err)
+          Right aid -> pure (toolOk (object ["agent_id" .= aid, "role" .= roleName r, "domain" .= dom]))
+      Nothing -> pure (toolErr ("Unknown role: " <> rRaw))
+  "get_agents" -> do
+    dag <- loadTaskDag ts
+    pure (toolOk (object ["agents" .= Map.elems (tdAgents dag)]))
+  "update_task_group" -> do
+    let lbl = getStr "label" args
+        members = map TaskId (getStrList "member_ids" args)
+        mSum = TaskId <$> getMaybeStr "summary_task_id" args
+    createTaskGroupStore ts lbl members mSum >>= \case
+      Left err -> pure (toolErr err)
+      Right gid -> pure (toolOk (object ["group_id" .= gid, "label" .= lbl, "members" .= members]))
   other -> pure (toolErr ("Unknown fisher-research tool: " <> other))
+  where
+    (<|>) :: Maybe a -> Maybe a -> Maybe a
+    Just a <|> _ = Just a
+    Nothing <|> b = b
+
+    runSeq :: [IO (Either Text a)] -> IO (Either Text ())
+    runSeq [] = pure (Right ())
+    runSeq (act : rest) =
+      act >>= \case
+        Left e -> pure (Left e)
+        Right _ -> runSeq rest
+
+parseBatchItem :: Int -> Value -> Either Text (BatchSpec, [EvidenceSlotSpec])
+parseBatchItem idx (Object o) = do
+  kind <- case getMaybeStr "kind" o of
+    Just "idea" -> Right IdeaTask
+    Just "work" -> Right WorkTask
+    other -> Left ("Task #" <> T.pack (show idx) <> ": invalid kind " <> maybe "<missing>" id other)
+  let title = getStr "title" o
+      obj = fromMaybe "" (getMaybeStr "objective" o)
+      dom = fromMaybe "research" (getMaybeStr "domain" o)
+      tkey = fromMaybe ("item-" <> T.pack (show idx)) (getMaybeStr "temp_key" o)
+      tgt = case (kind, getMaybeStr "assigned_to" o) of
+        (IdeaTask, Nothing) -> AssignAutoIdea
+        (IdeaTask, Just _) -> AssignSelf -- will be cleanly rejected by createTaskBatch
+        (WorkTask, Nothing) -> AssignSelf
+        (WorkTask, Just a) | T.toLower (T.strip a) == "self" -> AssignSelf
+        (WorkTask, Just a) -> AssignAgent (AgentId a)
+      blockedEx = map TaskId (getStrList "blocked_by" o)
+      blockedBatch = getStrList "blocked_by_batch" o
+      mParent = TaskId <$> getMaybeStr "parent_idea" o
+      mGroup = GroupId <$> getMaybeStr "group_id" o
+  slots <- case KM.lookup "required_evidence" o of
+    Just (Array arr) -> mapM parseSlotObj (V.toList arr)
+    _ -> Right []
+  if T.null (T.strip title)
+    then Left ("Task #" <> T.pack (show idx) <> ": title must not be empty.")
+    else
+      Right
+        ( BatchSpec
+            { bsTempKey = tkey
+            , bsKind = kind
+            , bsTitle = T.strip title
+            , bsDescription = obj
+            , bsDomain = dom
+            , bsGroup = mGroup
+            , bsTarget = tgt
+            , bsBlockedByExisting = blockedEx
+            , bsBlockedByBatch = blockedBatch
+            , bsParentIdea = mParent
+            , bsComputeKey = Nothing
+            }
+        , slots
+        )
+parseBatchItem idx _ = Left ("Task #" <> T.pack (show idx) <> " must be a JSON object.")
+
+parseSlotObj :: Value -> Either Text EvidenceSlotSpec
+parseSlotObj (Object o) = do
+  let nm = T.strip (getStr "name" o)
+      tyRaw = getStr "type" o
+      mDesc = getMaybeStr "description" o
+  if T.null nm
+    then Left "required_evidence item missing `name`"
+    else do
+      ty <- parseEvidenceSlotType tyRaw
+      Right (EvidenceSlotSpec nm ty mDesc)
+parseSlotObj _ = Left "required_evidence entry must be a JSON object."
 
 parseSpan :: Value -> Maybe FileSpanInput
 parseSpan (Object o) = do
@@ -429,8 +777,8 @@ extractSourceIds o = case KM.lookup "sources" o of
     pick _ = Nothing
 
 -- | Serve JSON-RPC 2.0 messages line-by-line until EOF on @hin@.
-serveResearchMcp :: KnowledgeStore -> Handle -> Handle -> IO ()
-serveResearchMcp ks hin hout = do
+serveResearchMcp :: KnowledgeStore -> TaskStore -> Handle -> Handle -> IO ()
+serveResearchMcp ks ts hin hout = do
   hSetBinaryMode hin True
   hSetBinaryMode hout True
   hSetBuffering hout NoBuffering
@@ -459,7 +807,7 @@ serveResearchMcp ks hin hout = do
                               ]
                        in BL.hPut hout (encode errResp <> "\n")
                     Right val -> do
-                      mReply <- handleResearchMcpMessage ks val
+                      mReply <- handleResearchMcpMessage ks ts val
                       case mReply of
                         Just rep -> BL.hPut hout (encode rep <> "\n")
                         Nothing -> pure ()
@@ -470,5 +818,8 @@ researchMcpMain opts = do
   fisherHome <- ensureFisherHome
   cwd <- getCurrentDirectory
   let dbPath = fromMaybe (defaultKnowledgeDbPath fisherHome) (rmoDbPath opts)
+      tasksDbPath = fromMaybe (defaultTasksDbPath fisherHome) (rmoTasksDbPath opts)
       wsRoot = fromMaybe cwd (rmoWorkspace opts)
-  withKnowledgeStore dbPath wsRoot $ \ks -> serveResearchMcp ks stdin stdout
+  withKnowledgeStore dbPath wsRoot $ \ks ->
+    withTaskStore tasksDbPath $ \ts ->
+      serveResearchMcp ks ts stdin stdout

@@ -89,6 +89,7 @@ library
       Fisher.Task.Dag
       Fisher.Task.Dials
       Fisher.Task.Guardrail
+      Fisher.Task.Store
       Fisher.Task.Table
       Fisher.Task.Table.Internal
       Fisher.Task.Types
@@ -174,6 +175,7 @@ test-suite fisher-core-test
       Fisher.Task.DagSpec
       Fisher.Task.DialsSpec
       Fisher.Task.GuardrailSpec
+      Fisher.Task.StoreSpec
       Fisher.Task.TableSpec
       Fisher.Template.RunSpec
       Fisher.TemplateSpec

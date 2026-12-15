@@ -63,6 +63,7 @@ library
       Fisher.Cli.Sleep
       Fisher.Cli.Status
       Fisher.Cli.Subcommands
+      Fisher.Cli.Tasks
       Fisher.Cli.ToolsCheck
       Fisher.Cli.WakeSleep
       Fisher.Cli.Watch

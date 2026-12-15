@@ -3,6 +3,7 @@ import { Link, NavLink, Navigate, Route, Routes } from "react-router-dom";
 import Context from "./views/Context";
 import Forensics from "./views/Forensics";
 import GoalBoard from "./views/GoalBoard";
+import Ideas from "./views/Ideas";
 import Knowledge from "./views/Knowledge";
 import Learn from "./views/Learn";
 import LiveSession from "./views/LiveSession";
@@ -37,6 +38,7 @@ function Bar() {
         <NavLink to="/search">Search</NavLink>
         <NavLink to="/forensics">Forensics</NavLink>
         <NavLink to="/knowledge">Knowledge</NavLink>
+        <NavLink to="/ideas">Ideas</NavLink>
         <NavLink to="/runs">Runs</NavLink>
         <NavLink to="/runlog">Run log</NavLink>
         <NavLink to="/learn">Learn</NavLink>
@@ -77,6 +79,7 @@ export default function App() {
         <Route path="/search/:run" element={<GoalBoard />} />
         <Route path="/forensics" element={<Forensics />} />
         <Route path="/knowledge" element={<Knowledge />} />
+        <Route path="/ideas" element={<Ideas />} />
         <Route path="/runs" element={<Runs />} />
         <Route path="/runs/:bench" element={<Runs />} />
         <Route path="/runlog" element={<Runlog />} />
