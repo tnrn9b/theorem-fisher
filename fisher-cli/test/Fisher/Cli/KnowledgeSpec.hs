@@ -86,7 +86,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               )
           KM.member "result" initResp `shouldBe` True
 
-          -- tools/list exposes all 14 tools (7 knowledge + 7 task/idea DAG)
+          -- tools/list exposes all 17 tools (7 knowledge + 7 task/idea DAG + 3 table/metric)
           Just (Object listResp) <-
             handleResearchMcpMessage
               ks
@@ -94,7 +94,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               (object ["jsonrpc" .= ("2.0" :: T.Text), "id" .= (2 :: Int), "method" .= ("tools/list" :: T.Text)])
           case KM.lookup "result" listResp of
             Just (Object r) | Just (Array toolsArr) <- KM.lookup "tools" r ->
-              V.length toolsArr `shouldBe` 14
+              V.length toolsArr `shouldBe` 17
             other -> expectationFailure ("unexpected tools/list: " <> show other)
 
           -- capture_formal_proof on Demo.lean :: demo_ok

@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fisher-sdk"
+version = "0.2.0"
+description = "Zero-dependency Python runtime capture SDK for Theorem Fisher's provenance-locked Knowledge Graph and Idea/Work DAG"
+requires-python = ">=3.9"
+license = { text = "BSD-3-Clause" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fisher_sdk*"]

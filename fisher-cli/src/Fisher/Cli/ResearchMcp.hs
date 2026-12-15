@@ -12,7 +12,8 @@ module Fisher.Cli.ResearchMcp
   ) where
 
 import Control.Exception (SomeException, try)
-import Data.Aeson (Value (..), eitherDecodeStrict, encode, object, toJSON, (.=))
+import Data.Aeson (Value (..), eitherDecodeStrict, encode, fromJSON, object, toJSON, (.=))
+import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
@@ -344,6 +345,44 @@ researchMcpTools =
                 [ "label" .= object ["type" .= ("string" :: Text)]
                 , "member_ids" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
                 , "summary_task_id" .= object ["type" .= ("string" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "read_table"
+      "Read a shared canonical comparison table and its current rows (or list all tables if `table_name` is omitted)."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "table_name" .= object ["type" .= ("string" :: Text), "description" .= ("Table name or claim ID; omit to list all canonical tables" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "define_table_metric"
+      "Define or revise a versioned MetricSpec or constrained ObjectiveSpec over a canonical comparison table. Never accepts observation values; enforces optimistic concurrency via `expected_revision`."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["spec"] :: [Text])
+          , "properties"
+              .= object
+                [ "definition_id" .= object ["type" .= ("string" :: Text)]
+                , "expected_revision" .= object ["type" .= ("integer" :: Text)]
+                , "spec" .= object ["type" .= ("object" :: Text), "description" .= ("MetricSpec (table_name, name, value_column, population_label, unit, preference, ...) or ObjectiveSpec (name, primary, constraints)" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "evaluate_leaderboard"
+      "Evaluate a versioned metric (`M-...`) or constrained objective (`O-...`) over its canonical table, ranking unambiguous tasks and flagging ambiguous or constraint-violating tasks."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["definition_id"] :: [Text])
+          , "properties"
+              .= object
+                [ "definition_id" .= object ["type" .= ("string" :: Text), "description" .= ("Metric ID (M-...) or Objective ID (O-...)" :: Text)]
+                , "revision" .= object ["type" .= ("integer" :: Text)]
                 ]
           ]
       )
@@ -684,6 +723,38 @@ dispatchTool ks ts name args = case name of
     createTaskGroupStore ts lbl members mSum >>= \case
       Left err -> pure (toolErr err)
       Right gid -> pure (toolOk (object ["group_id" .= gid, "label" .= lbl, "members" .= members]))
+  "read_table" ->
+    case getMaybeStr "table_name" args of
+      Nothing -> do
+        tbls <- listTables ks
+        pure (toolOk (object ["tables" .= tbls]))
+      Just tn ->
+        readTable ks tn >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
+  "define_table_metric" ->
+    case KM.lookup "spec" args of
+      Just specVal@(Object specObj) -> do
+        let mDefId = getMaybeStr "definition_id" args
+            mExpRev = case KM.lookup "expected_revision" args of
+              Just (Number n) -> Just (round n)
+              _ -> Nothing
+        if KM.member "primary" specObj
+          then case fromJSON specVal of
+            A.Error e -> pure (toolErr ("Invalid ObjectiveSpec: " <> T.pack e))
+            A.Success ospec ->
+              defineObjective ks mDefId mExpRev ospec >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
+          else case fromJSON specVal of
+            A.Error e -> pure (toolErr ("Invalid MetricSpec: " <> T.pack e))
+            A.Success mspec ->
+              defineMetric ks mDefId mExpRev mspec >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
+      _ -> pure (toolErr "define_table_metric requires a `spec` JSON object.")
+  "evaluate_leaderboard" -> do
+    let did = getStr "definition_id" args
+        mRev = case KM.lookup "revision" args of
+          Just (Number n) -> Just (round n)
+          _ -> Nothing
+    if "O-" `T.isPrefixOf` did
+      then evaluateObjective ks did mRev >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
+      else evaluateMetric ks did mRev >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
   other -> pure (toolErr ("Unknown fisher-research tool: " <> other))
   where
     (<|>) :: Maybe a -> Maybe a -> Maybe a

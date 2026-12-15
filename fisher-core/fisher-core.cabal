@@ -51,6 +51,7 @@ library
       Fisher.JsonSchema
       Fisher.Knowledge
       Fisher.Knowledge.Store
+      Fisher.Knowledge.Tables
       Fisher.Knowledge.Types
       Fisher.Lessons.File
       Fisher.Lessons.Prompt
@@ -149,6 +150,7 @@ test-suite fisher-core-test
       Fisher.Golden
       Fisher.GoldenCoreSpec
       Fisher.JsonSchemaSpec
+      Fisher.Knowledge.TablesSpec
       Fisher.KnowledgeSpec
       Fisher.Lessons.FileSpec
       Fisher.Lessons.PromptSpec
