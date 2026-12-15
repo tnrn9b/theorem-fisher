@@ -45,6 +45,7 @@ library
       Fisher.Search.Index
       Fisher.Search.Lean
       Fisher.Search.Library
+      Fisher.Search.Literate
       Fisher.Search.Orchestrate
       Fisher.Search.Outcome
       Fisher.Search.Repair
@@ -137,6 +138,7 @@ test-suite fisher-search-test
       Fisher.Search.IndexSpec
       Fisher.Search.LeanSpec
       Fisher.Search.LibrarySpec
+      Fisher.Search.LiterateSpec
       Fisher.Search.OldName
       Fisher.Search.OrchestrateSpec
       Fisher.Search.OutcomeSpec
