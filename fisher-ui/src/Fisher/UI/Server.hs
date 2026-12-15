@@ -47,6 +47,7 @@ import Fisher.UI.Access
 import Fisher.UI.Api.ClaudeAuth (claudeAuthApi, newClaudeAuthEnv, stopClaudeLogins)
 import Fisher.UI.Api.Context (contextApi)
 import Fisher.UI.Api.Forensics (forensicsApi, newForensicsEnv)
+import Fisher.UI.Api.Knowledge (knowledgeApi)
 import Fisher.UI.Api.Live (LiveEnv (..), liveApi, newLiveEnv, stopRuns)
 import Fisher.UI.Api.Runlog (runlogApi)
 import Fisher.UI.Api.Runs (runsApi, stopGates)
@@ -156,7 +157,7 @@ runUi c = bracket (bindUi (ucPort c)) (close . snd) $ \(port, sock) -> do
     hFlush stdout
     when (ucOpen c) (openBrowser (T.unpack url))
     let settings = setHost "127.0.0.1" (setPort port defaultSettings)
-    runSettingsSocket settings sock (serve (Gate tok port) (forensicsApi forensics : claudeAuthApi claude : allApis live search creates))
+    runSettingsSocket settings sock (serve (Gate tok port) (knowledgeApi (ucHome c) : forensicsApi forensics : claudeAuthApi claude : allApis live search creates))
 
 -- | The Fisher repository whose @tools/bench/<b>/report.py@ computes the
 -- gates: the config key @fisher.repo@ when it names a directory, else the

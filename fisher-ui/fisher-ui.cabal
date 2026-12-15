@@ -18,6 +18,7 @@ library
       Fisher.UI.Api.ClaudeAuth
       Fisher.UI.Api.Context
       Fisher.UI.Api.Forensics
+      Fisher.UI.Api.Knowledge
       Fisher.UI.Api.Live
       Fisher.UI.Api.Runlog
       Fisher.UI.Api.Runs

@@ -20,6 +20,8 @@ import Fisher.Cli.ConfigCmd
 import Fisher.Cli.Check (checkMain)
 import Fisher.Cli.Create (askOn)
 import Fisher.Cli.Forensics (ForensicsCliOpts, forensicsMain, forensicsOptsParser)
+import Fisher.Cli.Knowledge (ClaimsOpts, claimsMain, claimsOptsParser)
+import Fisher.Cli.ResearchMcp (ResearchMcpOpts, researchMcpMain, researchMcpOptsParser)
 import Fisher.Cli.Scratch (scratchMain)
 import Fisher.Cli.Search (searchMain)
 import Fisher.Cli.Sleep (SleepCliOpts, sleepMain, sleepOptsParser)
@@ -88,6 +90,8 @@ data Command
   | Lessons LessonsCmd
   | Sleep SleepCliOpts
   | Forensics ForensicsCliOpts
+  | Claims ClaimsOpts
+  | ResearchMcp ResearchMcpOpts
   | AntigravityCmd' AntigravityCmd
   | ClaudeCmd' ClaudeCmd
   | OpenCodeCmd' OpenCodeCmd
@@ -128,6 +132,10 @@ subcommands = hsubparser $
     (info (Sleep <$> sleepOptsParser) (progDesc "Consolidate lessons, policies, and drift scorecards (or schedule overnight sleep)"))
   <> command "forensics"
     (info (Forensics <$> forensicsOptsParser) (progDesc "Inspect proof dependencies, integrity flags, trust cones, and export graphs (DOT/Mermaid/JSON)"))
+  <> command "claims"
+    (info (Claims <$> claimsOptsParser) (progDesc "Manage the provenance-locked Knowledge Graph (list, search, show, capture-file, capture-figure, add-finding, update-finding, delete-finding)"))
+  <> command "research-mcp"
+    (info (ResearchMcp <$> researchMcpOptsParser) (progDesc "Serve the Knowledge Graph and formal-proof claim tools over MCP on stdio"))
   <> command "antigravity"
     (info (AntigravityCmd' <$> antigravityParser) (progDesc "Manage Google Antigravity integration (status, install, uninstall)"))
   <> command "claude"
@@ -255,6 +263,8 @@ run = \case
   Lessons c -> lessonsCli c
   Sleep opts -> sleepMain opts
   Forensics opts -> forensicsMain opts
+  Claims opts -> claimsMain opts
+  ResearchMcp opts -> researchMcpMain opts
   AntigravityCmd' c -> antigravityMain c
   ClaudeCmd' c -> claudeMain c
   OpenCodeCmd' c -> opencodeMain c

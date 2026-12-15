@@ -14,9 +14,11 @@ module Fisher.Cli.Forensics
 import Data.Aeson (object, (.=))
 import qualified Data.Aeson as A
 import qualified Data.ByteString.Lazy.Char8 as BLC
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
+import System.Directory (getCurrentDirectory)
 import Options.Applicative
   ( Parser
   , auto
@@ -35,6 +37,17 @@ import Options.Applicative
 import System.Exit (ExitCode (..), exitWith)
 import System.IO (stderr)
 
+import Fisher.Knowledge
+  ( ClaimRecord (..)
+  , FormalProofInput (..)
+  , KnowledgeError (..)
+  , RecallPriority (..)
+  , captureFormalProof
+  , citationPill
+  , defaultKnowledgeDbPath
+  , withKnowledgeStore
+  )
+import Fisher.Paths (ensureFisherHome)
 import Fisher.Search.Forensics
   ( EdgeFilter (..)
   , ForensicsEdge (..)
@@ -46,6 +59,7 @@ import Fisher.Search.Forensics
   , SliceDirection (..)
   , SliceQuery (..)
   , SubgraphResult (..)
+  , TrustCone (..)
   , analyzePath
   , computeTrustCone
   , defaultSliceQuery
@@ -76,6 +90,7 @@ data ForensicsCliOpts = ForensicsCliOpts
   , foEdgeFilter :: !EdgeFilter
   , foLimit :: !Int
   , foFormat :: !ForensicsFormat
+  , foRecordClaim :: !Bool
   }
   deriving (Eq, Show)
 
@@ -92,6 +107,7 @@ defaultForensicsCliOpts p =
     , foEdgeFilter = EdgesAll
     , foLimit = 80
     , foFormat = FmtText
+    , foRecordClaim = False
     }
 
 forensicsOptsParser :: Parser ForensicsCliOpts
@@ -112,6 +128,7 @@ forensicsOptsParser =
           (long "limit" <> metavar "N" <> value 80 <> showDefault <> help "Max nodes in exported subgraph")
     <*> option (eitherReader parseFmt)
           (long "format" <> metavar "FMT" <> value FmtText <> showDefault <> help "Output format: text | json | dot | mermaid")
+    <*> switch (long "record-claim" <> help "Mint a verified formal_proof claim in the Knowledge Graph (requires --target)")
   where
     parseDir = \case
       "backward" -> Right DirBackward
@@ -209,7 +226,64 @@ renderForGraph opts g = case (foFrom opts, foTo opts) of
         }
 
 forensicsMain :: ForensicsCliOpts -> IO ()
-forensicsMain opts =
+forensicsMain opts = do
   runForensicsCli opts >>= \case
-    Right out -> TIO.putStrLn out
+    Right out -> do
+      TIO.putStrLn out
+      if foRecordClaim opts
+        then recordForensicsClaim opts
+        else pure ()
     Left err -> TIO.hPutStrLn stderr ("fisher forensics: " <> err) >> exitWith (ExitFailure 1)
+
+recordForensicsClaim :: ForensicsCliOpts -> IO ()
+recordForensicsClaim opts = case foTarget opts of
+  Nothing -> do
+    TIO.hPutStrLn stderr "fisher forensics: --record-claim requires --target DECL"
+    exitWith (ExitFailure 1)
+  Just tgt -> do
+    eg <- analyzePath (foPath opts)
+    case eg of
+      Left err -> TIO.hPutStrLn stderr ("fisher forensics: " <> err) >> exitWith (ExitFailure 1)
+      Right g ->
+        case resolveNodeId g tgt >>= \nid -> (nid,) <$> computeTrustCone g nid of
+          Nothing -> do
+            TIO.hPutStrLn stderr ("fisher forensics: declaration not found for --record-claim: " <> tgt)
+            exitWith (ExitFailure 1)
+          Just (nid, tc) -> do
+            fisherHome <- ensureFisherHome
+            cwd <- getCurrentDirectory
+            let proofFile = maybe (foPath opts) fnFile (Map.lookup nid (fgNodes g))
+                flags =
+                  ["unsafe:" <> u | u <- tcUnsafes tc]
+                    <> ["native_decide:" <> n | n <- tcNativeDecides tc]
+                    <> ["classical:" <> c | c <- tcClassicals tc]
+                    <> ["alias_def:" <> k | (k, _) <- tcAliasDefs tc]
+                title = T.take 80 ("Lean 4 trust cone: " <> tcTarget tc)
+                summary =
+                  "Lean 4 forensic trust cone for "
+                    <> tcTarget tc
+                    <> ": "
+                    <> T.pack (show (tcReachableCount tc))
+                    <> " reachable decls, "
+                    <> T.pack (show (length (tcSorries tc)))
+                    <> " sorries, "
+                    <> T.pack (show (length (tcAxioms tc)))
+                    <> " axioms, "
+                    <> T.pack (show (length flags))
+                    <> " flags."
+                inp =
+                  FormalProofInput
+                    { fpiProver = "lean4"
+                    , fpiDeclaration = tcTarget tc
+                    , fpiFilePath = proofFile
+                    , fpiAxioms = tcAxioms tc
+                    , fpiSorryCount = length (tcSorries tc)
+                    , fpiFlags = flags
+                    , fpiSummary = summary
+                    }
+            withKnowledgeStore (defaultKnowledgeDbPath fisherHome) cwd $ \ks ->
+              captureFormalProof ks title inp RpHigh Nothing Nothing >>= \case
+                Left (KnowledgeError e) ->
+                  TIO.hPutStrLn stderr ("fisher forensics: failed to record claim: " <> e) >> exitWith (ExitFailure 1)
+                Right rec ->
+                  TIO.hPutStrLn stderr ("Recorded formal_proof claim " <> citationPill (crId rec) Nothing <> " (" <> crTitle rec <> ")")
