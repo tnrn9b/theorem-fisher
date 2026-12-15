@@ -41,6 +41,15 @@ import Fisher.Search.Forensics
   , resolveNodeId
   )
 import Fisher.Task.Dag (BatchSpec (..), TargetAssign (..), causalLineage)
+import Fisher.Task.Guardrail
+  ( GuardrailCheck (..)
+  , GuardrailConfig (..)
+  , GuardrailVerdict (..)
+  , defaultGuardrailConfig
+  , evaluateExitGuardrails
+  , mkSkipReason
+  , srText
+  )
 import Fisher.Task.Store
 import Fisher.Task.Types
 
@@ -383,6 +392,34 @@ researchMcpTools =
               .= object
                 [ "definition_id" .= object ["type" .= ("string" :: Text), "description" .= ("Metric ID (M-...) or Objective ID (O-...)" :: Text)]
                 , "revision" .= object ["type" .= ("integer" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "check_guardrails"
+      "Evaluate turn-end agent guardrails (unfinished assigned tasks, unfilled required evidence slots, unmet leaderboard goals with no live work remaining, and unskippable verified formal goals). Pass optional `skip_reason` (>= 8 chars) to evaluate with an explicit auditable skip."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "properties"
+              .= object
+                [ "agent_id" .= object ["type" .= ("string" :: Text), "description" .= ("Agent ID to check (default: 'self')" :: Text)]
+                , "strict" .= object ["type" .= ("boolean" :: Text)]
+                , "objective_id" .= object ["type" .= ("string" :: Text), "description" .= ("Optional metric/objective ID whose goal_met state enforces tabular_threshold" :: Text)]
+                , "target_goals" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)], "description" .= ("Unskippable target theorem/goal names that must have a verified formal_proof claim" :: Text)]
+                , "skip_reason" .= object ["type" .= ("string" :: Text), "description" .= ("Optional explicit skip justification (>= 8 chars) for skippable guardrails" :: Text)]
+                ]
+          ]
+      )
+  , toolDef
+      "skip_agent_guardrails"
+      "Validate and record an explicit, auditable skip justification (>= 8 chars) for skippable turn-end guardrails (`incomplete_todos`, `explicit_task_completion`, `tabular_threshold`). Unskippable goal checks can never be skipped."
+      ( object
+          [ "type" .= ("object" :: Text)
+          , "required" .= (["guardrail_ids", "reason"] :: [Text])
+          , "properties"
+              .= object
+                [ "guardrail_ids" .= object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]]
+                , "reason" .= object ["type" .= ("string" :: Text)]
                 ]
           ]
       )
@@ -755,6 +792,58 @@ dispatchTool ks ts name args = case name of
     if "O-" `T.isPrefixOf` did
       then evaluateObjective ks did mRev >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
       else evaluateMetric ks did mRev >>= pure . either (toolErr . unKnowledgeError) (toolOk . toJSON)
+  "check_guardrails" -> do
+    let aid = AgentId (fromMaybe "self" (getMaybeStr "agent_id" args))
+        strict = getBool "strict" True args
+        targetGoals = Set.fromList (getStrList "target_goals" args)
+        mSkipRaw = getMaybeStr "skip_reason" args
+    case traverse mkSkipReason mSkipRaw of
+      Left e -> pure (toolErr e)
+      Right mSkip -> do
+        dag <- loadTaskDag ts
+        goalMet <- case getMaybeStr "objective_id" args of
+          Nothing -> pure True
+          Just oid ->
+            if "O-" `T.isPrefixOf` oid
+              then either (const False) olGoalMet <$> evaluateObjective ks oid Nothing
+              else either (const False) mlGoalMet <$> evaluateMetric ks oid Nothing
+        -- Check which target goals have a verified 0-sorry formal_proof claim in the Knowledge Graph
+        qRes <- queryClaims ks defaultClaimQuery {cqKind = Just KtFormalProof}
+        let verifiedDecls = case qRes of
+              Right qr ->
+                Set.fromList
+                  [ csDeclaration src
+                  | c <- qrClaims qr
+                  , src@CsFormalProof {} <- crSources c
+                  , csSorryCount src == 0
+                  ]
+              Left _ -> Set.empty
+            gCfg =
+              defaultGuardrailConfig
+                { gcGoalMet = goalMet
+                , gcTargetGoals = targetGoals
+                , gcKernelVerifiedGoals = verifiedDecls
+                , gcStrict = strict
+                }
+            verdict = evaluateExitGuardrails gCfg aid dag [] mSkip
+        pure (toolOk (renderGuardrailVerdict verdict))
+  "skip_agent_guardrails" -> do
+    let gids = getStrList "guardrail_ids" args
+        reason = getStr "reason" args
+        allowed = ["empty_cells", "erroring_cells", "incomplete_todos", "explicit_task_completion", "tabular_threshold"] :: [Text]
+        disallowed = filter (`notElem` allowed) gids
+    if not (null disallowed)
+      then pure (toolErr ("Guardrail(s) cannot be skipped: " <> T.intercalate ", " disallowed))
+      else case mkSkipReason reason of
+        Left e -> pure (toolErr e)
+        Right sr ->
+          pure $
+            toolOk $
+              object
+                [ "skipped" .= gids
+                , "reason" .= srText sr
+                , "turn_scoped" .= True
+                ]
   other -> pure (toolErr ("Unknown fisher-research tool: " <> other))
   where
     (<|>) :: Maybe a -> Maybe a -> Maybe a
@@ -767,6 +856,30 @@ dispatchTool ks ts name args = case name of
       act >>= \case
         Left e -> pure (Left e)
         Right _ -> runSeq rest
+
+renderGuardrailCheck :: GuardrailCheck -> Value
+renderGuardrailCheck = \case
+  GrUnfinishedAssigned tids ->
+    object ["id" .= ("explicit_task_completion" :: Text), "unfinished_tasks" .= map unTaskId tids]
+  GrEmptyOrErroredCells tbl cols ->
+    object ["id" .= ("empty_cells" :: Text), "table" .= tbl, "cells" .= [object ["task_id" .= unTaskId t, "column" .= c] | (t, c) <- cols]]
+  GrNoLiveWorkForUnmetGoal ->
+    object ["id" .= ("tabular_threshold" :: Text), "detail" .= ("Leaderboard goal unmet with no active or unblocked task remaining." :: Text)]
+  GrKernelGoalUnverified gs ->
+    object ["id" .= ("goal" :: Text), "unverified_goals" .= gs, "skippable" .= False]
+
+renderGuardrailVerdict :: GuardrailVerdict -> Value
+renderGuardrailVerdict = \case
+  GuardrailPass ->
+    object ["verdict" .= ("pass" :: Text), "blocking" .= ([] :: [Value]), "non_skippable" .= ([] :: [Value])]
+  GuardrailSkipped gs sr ->
+    object ["verdict" .= ("skipped" :: Text), "skipped" .= map renderGuardrailCheck gs, "reason" .= srText sr]
+  GuardrailBlocked blk nonSk ->
+    object
+      [ "verdict" .= ("blocked" :: Text)
+      , "blocking" .= map renderGuardrailCheck blk
+      , "non_skippable" .= map renderGuardrailCheck nonSk
+      ]
 
 parseBatchItem :: Int -> Value -> Either Text (BatchSpec, [EvidenceSlotSpec])
 parseBatchItem idx (Object o) = do

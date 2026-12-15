@@ -54,6 +54,7 @@ import Fisher.Config.Set (Coerced (..), SetTarget (..), coerceValue, setConfigVa
 import Fisher.Env (loadEnvAt, saveEnvFileAt, validEnvName)
 import Fisher.Paths (configPathIn)
 import Fisher.Search.Auto (AutoConfig (..), defaultAutoConfig)
+import Fisher.Task.Dials (BehaviorDials (..), DialLevel (..), defaultDials, parseDial, renderDial)
 import Fisher.UI.Api.Live (bad, jsonBodyWith)
 import Fisher.UI.Response (Api, jsonResponse)
 
@@ -108,6 +109,7 @@ data Current = Current
   , cAuto :: Text
   , cStrategy :: Text
   , cRoleModels :: Map.Map Text Text
+  , cDials :: BehaviorDials
   , cWarnings :: [Text]
   }
 
@@ -134,7 +136,17 @@ current home = do
           [ (rk, fromMaybe "" (text ["fisher", "search", "roles", rk]))
           | rk <- roleModelKeys
           ]
-  pure (Current provider model auto strategy roleModels warnings)
+      dialOf k defD =
+        case text ["fisher", "research", k] >>= either (const Nothing) Just . parseDial of
+          Just d -> d
+          Nothing -> defD
+      dials =
+        BehaviorDials
+          { bdCuriosity = dialOf "curiosity" (bdCuriosity defaultDials)
+          , bdParallelism = dialOf "parallelism" (bdParallelism defaultDials)
+          , bdIndependence = dialOf "independence" (bdIndependence defaultDials)
+          }
+  pure (Current provider model auto strategy roleModels dials warnings)
 
 -- | The GET body.
 settingsView :: FilePath -> IO A.Value
@@ -155,6 +167,7 @@ settingsView home = do
       , "model" A..= cModel c
       , "autoformalizeModel" A..= cAuto c
       , "roleModels" A..= A.object [K.fromText rk A..= Map.findWithDefault "" rk (cRoleModels c) | rk <- roleModelKeys]
+      , "researchDials" A..= cDials c
       , "contextStrategy" A..= cStrategy c
       , "strategies" A..= strategies
       , "auto" A..= A.object
@@ -231,15 +244,33 @@ post home r =
                     A.String t -> (,) rk <$> configText True ("roleModels." <> rk) t
                     A.Null -> Right (rk, "")
                     _ -> Left ("roleModels." <> rk <> " is not text")
+          dialsIn = case KM.lookup "researchDials" o of
+            Nothing -> Right []
+            Just A.Null -> Right []
+            Just (A.Object dObj) -> traverse parseDialPair (KM.toList dObj)
+            Just _ -> Left "researchDials must be an object with curiosity/parallelism/independence"
+          parseDialPair (k, v) =
+            let dk = K.toText k
+             in if dk `notElem` ["curiosity", "parallelism", "independence"]
+                  then Left ("unknown researchDials key: " <> dk)
+                  else case v of
+                    A.String t -> (,) dk . renderDial <$> parseDial t
+                    _ -> Left ("researchDials." <> dk <> " must be low, medium, or high")
           (errs, given) = partitionEithers [either Left (Right . (,) k) e | (k, Just e) <- fields]
-      case (errs, keysIn >>= traverse keyWrite, roleModelsIn) of
-        (e : _, _, _) -> pure (bad badRequest400 e)
-        (_, Left e, _) -> pure (bad badRequest400 e)
-        (_, _, Left e) -> pure (bad badRequest400 e)
-        (_, Right keys, Right roleUpdates) -> do
+      case (errs, keysIn >>= traverse keyWrite, roleModelsIn, dialsIn) of
+        (e : _, _, _, _) -> pure (bad badRequest400 e)
+        (_, Left e, _, _) -> pure (bad badRequest400 e)
+        (_, _, Left e, _) -> pure (bad badRequest400 e)
+        (_, _, _, Left e) -> pure (bad badRequest400 e)
+        (_, Right keys, Right roleUpdates, Right dialUpdates) -> do
           let new k = lookup (k :: Text) given
               changed k old = maybe False (/= old) (new k)
               model = fromMaybe (cModel c) (new "model")
+              curDialText = \case
+                "curiosity" -> renderDial (bdCuriosity (cDials c))
+                "parallelism" -> renderDial (bdParallelism (cDials c))
+                "independence" -> renderDial (bdIndependence (cDials c))
+                _ -> "medium"
               -- model.provider beside a plain-string model would replace
               -- it, so model.default is written first whenever either moves
               writes =
@@ -250,6 +281,10 @@ post home r =
                   <> [ ("fisher.search.roles." <> rk, mv)
                      | (rk, mv) <- roleUpdates
                      , mv /= Map.findWithDefault "" rk (cRoleModels c)
+                     ]
+                  <> [ ("fisher.research." <> dk, dv)
+                     | (dk, dv) <- dialUpdates
+                     , dv /= curDialText dk
                      ]
           ok <- if null writes then pure True else userFileIsMapping home
           if not ok

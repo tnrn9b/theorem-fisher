@@ -78,6 +78,18 @@ mutatingToolPrefixes =
   , "execute_code"
   , "todo"
   , "memory"
+  , "capture_file_evidence"
+  , "capture_figure_file"
+  , "capture_formal_proof"
+  , "add_finding"
+  , "update_finding"
+  , "delete_finding"
+  , "add_tasks"
+  , "update_task"
+  , "edit_planned_tasks"
+  , "create_agent"
+  , "update_task_group"
+  , "define_table_metric"
   ]
 
 -- | Whether a tool can mutate workspace, process, or persisted state and

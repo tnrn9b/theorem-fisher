@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, type RoleModels, type Settings as SettingsData, type SettingsWrite } from "../api";
+import { api, type DialLevel, type ResearchDials, type RoleModels, type Settings as SettingsData, type SettingsWrite } from "../api";
 import { Loaded, useLoad } from "../useLoad";
 import ClaudePanel from "./ClaudePanel";
 import css from "./settings.module.css";
@@ -41,6 +41,9 @@ function Form({ initial }: { initial: SettingsData }) {
   const [model, setModel] = useState(initial.model);
   const [autoModel, setAutoModel] = useState(initial.autoformalizeModel);
   const [roleModels, setRoleModels] = useState<RoleModels>(initial.roleModels ?? {});
+  const [dials, setDials] = useState<ResearchDials>(
+    initial.researchDials ?? { curiosity: "medium", parallelism: "medium", independence: "medium" },
+  );
   const [strategy, setStrategy] = useState(initial.contextStrategy);
   const [keys, setKeys] = useState<Record<string, string>>({});
   const plainOf = (x: SettingsData) => Object.fromEntries((x.plain ?? []).map((p) => [p.name, p.value]));
@@ -64,6 +67,14 @@ function Form({ initial }: { initial: SettingsData }) {
       if (nextVal !== prevVal) rolePatch[rk] = nextVal;
     }
     if (Object.keys(rolePatch).length > 0) w.roleModels = rolePatch;
+    const baseDials = base.researchDials ?? { curiosity: "medium", parallelism: "medium", independence: "medium" };
+    const dialPatch: ResearchDials = {};
+    for (const dk of ["curiosity", "parallelism", "independence"] as const) {
+      const nextVal = dials[dk] ?? "medium";
+      const prevVal = baseDials[dk] ?? "medium";
+      if (nextVal !== prevVal) dialPatch[dk] = nextVal;
+    }
+    if (Object.keys(dialPatch).length > 0) w.researchDials = dialPatch;
     const basePlain = plainOf(base);
     const ks = [
       ...Object.entries(keys).filter(([, v]) => v.trim() !== ""),
@@ -84,6 +95,7 @@ function Form({ initial }: { initial: SettingsData }) {
         setModel(s.model);
         setAutoModel(s.autoformalizeModel);
         setRoleModels(s.roleModels ?? {});
+        setDials(s.researchDials ?? { curiosity: "medium", parallelism: "medium", independence: "medium" });
         setStrategy(s.contextStrategy);
         setKeys({});
         setPlain(plainOf(s));
@@ -229,6 +241,35 @@ function Form({ initial }: { initial: SettingsData }) {
             </label>
           </div>
         </details>
+      </fieldset>
+
+      <fieldset className={css.group}>
+        <legend>Research Behavior Dials</legend>
+        <p className="muted" style={{ margin: "0 0 0.6rem", fontSize: "0.85rem" }}>
+          Orthogonal autonomy controls saved under <code>fisher.research.*</code> in <code>config.yaml</code>.
+        </p>
+        {(
+          [
+            ["curiosity", "Curiosity", "How broadly agents explore adjacent hypotheses and lemma splits"],
+            ["parallelism", "Parallelism", "How aggressively independent work fans out across parallel agents"],
+            ["independence", "Independence", "Autonomous execution and strict guardrails vs. frequent user check-ins"],
+          ] as const
+        ).map(([key, label, hint]) => (
+          <label key={key}>
+            {label}
+            <select
+              value={dials[key] ?? "medium"}
+              onChange={(e) => setDials({ ...dials, [key]: e.target.value as DialLevel })}
+            >
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+            </select>
+            <span className="muted" style={{ fontSize: "0.8rem" }}>
+              {hint}
+            </span>
+          </label>
+        ))}
       </fieldset>
 
       <fieldset className={css.group}>

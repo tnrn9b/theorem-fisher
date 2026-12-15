@@ -86,7 +86,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               )
           KM.member "result" initResp `shouldBe` True
 
-          -- tools/list exposes all 17 tools (7 knowledge + 7 task/idea DAG + 3 table/metric)
+          -- tools/list exposes all 19 tools (7 knowledge + 7 task/idea DAG + 3 table/metric + 2 guardrails)
           Just (Object listResp) <-
             handleResearchMcpMessage
               ks
@@ -94,7 +94,7 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               (object ["jsonrpc" .= ("2.0" :: T.Text), "id" .= (2 :: Int), "method" .= ("tools/list" :: T.Text)])
           case KM.lookup "result" listResp of
             Just (Object r) | Just (Array toolsArr) <- KM.lookup "tools" r ->
-              V.length toolsArr `shouldBe` 17
+              V.length toolsArr `shouldBe` 19
             other -> expectationFailure ("unexpected tools/list: " <> show other)
 
           -- capture_formal_proof on Demo.lean :: demo_ok
@@ -181,8 +181,28 @@ spec = describe "Fisher.Cli.Knowledge, Tasks & ResearchMcp" $ do
               KM.lookup "ready_ids" o `shouldBe` Just (Array (V.singleton (String tWork)))
             other -> expectationFailure ("unexpected get_tasks payload: " <> show other)
 
+          -- check_guardrails verifies demo_ok is satisfied by fpId formal_proof claim
+          grPass <-
+            callToolOk ks ts 11 "check_guardrails" $
+              object ["agent_id" .= ("self" :: T.Text), "target_goals" .= (["demo_ok"] :: [T.Text])]
+          case grPass of
+            Object o -> KM.lookup "verdict" o `shouldBe` Just (String "pass")
+            other -> expectationFailure ("unexpected check_guardrails pass: " <> show other)
+
+          -- check_guardrails blocks on an unverified target goal even with skip_reason
+          grBlk <-
+            callToolOk ks ts 12 "check_guardrails" $
+              object
+                [ "agent_id" .= ("self" :: T.Text)
+                , "target_goals" .= (["unproved_thm"] :: [T.Text])
+                , "skip_reason" .= ("Trying to bypass unskippable goal" :: T.Text)
+                ]
+          case grBlk of
+            Object o -> KM.lookup "verdict" o `shouldBe` Just (String "blocked")
+            other -> expectationFailure ("unexpected check_guardrails block: " <> show other)
+
           -- delete_finding cleans up
-          delPayload <- callToolOk ks ts 11 "delete_finding" (object ["claim_id" .= fId])
+          delPayload <- callToolOk ks ts 13 "delete_finding" (object ["claim_id" .= fId])
           case delPayload of
             Object o -> KM.lookup "deleted" o `shouldBe` Just (Bool True)
             other -> expectationFailure ("unexpected delete_finding payload: " <> show other)

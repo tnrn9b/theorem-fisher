@@ -374,11 +374,20 @@ export interface RoleModels {
   judge?: string;
 }
 
+export type DialLevel = "low" | "medium" | "high";
+
+export interface ResearchDials {
+  curiosity?: DialLevel;
+  parallelism?: DialLevel;
+  independence?: DialLevel;
+}
+
 export interface Settings {
   provider: string;
   model: string;
   autoformalizeModel: string;
   roleModels?: RoleModels;
+  researchDials?: ResearchDials;
   contextStrategy: string;
   strategies: string[];
   auto: { tactics: string[]; seconds: number; repair: boolean; disprove: boolean; settable: boolean };
@@ -394,6 +403,7 @@ export interface SettingsWrite {
   model?: string;
   autoformalizeModel?: string;
   roleModels?: RoleModels;
+  researchDials?: ResearchDials;
   contextStrategy?: string;
   keys?: { name: string; value: string }[];
 }

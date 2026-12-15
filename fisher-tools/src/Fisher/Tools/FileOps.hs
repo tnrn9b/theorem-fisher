@@ -40,7 +40,7 @@ module Fisher.Tools.FileOps
   ) where
 
 import Control.Monad (forM)
-import Data.List (isSuffixOf)
+import Data.List (isInfixOf, isSuffixOf)
 import Data.IORef
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
@@ -86,23 +86,32 @@ homeWriteScopeWith caseInsensitive home = do
       fisherHomes = (h <> "/.fisher") : [fh | Just fh <- [fisherHome], not (null fh)]
       fisherOwn =
         [ fh <> f | fh <- fisherHomes
-        , f <- ["/config.yaml", "/fisher/lessons.md", "/fisher/lessons-templates.yaml", "/fisher/runs.db", "/fisher/runs.db-wal", "/fisher/runs.db-shm"] ]
+        , f <-
+            [ "/config.yaml", "/fisher/lessons.md", "/fisher/lessons-templates.yaml"
+            , "/fisher/runs.db", "/fisher/runs.db-wal", "/fisher/runs.db-shm"
+            , "/knowledge.sqlite", "/knowledge.sqlite-wal", "/knowledge.sqlite-shm"
+            , "/tasks.sqlite", "/tasks.sqlite-wal", "/tasks.sqlite-shm" ] ]
       exact =
         [ h <> "/.ssh/authorized_keys", h <> "/.ssh/id_rsa", h <> "/.ssh/id_ed25519", h <> "/.ssh/config"
         , h <> "/.fisher/.env", h <> "/.bashrc", h <> "/.zshrc", h <> "/.profile", h <> "/.bash_profile"
-        , h <> "/.zprofile", h <> "/.netrc", h <> "/.pgpass", h <> "/.npmrc", h <> "/.pypirc"
+        , h <> "/.zprofile", h <> "/.gitconfig", h <> "/.gitmodules"
+        , h <> "/.netrc", h <> "/.pgpass", h <> "/.npmrc", h <> "/.pypirc"
         , "/etc/sudoers", "/etc/passwd", "/etc/shadow"
         ] <> fisherOwn
       prefixes = [h <> "/.ssh", h <> "/.aws", h <> "/.gnupg", h <> "/.kube", "/etc/sudoers.d", "/etc/systemd"]
+      protectedSegments = ["/.git/hooks/", "/.vscode/", "/.cursor/"]
+      protectedSuffixes = ["/.fisher/lessons.md", "/.git/config", "/.git/hooks"]
       fold = if caseInsensitive then map toLower else id
   exactR <- mapM pyRealpath exact
   prefR <- map (<> "/") <$> mapM pyRealpath prefixes
   let exactF = map fold exactR
       prefF = map fold prefR
+      segF = map fold protectedSegments
+      sufF = map fold protectedSuffixes
   pure . WriteScope $ \p -> do
     resolved <- pyRealpath (T.unpack (expandUserHost home p))
     let r = fold resolved
-    if r `elem` exactF || any (`isPrefixOfS` r) prefF || fold "/.fisher/lessons.md" `isSuffixOf` r
+    if r `elem` exactF || any (`isPrefixOfS` r) prefF || any (`isInfixOf` r) segF || any (`isSuffixOf` r) sufF
       then pure True
       else sameFileAsAny resolved exactR
   where
