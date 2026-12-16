@@ -297,7 +297,7 @@ spec = do
       map isNative (raBackends ra) `shouldBe` [False, True, False]
       raSingle (ok ["F.lean", "--single", "codex"]) `shouldBe` Just "codex"
     it "refuses the native backend's previous name, and any unknown backend, with the list" $ do
-      let refusal b = Just (Left ("unknown backend `" <> b <> "`; the backends are: claude-code, codex, fisher"))
+      let refusal b = Just (Left ("unknown backend `" <> b <> "`; the backends are: claude-code, codex, antigravity, fisher"))
       run ["F.lean", "--backends", oldName] `shouldBe` refusal (T.pack oldName)
       run ["F.lean", "--backends", "claude-code," <> oldName] `shouldBe` refusal (T.pack oldName)
       run ["F.lean", "--graph", "--backends", oldName] `shouldBe` refusal (T.pack oldName)
