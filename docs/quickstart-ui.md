@@ -1,132 +1,106 @@
-# Quickstart: the Fisher web app
+# Quickstart: The Fisher Web App (`fisher ui`)
 
-`fisher ui` is a local web app for watching, steering and auditing Fisher's
-proof work. It reads the same home, sessions and runs as the terminal
-commands, so anything started either way shows up in both. The full
-reference is `docs/ui.md`; the terminal quickstart is `docs/quickstart.md`.
+`fisher ui` is a local-only web workbench for reading proofs in plain English, auditing dependency trust cones, tracking provenance-locked research claims, steering parallel proof-search swarms, and configuring Fisher. It shares the exact same `~/.fisher` (or `$FISHER_HOME`) home and SQLite databases as the terminal CLI.
 
-## 1. Before you start
+<p align="center">
+  <img src="./assets/ui-tour.gif" alt="Theorem Fisher web UI walkthrough across Read, Forensics, Knowledge, Ideas, and Writeups" width="880" />
+</p>
 
-Do steps 1 to 3 of `docs/quickstart.md` once: build and install `fisher`,
-give it a key, and run `fisher project init` in your project. The web app
-needs nothing else; Node is only needed to change the page itself.
+---
 
-For a custom OpenAI-compatible provider, follow the
-[terminal setup](./quickstart.md#use-an-openai-compatible-endpoint-for-lean-workflows).
-Sessions and the search board use the same managed provider as the CLI;
-changing only the chat model in Settings does not select a workflow backend.
+## 1. Start the Server
 
-Tell it where the Fisher checkout is, so the Runs view can compute benchmark
-gate lines:
-
-```
-fisher config set fisher.repo ~/IdeaProjects/Fisher
+```bash
+fisher ui                  # listens on 127.0.0.1:8732 and opens your browser
+fisher ui --port 0         # pick any free port
+fisher ui --no-open        # print the authenticated URL without launching a browser
 ```
 
-## 2. Start it
+To try the UI immediately on pre-populated demo data (zero API keys needed):
 
+```bash
+python3 examples/research-workflow/run_demo.py
+FISHER_HOME=/tmp/fisher-research-demo/.fisher fisher ui
 ```
-fisher ui                  # port 8732, opens the browser
-fisher ui --port 0         # any free port
-fisher ui --no-open        # print the URL only
-```
 
-It prints `Fisher UI: http://127.0.0.1:8732/?t=<token>`. Open that exact
-URL: the token is new on every start and becomes a cookie for this browser.
-The server listens on 127.0.0.1 only. Ctrl-C stops it and every run it
-started.
+Fisher prints a one-time authenticated URL such as `http://127.0.0.1:8732/?t=<token>`. Open that exact URL—the token is regenerated on every start and stored in a port-scoped cookie. The server binds strictly to `127.0.0.1` and enforces `Host`/`Origin` checks. Press `Ctrl-C` to stop the server and any runs it launched.
 
-## 3. Prove something
+---
 
-1. **Sessions** (`/sessions`) is the home page: every agent session, with
-   filters for project, prover, model and context strategy.
-2. In **Start a run** at the top, give the project folder and a command
-   such as `/prove Math/Foo.lean`, and press **Start**.
-3. The **live view** opens: each tool call, message and prover result as it
-   happens. **Send** puts a message in front of the agent at its next tool
-   call; **Stop** ends the run.
+## 2. Read & Steer Proofs in Natural Language (`/read`)
 
-## 3a. Make a new Lean project
+Click **Read** in the top navigation bar, then open any `.lean` file, Lake project directory (for example `examples/literate-proof/SafetyMonitor.lean`), or drag and drop a file onto the page.
 
-1. On **Sessions**, follow **New project** (`/new`).
-2. Pick a template (`lean-mathlib` by default, `lean`, or one named under
-   `fisher.templates` in `config.yaml`). Give an absolute folder that does
-   not exist yet or is empty, or choose **Scratch** (no folder: a copy of
-   a base that is built once per template and release). Fill in any
-   variable you want other than its default; a value that does not match
-   the variable's pattern is flagged as you type.
-3. Press **Create**. A template of your own that is not trusted yet first
-   shows the steps it will run; press **Confirm and create** to run them.
-4. Each step (the toolchain, `lake exe cache get`, `lake build`) shows as
-   it runs, then the sample check. **Stop** ends it; after a failure,
-   **Retry** runs `fisher project build`, which picks up at the step that
-   failed.
-5. At **Ready**, **Start a run** and **Start a search** open those forms
-   with the new project and its sample filled in.
+<p align="center">
+  <img src="./assets/reader-sliders.gif" alt="Granularity and Prosaicness sliders in /read" width="860" />
+</p>
 
-## 4. Audit or fix a proof
+- **Granularity slider (`[` / `]`):** Zoom from `Abstract` (module summary + checked count) → `Outline` (headline theorems) → `Full` (all lemmas, helper definitions, and proof summaries).
+- **Prosaicness slider (`-` / `=`):** Morph smoothly between `English` (editorial serif prose) → `Spec` (structured preconditions/postconditions) → `Lean` (exact formal source).
+- **Quiet 3px left margin bar:** Distinguishes `checked` (green), `paranoid_clean` (emerald double-bar), `agent_working` (pulsing amber), `unproved` (`sorry`, muted gray), `flagged` (`unsafe`/`alias_def`, red tick), and `sidecar_stale` (dashed amber overlay whenever Lean code changed after prose synthesis).
+- **Cmd/Ctrl-click any block** (or click its subtle hover margin dot) to open the floating interaction popover:
+  - **Ask:** Get a grounded explanation scoped to that declaration and its trust cone, with one-click **Save as Knowledge claim**.
+  - **Request change:** Dispatches a scoped background agent on an isolated staged copy, verifies it top-to-bottom, and shows the unified diff with **Apply** (base-SHA guarded) or **Discard**.
+- **Overflow menu (`⋯`):** Synthesize missing/stale prose, jump straight to **Forensics**, or open **Upgrade to code-first spec macros…** to scaffold `FisherLiterate.lean` (Approach 2).
 
-Open any session from the list:
+---
 
-- The transcript is on the left, the proof file on the right, with a
-  timeline of every file change.
-- Click a step to see the file as that step left it, and press **Check this
-  step** for its errors and holes left. Pick a **From step** and a **To
-  step** and press **Show the diff** to compare two.
-- Type into the file on the right and press **Hand back**: the file is
-  saved, checked, and the agent is told what changed. **Discard the edit**
-  throws your change away.
+## 3. Audit Proof Integrity Offline (`/forensics`)
 
-## 5. Close every `sorry` in a file
+Click **Forensics** and load any `.lean` file or Lake directory (such as `examples/proof-forensics/AuditDemo.lean`), or drag and drop a file.
 
-1. Open the **goal board** (`/search`). In **Start a search**, give a Lean
-   file, pick flat or graph, switch the pre-pass, project facts or lemma
-   library off if you want, and press **Start search**.
-2. Each goal shows its status, its attempts and what closed it. Graph runs
-   also draw the lemma graph and each root's notes. **Stop** ends the run,
-   **Run again** repeats it with the same choices, and **Retry** on a goal
-   searches again.
-3. When it is done, **Apply to <file>** writes the merged file into the
-   project. If the file changed since the run started it asks first
-   (**Apply anyway** or **Cancel**).
+<p align="center">
+  <img src="./assets/forensics-graph.png" alt="Proof Forensics dependency graph and trust cone inspector" width="860" />
+</p>
 
-Runs started from the terminal (`fisher search ...`) appear here too, and
-running ones update as they go.
+- Blue solid edges show **statement dependencies**; amber dashed edges show **body/proof dependencies**.
+- Click any declaration to inspect its **Transitive Trust Cone** (reachable declarations, transitive `sorry`s, custom axioms, `unsafe`/`native_decide`, and `alias_def` targets).
+- Use **Focus cone**, **Path from here / Path to here**, or export subgraphs as DOT, Mermaid, or JSON.
 
-## 6. Compare and configure
+---
 
-- **Runs** (`/runs`) shows the benchmark results under
-  `~/.cache/fisher/bench`, two arms side by side, with each bench's gate
-  line.
-- **Run log** (`/runlog`) lists every run Fisher logged, newest first,
-  with filters for kind and project. Open a run for its row, its goals
-  (with their shape and what closed them) and its events. It reads the
-  same log as `fisher runs list`; if it is empty, `fisher runs import`
-  reads earlier searches.
-- **Learn** (`/learn`) shows, for a project, the statistics of each
-  backend, model tier and pre-pass tactic (attempts, closes, close rate,
-  dollars per close), the order the search now uses for each shape, and a
-  history of the changes. It is what `fisher learn stats` and
-  `fisher learn show` print. It only shows; use `fisher learn reset` or
-  `fisher search --no-learn` to stop using it. Below it, the **Lessons**
-  panel lists the project's mined lessons and the global ones (status,
-  runs seen, text) with **Pin**, **Unpin** and **Drop**, as
-  `fisher lessons list --all` and its actions do.
-- **Context** (`/context/<session>`) shows what the session's context
-  strategy kept.
-- **Settings** (`/settings`) sets the provider, model, autoformalize model
-  and context strategy, and the keys in `.env`. Keys are shown only as their
-  last 4 characters. **Save** writes only what changed; runs started after
-  a save use the new values.
-  Its **Claude Code** panel shows whether the Claude Code CLI is logged in
-  (and as whom), and logs it in or out: choose Subscription or Anthropic
-  Console, tick Force SSO if needed, and press **Log in**. The page shows
-  what `claude auth login` prints, with the URL to open as a link; if the
-  browser gives a code, paste it in the code box and press **Send code**.
-  **Stop** ends a login, **Log out** runs `claude auth logout`. Claude Code
-  keeps the token; Fisher never sees it.
+## 4. Provenance-Locked Research Views (`/knowledge`, `/ideas`, `/writeups`)
 
-## If the page says 401 or 403
+### Knowledge Graph (`/knowledge`)
+Explore every minted `C-<12hex>` claim (`formal_proof`, `evidence`, `finding`, `figure`, `live_data`) as an interactive provenance DAG or searchable list, inspect verbatim source spans, and copy `[[claim:C-...]]` citation pills.
 
-Use the URL from the latest start: an old token is refused. Open it as
-`127.0.0.1` or `localhost`, not another name for the machine.
+<p align="center">
+  <img src="./assets/knowledge-graph.png" alt="Knowledge Graph showing evidence and formal proofs backing findings" width="860" />
+</p>
+
+### Idea Graph & Work DAG (`/ideas`)
+Track parallel research **Ideas** and specialist **Work** tasks (`tasks.sqlite`), inspect visual task groups, causal upstream dependencies (`Blocked By`), bound evidence slots, and active agent assignments.
+
+<p align="center">
+  <img src="./assets/ideas-dag.png" alt="Idea Graph and Work DAG view" width="860" />
+</p>
+
+### Claim-Backed Writeups (`/writeups`)
+Author Markdown reports in `~/.fisher/writeups/` alongside a live **Verified Preview** that turns every `[[claim:C-...]]` token into an interactive green `✓` (verified) or red `⚠` (unresolved) pill—click any pill to inspect its underlying evidence or trust cone inline.
+
+<p align="center">
+  <img src="./assets/writeups-verified.png" alt="Claim-backed Writeups editor and verified preview" width="860" />
+</p>
+
+---
+
+## 5. Run Proof Sessions & Parallel Search (`/sessions`, `/search`, `/new`)
+
+- **Sessions (`/sessions`):** Start a live `/prove`, `/draft`, `/review`, or `/autoformalize` session, stream tool calls in real time (`/live/<id>`), inject mid-run guidance with **Send**, or audit step-by-step file diffs and hand back manual edits.
+- **New Project (`/new`):** Scaffold a `lean-mathlib`, `lean`, or custom template project (or throwaway **Scratch** clone) with live step progress.
+- **Goal Board (`/search`):** Launch flat or graph parallel proof search over every `sorry` in a file, inspect per-goal attempts and lemma graphs, retry individual goals, and click **Apply to `<file>`** (protected against concurrent disk edits).
+
+---
+
+## 6. Benchmarks, Learning & Settings (`/runs`, `/runlog`, `/learn`, `/settings`)
+
+- **Runs (`/runs`) & Run Log (`/runlog`):** Compare side-by-side benchmark arms and inspect historical search runs. (Set `fisher config set fisher.repo /path/to/theorem-fisher` if running from a different directory so benchmark gate scripts resolve.)
+- **Learn (`/learn`):** Inspect per-shape backend/model routing statistics and pin/drop mined proof lessons.
+- **Settings (`/settings`):** Configure provider, default model, autoformalize model, per-role orchestration vs. execution models, context strategy, **Research Dials** (`curiosity`, `parallelism`, `independence`), **Paranoid checker command** (`comparator --paranoid {file}`), API keys (masked to last 4 chars), and Claude Code OAuth login.
+
+---
+
+## Troubleshooting 401 / 403
+
+- **401 Unauthorized:** Open the exact `http://127.0.0.1:<port>/?t=<token>` URL printed by the latest `fisher ui` start—old tokens expire on restart.
+- **403 Forbidden:** Access the UI via `127.0.0.1` or `localhost` only; cross-origin requests are rejected by design.
